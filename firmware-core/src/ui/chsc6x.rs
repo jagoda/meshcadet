@@ -1,113 +1,101 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! CHSC6x capacitive touch controller — pure wire decode, byte-width
-//! selection, tap debounce and landscape coordinate transform for the Heltec
-//! V4 expansion kit's touch panel.
+//! CHSC6x capacitive touch controller — pure wire decode, rotation transform,
+//! and tap debounce for the Heltec V4 expansion kit's touch panel.
 //!
 //! This module is deliberately the **pure, host-testable half** of that
 //! driver: no I2C transport, no GPIO/INT ownership, no `esp-idf`, no Slint.
-//! The hardware half (register write, 5-byte burst read, INT pin setup) stays
-//! out of this crate entirely — exactly the `firmware-core` split described
-//! in `docs/adr/0005-firmware-core-extraction.md`. Everything here is a
-//! function of bytes and a millisecond clock, so the whole bring-up risk
+//! The hardware half (register write, 16-byte burst read, address probe)
+//! stays out of this crate entirely — exactly the `firmware-core` split
+//! described in `docs/adr/0005-firmware-core-extraction.md`. Everything here
+//! is a function of bytes and a millisecond clock, so the rotation question
 //! below can be argued about under `cargo test` before any panel exists.
 //!
-//! # The protocol, as every existing driver agrees on it
+//! # The protocol
 //!
-//! - 7-bit I2C address [`CHSC6X_I2C_ADDR`] (`0x2E`).
-//! - One read per poll: a 5-byte burst starting at register
-//!   [`CHSC6X_REG_STATUS`] (`0x00`).
-//! - Byte layout: `[0]` = pressed / touch count (`0x01` down, `0x00` up),
-//!   `[2]` = X, `[4]` = Y. Bytes `[1]` and `[3]` are unused by the 8-bit
-//!   layout.
-//! - There is **no status/clear register** (unlike the GT911's `0x814E`):
-//!   state is simply re-read, so there is no buffer-ready handshake and no
-//!   "you must clear me" step.
-//! - The `INT` line is **active-low** and is the more reliable press signal
-//!   than `[0]`: LovyanGFX explicitly notes that `[0]` can read `0x00` even
-//!   while a finger is down. See [`decode_sample`]'s policy section for how
-//!   this module reconciles the two signals.
+//! Settled from upstream source, not from the widely-copied summaries:
+//! Heltec Quency-D's `chsc6x.cpp` (the implementation Meshtastic pins) and,
+//! independently, Zephyr's `drivers/input/input_chsc6x.c` (CHSC6540 path),
+//! which agree on every field offset below.
 //!
-//! Cross-checked against LovyanGFX, Seeed's `esp_lcd_touch_chsc6x`, ESPHome,
-//! espp and Zephyr — all agree on the address, the 5-byte read, the offsets
-//! and the active-low INT.
+//! - 7-bit I2C address [`CHSC6X_I2C_ADDR`] (`0x2E`), with variants ACKing at
+//!   `0x15` and `0x14` — probe [`CHSC6X_PROBE_ADDRS`] **in order** and then
+//!   use the address that ACKed for every subsequent read. (Upstream had a
+//!   bug where the probe passed at `0x15` while reads kept going to `0x2E`;
+//!   this module has no opinion on the bus, but it documents the trap.)
+//! - One read per poll: **16 bytes** from register [`CHSC6X_REG_STATUS`]
+//!   (`0x00`), addressed with a **one-byte register pointer** (not the
+//!   GT911's two-byte big-endian register address).
+//! - `point_num = b[2] & 0x07`, up to [`CHSC6X_MAX_POINTS`] (= 2).
+//! - Per-point stride [`CHSC6X_POINT_STRIDE`] (= 6) bytes, point 0 at
+//!   `[3..7]`, point 1 at `[9..13]`:
 //!
-//! # The byte-width ambiguity (read this before trusting X/Y)
+//!   | Byte | Meaning |
+//!   |------|---------|
+//!   | `b[base + 0]` | `flag = b >> 4` (high nibble), X bits 11:8 in the low nibble; a point with `(b & 0xC0) == 0xC0` is **skipped** |
+//!   | `b[base + 1]` | X bits 7:0 |
+//!   | `b[base + 2]` | `id = b >> 4` (high nibble), Y bits 11:8 in the low nibble |
+//!   | `b[base + 3]` | Y bits 7:0 |
 //!
-//! Every one of those drivers reads X and Y as **single bytes**, i.e. a raw
-//! range of `0..=255`. This panel's Y axis is **320 px**. Both of these
-//! cannot be true at full resolution:
+//!   i.e. `x = ((b[base] & 0x0F) << 8) | b[base + 1]` and
+//!   `y = ((b[base + 2] & 0x0F) << 8) | b[base + 3]` — **big-endian /
+//!   high-nibble-first**, 12 bits per axis.
+//! - Event flags: [`CHSC6X_FLAG_DOWN`] (`0`), [`CHSC6X_FLAG_UP`] (`4`),
+//!   [`CHSC6X_FLAG_CONTACT`] (`8`).
+//! - **Units are native panel pixels**: `raw_x ∈ [0, 239]`,
+//!   `raw_y ∈ [0, 319]`, scale factor 1.0. Do **not** divide, shift or
+//!   rescale — see [`CHSC6X_NATIVE_EXTENT`] and the transform section.
+//! - **No contact is signalled twice**: `point_num == 0` means no contact,
+//!   and an all-`0x00` or all-`0xFF` frame is a bus/frame error
+//!   ([`Chsc6xDecodeError::DegenerateFrame`]). Both are no-contact; the
+//!   second one matters because the naive 0xFF decode yields a perfectly
+//!   plausible `(4095, 4095)` that must never reach the UI.
+//! - The **INT line is unused upstream** (`TOUCH_INT_PIN = -1`): the driver
+//!   polls on an 8 ms period with ~2 ms of blocking read per poll. INT is
+//!   therefore an *optional* observation here — [`Chsc6xReport::int_asserted`]
+//!   exists for bring-up logging and can never change a decoded result
+//!   (`decode_sample` does not take it).
 //!
-//! 1. *(most likely)* the controller reports a **scaled** `0..=255` space per
-//!    axis, so Y=255 means 319 on the glass and an 8-bit driver must expand
-//!    `0..255` → `0..319` (a `× 1.25` stretch, with a visible `~1.25 px`
-//!    quantization step), or
-//! 2. the burst is really **12-bit little-endian pairs** — X at `[2..4]`,
-//!    Y at `[4..6]` — and every existing driver only ever sees the low half
-//!    because it stops the read at 5 bytes, or
-//! 3. the 8-bit read is simply **lossy/truncated**: raw `[4]` saturates at
-//!    `255` over roughly the bottom 64 px of the panel, making the bottom
-//!    fifth of the screen effectively untouchable.
+//! ## The 5-byte / 8-bit layout is NOT this panel
 //!
-//! Which one it is cannot be decided from the protocol docs — it has to be
-//! measured. So the byte width is a **first-class, one-line-switchable**
-//! config: [`Chsc6xEncoding`], defaulting to [`Chsc6xEncoding::Bits8`]
-//! (what every shipped driver does) and supporting
-//! [`Chsc6xEncoding::Bits12Le`] (a 6-byte read, X at `[2..4]`, Y at
-//! `[4..6]`, masked to 12 bits) with no other code change.
+//! Many drivers read 5 bytes and take X from `[2]` and Y from `[4]` as single
+//! bytes (max 255) — which cannot address this panel's 320-px Y axis at all.
+//! That reading is wrong for this silicon: the frame is 16 bytes and both
+//! axes are 12-bit big-endian pairs. It is deliberately not offered as a
+//! configuration variant: keeping a layout that silently cannot address a
+//! fifth of the screen is how a bring-up loses a day. If another panel needs
+//! it, add a variant with its own tests.
 //!
-//! ## What a bring-up run must print to resolve it
+//! # Coordinate transform
 //!
-//! **Read 6 bytes, not 5, for the duration of the diagnostic.** The whole
-//! question is whether `[3]`/`[5]` carry anything, and `decode_sample`
-//! deliberately rejects a 6-byte buffer under [`Chsc6xEncoding::Bits8`] —
-//! so log the burst decoded as [`Chsc6xEncoding::Bits12Le`], whose
-//! `raw_xy` is then the pair interpretation (`[2] + 256*[3]`,
-//! `[4] + 256*[5]`) and whose `raw=[..]` line shows all six bytes. Once the
-//! width is settled, switch to that encoding at its own exact length.
+//! Raw coordinates are native portrait (240 × 320). The UI is landscape
+//! (320 × 240), so a rotation transform is required — [`Chsc6xRotation`]
+//! carries the four hardware-verified formulas from the WADA implementation
+//! (`applyPointRotation`, `HeltecV4CapTouch.cpp:116-160`), parameterised by
+//! a display rotation. See [`CHSC6X_UI_ROTATION`] for the crucial caveat
+//! (the raw frame is already 180° off the panel's rotation-0 MADCTL, so the
+//! selection is a **hardware-verified constant**, never derived) and
+//! [`Chsc6xTransform`] for the mapping itself.
 //!
-//! **Decode that 6-byte diagnostic read as `Bits12Le`, never `Bits8`** — a
-//! 6-byte buffer under `Bits8` is a [`Chsc6xDecodeError::LongBuffer`], by
-//! design (pinned by
-//! `six_byte_diagnostic_read_must_be_decoded_as_bits12_not_bits8`, and see
-//! [`decode_sample`]'s own doc for why the extra bytes are rejected rather
-//! than tolerated: silently ignoring them would equally accept a
-//! wrong-register or off-by-one-length read and hand back
-//! plausible-looking coordinates, which is exactly the failure this driver
-//! must not have). A rejected diagnostic read costs one line of code; a
-//! misaligned axis costs a hardware bring-up session.
+//! ## Bring-up diagnostic and acceptance criterion
 //!
-//! Log one [`Chsc6xReport`] per poll at 5–10 Hz while dragging a finger:
-//! straight down the panel's **left edge**, then across its **top edge**.
-//! [`Chsc6xReport`]'s `Display` already prints the INT level, the press byte,
-//! the selected encoding, the decoded sample and the raw bytes, e.g.
+//! Log one [`Chsc6xReport`] per poll (its [`fmt::Display`] prints the point
+//! count, every point's `flag`/`id`/raw `x`/`y`, the sample and all 16 raw
+//! bytes), the transformed `(lx, ly)`, and the selected rotation, e.g.
 //!
 //! ```text
-//! chsc6x int=asserted press=0x01 enc=bits12le sample=touched(120,200) raw=[01 00 78 00 C8 00]
+//! chsc6x num=1 int=unobserved enc=bits12be sample=touched(120,200)
+//!   p0={flag=0 id=0 xy=(120,200)} p1={flag=0 id=0 xy=(0,0) inactive}
+//!   raw=[00 00 01 00 78 00 00 C8 00 00 00 00 00 00 00 00]
 //! ```
 //!
-//! Then read off the answers:
-//!
-//! - **Are `raw[3]` and `raw[5]` ever non-zero?** If they stay `0x00` at
-//!   every position on the glass, the layout is 8-bit (hypothesis 1 or 3).
-//!   If `raw[5]` steps up (e.g. `0x01`) partway down the panel while
-//!   `raw[4]` wraps, the layout is 12-bit pairs — switch the config to
-//!   [`Chsc6xEncoding::Bits12Le`] and re-run; Y should then sweep a clean
-//!   `0..=319`. (A non-zero `raw[3]` while dragging along the **left** edge
-//!   would say the same for X, though X at 240 px fits 8 bits.)
-//! - **Does `raw[4]` reach 255 (or `0x0FFF`) before the finger reaches the
-//!   physical bottom edge, and then stay pinned?** That is hypothesis 3
-//!   (lossy truncation): the 8-bit read cannot address the whole axis.
-//! - **If `raw[4]` does sweep its full range across the whole height**, the
-//!   panel is 8-bit-scaled (hypothesis 1). Note both the raw value at the
-//!   top edge and at the bottom edge, and pass a `native` extent to
-//!   [`Chsc6xTransform`] that matches what the controller actually reports
-//!   (e.g. `(240, 256)` for a `240 × 0..255` space) — the transform is
-//!   parameterised precisely so this is a config value, not a code edit.
-//! - **Sanity check either way:** the diagonal from `raw` `(0,0)` to
-//!   `(raw_x_max, raw_y_max)` must be the one that lands at screen
-//!   `(319,239)`..`(0,0)` ([`Chsc6xOrientation::SwappedMirrored`]). If the
-//!   axes are not mirrored, or not swapped, the touch lands in a rotated /
-//!   flipped quadrant — see [`Chsc6xOrientation`].
+//! Then run the **4-corner tap test**: tap all four corners of the *visible
+//! landscape UI* and check each transformed point lands within a few pixels
+//! of `(0,0)`, `(319,0)`, `(0,239)`, `(319,239)`. That is the acceptance
+//! criterion for the whole module — if exactly one axis is reversed, or the
+//! image is rotated 90°, the selected [`Chsc6xRotation`] is wrong; if a
+//! coordinate is off by one pixel at an edge, the `- 1` in the formulas is
+//! the thing to revisit; if `point_num` stays 0 while tapping, the frame
+//! offsets or the read length are wrong (log all 16 bytes to see it).
 //!
 //! # What is deliberately NOT here
 //!
@@ -126,109 +114,178 @@ use crate::ui::touch::{silence_implies_release, TouchKind, GT911_MIN_RELIABLE_TA
 
 // ─── wire-level constants ───────────────────────────────────────────────────
 
-/// 7-bit I2C address of the CHSC6x.
+/// 7-bit I2C address of the CHSC6x — the first address to probe.
 pub const CHSC6X_I2C_ADDR: u8 = 0x2E;
 
-/// Register the status/touch burst starts at (`0x00`).
+/// Second probe address: some CHSC6x variants ACK here instead of `0x2E`.
+pub const CHSC6X_I2C_ADDR_ALT1: u8 = 0x15;
+
+/// Third probe address: further variants ACK here.
+pub const CHSC6X_I2C_ADDR_ALT2: u8 = 0x14;
+
+/// Probe order, tried first-to-last. **Reads must use the address that
+/// ACKed**, not always the first entry: upstream shipped a bug where the
+/// probe succeeded at `0x15` while every subsequent read stayed addressed to
+/// `0x2E`, so the controller appeared dead (`-OS_ERROR`) after a successful
+/// probe.
+pub const CHSC6X_PROBE_ADDRS: [u8; 3] =
+    [CHSC6X_I2C_ADDR, CHSC6X_I2C_ADDR_ALT1, CHSC6X_I2C_ADDR_ALT2];
+
+/// Register the status burst starts at (`0x00`).
 ///
-/// There is no separate status or clear register on this controller: the
-/// whole state is the burst read itself.
+/// There is no status/clear handshake on this controller: the whole state is
+/// the 16-byte burst read itself, re-read per poll.
 pub const CHSC6X_REG_STATUS: u8 = 0x00;
 
-/// Length of one poll's read for the 8-bit layout (bytes `[0..5]`).
-pub const CHSC6X_READ_LEN: usize = 5;
+/// Bytes of the register-pointer transaction: **one**, not the GT911's two
+/// (big-endian) register-address bytes.
+pub const CHSC6X_REG_PTR_LEN: usize = 1;
 
-/// Length of one poll's read for the 12-bit little-endian-pair layout
-/// (bytes `[0..6]`: X needs `[2..4]`, Y needs `[4..6]`).
-pub const CHSC6X_READ_LEN_12BIT: usize = 6;
+/// Length of one poll's read. Strictly 16: a shorter read is a truncated
+/// burst, a longer one is a mis-sized transaction — both are typed errors.
+pub const CHSC6X_READ_LEN: usize = 16;
 
-/// Largest read any supported [`Chsc6xEncoding`] needs — the size of
-/// [`Chsc6xReport::raw`], so a report never allocates.
-pub const CHSC6X_MAX_READ_LEN: usize = CHSC6X_READ_LEN_12BIT;
+/// Byte index of the point count within the burst.
+pub const CHSC6X_IDX_POINT_NUM: usize = 2;
 
-/// Byte index of the pressed / touch-count byte within the burst.
-pub const CHSC6X_IDX_PRESS: usize = 0;
+/// Bits of `b[2]` that carry the point count; the rest are not part of it.
+pub const CHSC6X_POINT_NUM_MASK: u8 = 0x07;
 
-/// Byte index of X within the burst (both encodings).
-pub const CHSC6X_IDX_X: usize = 2;
+/// Number of touch points the frame can carry (upstream
+/// `CHSC6X_MAX_POINTS_NUM`).
+pub const CHSC6X_MAX_POINTS: usize = 2;
 
-/// Byte index of Y within the burst (both encodings).
-pub const CHSC6X_IDX_Y: usize = 4;
+/// Per-point stride within the 16-byte burst.
+pub const CHSC6X_POINT_STRIDE: usize = 6;
 
-/// The controller's **native** (portrait) extent, i.e. raw X spans
-/// `0..=239` and raw Y spans `0..=319`, for the panel on the Heltec V4
-/// expansion kit.
+/// Offset of point 0's first byte; point `i` starts at
+/// [`point_offset`]`(i)` = `3 + 6 * i`.
+pub const CHSC6X_POINT0_OFFSET: usize = 3;
+
+/// A point whose first byte has both of these bits set is **skipped** —
+/// i.e. `(b[base] & CHSC6X_SKIP_MASK) == CHSC6X_SKIP_MASK`.
+pub const CHSC6X_SKIP_MASK: u8 = 0xC0;
+
+/// Event flag value for "finger down".
+pub const CHSC6X_FLAG_DOWN: u8 = 0x0;
+
+/// Event flag value for "finger up" — an explicit lift report for that point.
+pub const CHSC6X_FLAG_UP: u8 = 0x4;
+
+/// Event flag value for "in contact".
+pub const CHSC6X_FLAG_CONTACT: u8 = 0x8;
+
+/// The controller's **native** (portrait) extent, i.e. `raw_x` spans
+/// `0..=239` and `raw_y` spans `0..=319`.
 ///
-/// This is the extent *after* the byte-width question in the module doc is
-/// resolved: under an 8-bit report the raw numbers may only span
-/// `0..=255` and need a `native` that says so (e.g. `(240, 256)`) — which is
-/// why every transform below takes the extent as a parameter instead of
-/// hard-coding this one.
+/// These raw values ARE panel pixels at scale 1.0 — there is no
+/// normalisation or rescaling to undo (unlike the 5-byte/8-bit reading that
+/// this module deliberately does not implement).
 pub const CHSC6X_NATIVE_EXTENT: (u16, u16) = (240, 320);
 
-/// The landscape UI's extent, i.e. what the swap-and-mirror transform targets.
+/// The landscape UI's extent — what [`Chsc6xRotation`]'s 90°/270° cases
+/// produce from [`CHSC6X_NATIVE_EXTENT`].
 pub const UI_SCREEN_EXTENT: (u16, u16) = (320, 240);
 
-// ─── byte width ────────────────────────────────────────────────────────────
-
-/// How the controller encodes X and Y in the status burst.
+/// First byte of point `index` within the burst.
 ///
-/// See the module doc's "byte-width ambiguity" section: this exists because
-/// every published driver reads single bytes while this panel's Y axis is
-/// 320 px, so the true encoding has to be settled on hardware, and settling
-/// it must not mean rewriting the driver.
+/// `index` must be `< CHSC6X_MAX_POINTS`; the result is always in bounds for
+/// a [`CHSC6X_READ_LEN`]-byte buffer.
+pub const fn point_offset(index: usize) -> usize {
+    CHSC6X_POINT0_OFFSET + index * CHSC6X_POINT_STRIDE
+}
+
+// ─── frame layout ──────────────────────────────────────────────────────────
+
+/// The frame layout this module decodes.
+///
+/// One variant today — the 16-byte, 12-bit-big-endian-pair layout that both
+/// upstream implementations actually use. It stays an enum (rather than being
+/// implicit) so a differently-wired panel can add its own layout **with its
+/// own tests**, instead of a flag quietly changing the meaning of every
+/// offset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Chsc6xEncoding {
-    /// Bytes `[2]` and `[4]` are X and Y directly — the layout every
-    /// existing driver uses, and therefore the default.
+    /// 16-byte burst, `point_num = b[2] & 0x07`, up to two 6-byte points at
+    /// `[3..7]` and `[9..13]`, each axis a 12-bit big-endian/high-nibble-first
+    /// value. The only layout this panel speaks.
     #[default]
-    Bits8,
-    /// `[2..4]` is X and `[4..6]` is Y, each a **little-endian 16-bit
-    /// value masked to its low 12 bits** (any upper nibble belongs to other
-    /// fields and is discarded). Requires a 6-byte read
-    /// ([`CHSC6X_READ_LEN_12BIT`]).
-    Bits12Le,
+    Bits12Be,
 }
 
 impl Chsc6xEncoding {
-    /// Exact number of bytes one poll must supply for this encoding.
+    /// Exact number of bytes one poll must supply for this layout.
     pub const fn read_len(self) -> usize {
         match self {
-            Chsc6xEncoding::Bits8 => CHSC6X_READ_LEN,
-            Chsc6xEncoding::Bits12Le => CHSC6X_READ_LEN_12BIT,
+            Chsc6xEncoding::Bits12Be => CHSC6X_READ_LEN,
         }
     }
 
-    /// Largest raw value this encoding can express (its widest addressable
-    /// coordinate), used by the fuzz test's range assertion.
+    /// Largest raw value one axis of this layout can express (12 bits).
     pub const fn max_raw(self) -> u16 {
         match self {
-            Chsc6xEncoding::Bits8 => u8::MAX as u16,
-            Chsc6xEncoding::Bits12Le => 0x0FFF,
+            Chsc6xEncoding::Bits12Be => 0x0FFF,
         }
     }
 
-    /// Short stable tag for bring-up log lines (`Display` for
-    /// [`Chsc6xReport`]).
+    /// Short stable tag for bring-up log lines (see [`Chsc6xReport`]'s
+    /// `Display`).
     pub const fn as_str(self) -> &'static str {
         match self {
-            Chsc6xEncoding::Bits8 => "bits8",
-            Chsc6xEncoding::Bits12Le => "bits12le",
+            Chsc6xEncoding::Bits12Be => "bits12be",
         }
     }
 }
 
-// ─── decode ────────────────────────────────────────────────────────────────
+/// One decoded touch point, **including** points that must be skipped.
+///
+/// Skipped points are decoded and kept on purpose: bring-up needs to see
+/// what the controller said about every point slot, not just the usable
+/// ones. Use [`Chsc6xReport::active_points`] for the ones a driver should
+/// act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chsc6xPoint {
+    /// Point slot: `0` or `1`.
+    pub index: u8,
+    /// `b[base] >> 4` — [`CHSC6X_FLAG_DOWN`]/[`CHSC6X_FLAG_UP`]/
+    /// [`CHSC6X_FLAG_CONTACT`] are the documented values.
+    pub flag: u8,
+    /// `b[base + 2] >> 4` — track id.
+    pub id: u8,
+    /// `(b[base] & CHSC6X_SKIP_MASK) == CHSC6X_SKIP_MASK` — the controller
+    /// marked this slot as not-a-real-point.
+    pub skipped: bool,
+    /// Raw X in native panel pixels (`0..=239` on this panel).
+    pub x: u16,
+    /// Raw Y in native panel pixels (`0..=319` on this panel).
+    pub y: u16,
+}
 
-/// What one status burst says about contact, in raw controller coordinates.
+impl Chsc6xPoint {
+    /// `true` when this point reports an explicit lift.
+    pub fn is_up(&self) -> bool {
+        self.flag == CHSC6X_FLAG_UP
+    }
+
+    /// `true` when this slot is inside `point_num` **and** not skip-marked —
+    /// i.e. when this is a point a driver should look at.
+    pub fn is_active(&self, point_num: u8) -> bool {
+        !self.skipped && self.index < point_num
+    }
+}
+
+/// What one frame says about contact, reduced to the single primary point
+/// the debouncer consumes.
+///
+/// The full multi-point evidence lives in [`Chsc6xReport`]; this is the
+/// "which point does the UI follow" view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chsc6xSample {
-    /// A contact is asserted. `x`/`y` are **raw** controller values in the
-    /// selected [`Chsc6xEncoding`]'s space — pass them through
-    /// [`Chsc6xTransform`] to get UI pixels.
+    /// A contact is present (see [`Chsc6xReport::sample`] for how the
+    /// primary point is chosen).
     Touched { x: u16, y: u16 },
-    /// No contact. Coordinates, if any, are meaningless (the controller
-    /// re-reads its last frame).
+    /// No contact — `point_num == 0`, every point skipped, or the only
+    /// active point reported a lift.
     Released,
 }
 
@@ -241,66 +298,100 @@ impl fmt::Display for Chsc6xSample {
     }
 }
 
-/// Everything one decoded poll saw — the decision plus the evidence behind
-/// it, because the whole point of this module is a hardware bring-up in
-/// which the evidence is what settles the module doc's open questions.
-///
-/// Log this (it implements [`fmt::Display`]) rather than just the
-/// [`Chsc6xSample`].
+/// Everything one decoded poll saw: all 16 raw bytes, the point count, both
+/// point slots (with `flag`/`id`/`skipped`), and an optional INT observation.
+// Designed to be logged verbatim during bring-up — see the module doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chsc6xReport {
-    /// The decoded outcome.
-    pub sample: Chsc6xSample,
-    /// `raw[0]` verbatim — the controller's own pressed/touch-count byte,
-    /// kept even when [`Chsc6xReport::int_asserted`] overrode it.
-    pub press_byte: u8,
-    /// `true` = the INT line was **LOW**, i.e. asserted (the line is
-    /// active-low). Recorded verbatim for the same reason as `press_byte`.
-    pub int_asserted: bool,
-    /// The encoding this burst was decoded with.
+    /// The layout this frame was decoded with.
     pub encoding: Chsc6xEncoding,
-    /// Raw X/Y as decoded (before the transform), reported even when
-    /// `sample` is [`Chsc6xSample::Released`] — a released frame's leftovers
-    /// are exactly what tells bring-up how wide the controller's coordinate
-    /// space really is at each edge of the glass.
-    pub raw_xy: (u16, u16),
-    /// The bytes exactly as read, zero-padded past [`Chsc6xReport::raw_len`].
-    pub raw: [u8; CHSC6X_MAX_READ_LEN],
-    /// How many of [`Chsc6xReport::raw`] are real (`encoding.read_len()`).
-    pub raw_len: usize,
+    /// `b[2] & 0x07`, verbatim (a >2 count is kept as evidence; only the two
+    /// slots the frame can physically hold are decoded).
+    pub point_num: u8,
+    /// Both point slots, always decoded, even when inactive/skipped.
+    pub points: [Chsc6xPoint; CHSC6X_MAX_POINTS],
+    /// All 16 bytes, exactly as read.
+    pub raw: [u8; CHSC6X_READ_LEN],
+    /// Optional INT-line observation (`true` = line LOW/asserted). `None`
+    /// when the caller does not watch INT — which never changes the decoded
+    /// result, because [`decode_sample`] does not take this value.
+    pub int_asserted: Option<bool>,
 }
 
 impl Chsc6xReport {
-    /// The real bytes of the burst (no zero padding).
+    /// The raw burst (all 16 bytes).
     pub fn raw_slice(&self) -> &[u8] {
-        &self.raw[..self.raw_len]
+        &self.raw
     }
 
-    /// `true` when the press byte and the INT line disagree about contact —
-    /// the case the module doc's policy section is about. Worth logging
-    /// verbatim during bring-up: repeated `true` here means the panel really
-    /// does report `press == 0` while pressed (LovyanGFX's caveat), which is
-    /// the signal to revisit [`contact_asserted`].
-    pub fn signals_disagree(&self) -> bool {
-        (self.press_byte != 0) != self.int_asserted
+    /// The point slots a driver should consider: inside `point_num` and not
+    /// skip-marked, in slot order.
+    pub fn active_points(&self) -> impl Iterator<Item = &Chsc6xPoint> {
+        self.points.iter().filter(|p| p.is_active(self.point_num))
+    }
+
+    /// The primary point: the first active slot that is not an explicit
+    /// lift. A second finger's evidence is never discarded — it is in
+    /// [`Chsc6xReport::points`] / [`Chsc6xReport::active_points`].
+    pub fn primary_point(&self) -> Option<&Chsc6xPoint> {
+        self.active_points().find(|p| !p.is_up())
+    }
+
+    /// Reduce this frame to the single sample the debouncer consumes.
+    ///
+    /// - Primary (first non-lift active) point → [`Chsc6xSample::Touched`].
+    /// - No such point, but an active slot reported a lift → `Released`
+    ///   (a real lift report, not silence).
+    /// - Nothing active at all (`point_num == 0`, all skipped) → `Released`.
+    pub fn sample(&self) -> Chsc6xSample {
+        match self.primary_point() {
+            Some(p) => Chsc6xSample::Touched { x: p.x, y: p.y },
+            None => Chsc6xSample::Released,
+        }
+    }
+
+    /// Attach an INT-line observation for logging. Pure: cannot alter
+    /// `points`, `point_num`, `raw` or [`Chsc6xReport::sample`].
+    pub fn with_int_asserted(mut self, int_asserted: Option<bool>) -> Self {
+        self.int_asserted = int_asserted;
+        self
     }
 }
 
 impl fmt::Display for Chsc6xReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let int = match self.int_asserted {
+            Some(true) => "asserted",
+            Some(false) => "released",
+            None => "unobserved",
+        };
         write!(
             f,
-            "chsc6x int={} press=0x{:02X} enc={} sample={} raw=[",
-            if self.int_asserted {
-                "asserted"
-            } else {
-                "released"
-            },
-            self.press_byte,
+            "chsc6x num={} int={} enc={} sample={}",
+            self.point_num,
+            int,
             self.encoding.as_str(),
-            self.sample,
+            self.sample(),
         )?;
-        for (i, byte) in self.raw_slice().iter().enumerate() {
+        for p in &self.points {
+            write!(
+                f,
+                " p{}={{flag={} id={} xy=({},{})",
+                p.index, p.flag, p.id, p.x, p.y
+            )?;
+            if p.skipped {
+                f.write_str(" skip")?;
+            }
+            if p.index >= self.point_num {
+                f.write_str(" inactive")?;
+            }
+            if p.is_up() {
+                f.write_str(" up")?;
+            }
+            f.write_str("}")?;
+        }
+        f.write_str(" raw=[")?;
+        for (i, byte) in self.raw.iter().enumerate() {
             if i > 0 {
                 f.write_str(" ")?;
             }
@@ -310,45 +401,57 @@ impl fmt::Display for Chsc6xReport {
     }
 }
 
-/// Typed decode failure — a mis-sized read is reported, never indexed past
-/// and never panicked on.
+/// Typed decode failure — a bad read is reported, never indexed past and
+/// never panicked on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chsc6xDecodeError {
-    /// Fewer bytes than the selected encoding needs (a truncated I2C read).
+    /// Fewer bytes than the layout needs (a truncated I2C read).
     ShortBuffer {
         /// Bytes actually supplied.
         got: usize,
-        /// Bytes the encoding needs (`encoding.read_len()`).
+        /// Bytes the layout needs (`encoding.read_len()`).
         expected: usize,
     },
-    /// More bytes than the selected encoding's fixed read — a mis-sized
-    /// transaction. Rejected rather than ignored: silently decoding the first
-    /// N bytes of a longer buffer is exactly how a wrong-register read turns
-    /// into plausible-looking coordinates.
+    /// More bytes than the layout's fixed read — a mis-sized transaction.
+    /// Rejected rather than ignored: silently decoding the first N bytes of a
+    /// longer buffer is exactly how a wrong-register read turns into
+    /// plausible-looking coordinates.
     LongBuffer {
         /// Bytes actually supplied.
         got: usize,
-        /// Bytes the encoding expects (`encoding.read_len()`).
+        /// Bytes the layout expects (`encoding.read_len()`).
         expected: usize,
+    },
+    /// A frame with no real data: every byte `0x00` (nothing driving the
+    /// bus) or every byte `0xFF` (an uninitialised/failed read). Upstream
+    /// returns `-OS_ERROR` for these. Callers must treat them as **no
+    /// contact** — the `0xFF` frame in particular decodes to a believable
+    /// `(4095, 4095)` if the check is skipped, which must never reach the
+    /// UI as a touch.
+    DegenerateFrame {
+        /// `true` for the all-`0xFF` frame, `false` for all-`0x00`.
+        all_ones: bool,
     },
 }
 
 impl fmt::Display for Chsc6xDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Chsc6xDecodeError::ShortBuffer { got, expected } => {
-                write!(
-                    f,
-                    "chsc6x read truncated: got {} byte(s), layout needs {}",
-                    got, expected
-                )
+            Chsc6xDecodeError::ShortBuffer { got, expected } => write!(
+                f,
+                "chsc6x read truncated: got {} byte(s), layout needs {}",
+                got, expected
+            ),
+            Chsc6xDecodeError::LongBuffer { got, expected } => write!(
+                f,
+                "chsc6x read over-long: got {} byte(s), layout expects exactly {}",
+                got, expected
+            ),
+            Chsc6xDecodeError::DegenerateFrame { all_ones: true } => {
+                f.write_str("chsc6x frame is all 0xFF (no real data; treat as no contact)")
             }
-            Chsc6xDecodeError::LongBuffer { got, expected } => {
-                write!(
-                    f,
-                    "chsc6x read over-long: got {} byte(s), layout expects exactly {}",
-                    got, expected
-                )
+            Chsc6xDecodeError::DegenerateFrame { all_ones: false } => {
+                f.write_str("chsc6x frame is all 0x00 (no real data; treat as no contact)")
             }
         }
     }
@@ -356,51 +459,20 @@ impl fmt::Display for Chsc6xDecodeError {
 
 impl std::error::Error for Chsc6xDecodeError {}
 
-/// The contact policy: press byte **and** INT line must both say "down".
+/// Decode one 16-byte status burst.
 ///
-/// - `press_byte == 0` is [`Chsc6xSample::Released`] (the documented
-///   protocol meaning of byte `[0]`).
-/// - A **deasserted (high) INT line vetoes** a `0x01` press byte. This is
-///   the "INT high while the press byte says down" resolution: the INT line
-///   is the more reliable press signal (LovyanGFX), a deasserted line means
-///   no finger is on the glass, and the conservative choice is the one that
-///   cannot fabricate a phantom touch — a stale `0x01` therefore reads as
-///   [`Chsc6xSample::Released`], with `press_byte` preserved in the
-///   [`Chsc6xReport`] so the disagreement stays visible.
-///
-/// The *other* direction is deliberately NOT symmetric: with INT asserted
-/// but `press_byte == 0` this returns `false` (released) even though
-/// LovyanGFX's caveat says that combination can be a real press. Reporting
-/// a touch with no contact byte would fabricate contacts out of bus noise;
-/// reporting a release for a real press loses a tap instead. Losing is the
-/// recoverable failure, and the report's `signals_disagree()` + raw bytes
-/// make the situation obvious in the bring-up log. If hardware shows
-/// `press_byte == 0` during real contacts, flip this ONE function to
-/// `int_asserted || press_byte != 0` — every caller and test goes through
-/// it.
-pub fn contact_asserted(press_byte: u8, int_asserted: bool) -> bool {
-    int_asserted && press_byte != 0
-}
-
-/// Decode one status burst into a [`Chsc6xReport`].
-///
-/// Pure: no I2C, no clock, no GPIO — the caller reads the bytes and samples
-/// the INT level, this decides what they mean. `int_asserted` is `true` when
-/// the **active-low** INT line reads LOW.
+/// Pure: no I2C, no clock, no GPIO, and **no INT line** — the INT signal is
+/// unused upstream (the driver polls) and, by construction here, cannot
+/// influence a decoded result; attach an observation afterwards with
+/// [`Chsc6xReport::with_int_asserted`] if you want it in the log.
 ///
 /// Returns [`Chsc6xDecodeError`] for any buffer whose length is not exactly
-/// `encoding.read_len()` (see that enum for why an over-long buffer is an
-/// error rather than a tolerated extra). Never panics on any input,
-/// including empty and garbage buffers.
-///
-/// Concretely for the module doc's byte-width diagnostic: the 6-byte read it
-/// asks for is a valid [`Chsc6xEncoding::Bits12Le`] input and a
-/// [`Chsc6xDecodeError::LongBuffer`] under [`Chsc6xEncoding::Bits8`]. Decode
-/// it as `Bits12Le`.
+/// `encoding.read_len()` (16), and for the degenerate all-`0x00`/all-`0xFF`
+/// frames. `point_num == 0` is **not** an error — it is the normal no-contact
+/// frame. Never panics on any input, including empty and garbage buffers.
 pub fn decode_sample(
     buf: &[u8],
     encoding: Chsc6xEncoding,
-    int_asserted: bool,
 ) -> Result<Chsc6xReport, Chsc6xDecodeError> {
     let expected = encoding.read_len();
     if buf.len() < expected {
@@ -416,40 +488,54 @@ pub fn decode_sample(
         });
     }
 
-    let press_byte = buf[CHSC6X_IDX_PRESS];
-    let raw_xy = match encoding {
-        // The 8-bit layout reads `[2]` and `[4]` as the values themselves;
-        // `[1]`/`[3]` are unused (and are NOT high bytes here — see the
-        // 12-bit arm).
-        Chsc6xEncoding::Bits8 => (buf[CHSC6X_IDX_X] as u16, buf[CHSC6X_IDX_Y] as u16),
-        // 12-bit: little-endian pairs at `[2..4]` / `[4..6]`, masked to the
-        // documented 12 significant bits.
-        Chsc6xEncoding::Bits12Le => (
-            u16::from_le_bytes([buf[CHSC6X_IDX_X], buf[CHSC6X_IDX_X + 1]]) & 0x0FFF,
-            u16::from_le_bytes([buf[CHSC6X_IDX_Y], buf[CHSC6X_IDX_Y + 1]]) & 0x0FFF,
-        ),
-    };
+    // Degenerate frames first: `0xFF` decodes to a perfectly plausible
+    // (4095, 4095), and `0x00` decodes to (0, 0) with point_num 0 — both are
+    // "nothing real", and both must be visible as such rather than as a
+    // no-contact that looks like a valid frame.
+    if buf.iter().all(|&b| b == 0x00) {
+        return Err(Chsc6xDecodeError::DegenerateFrame { all_ones: false });
+    }
+    if buf.iter().all(|&b| b == 0xFF) {
+        return Err(Chsc6xDecodeError::DegenerateFrame { all_ones: true });
+    }
 
-    let mut raw = [0u8; CHSC6X_MAX_READ_LEN];
-    raw[..expected].copy_from_slice(buf);
+    let point_num = buf[CHSC6X_IDX_POINT_NUM] & CHSC6X_POINT_NUM_MASK;
 
-    let sample = if contact_asserted(press_byte, int_asserted) {
-        Chsc6xSample::Touched {
-            x: raw_xy.0,
-            y: raw_xy.1,
-        }
-    } else {
-        Chsc6xSample::Released
-    };
+    let mut points = [Chsc6xPoint {
+        index: 0,
+        flag: 0,
+        id: 0,
+        skipped: false,
+        x: 0,
+        y: 0,
+    }; CHSC6X_MAX_POINTS];
+    for (i, slot) in points.iter_mut().enumerate() {
+        let base = point_offset(i);
+        // High nibble of the first byte is the event flag, its low nibble is
+        // X bits 11:8. Same split for the third byte and Y.
+        let flag = buf[base] >> 4;
+        let x = (((buf[base] & 0x0F) as u16) << 8) | buf[base + 1] as u16;
+        let y = (((buf[base + 2] & 0x0F) as u16) << 8) | buf[base + 3] as u16;
+        let id = buf[base + 2] >> 4;
+        *slot = Chsc6xPoint {
+            index: i as u8,
+            flag,
+            id,
+            skipped: (buf[base] & CHSC6X_SKIP_MASK) == CHSC6X_SKIP_MASK,
+            x,
+            y,
+        };
+    }
+
+    let mut raw = [0u8; CHSC6X_READ_LEN];
+    raw.copy_from_slice(buf);
 
     Ok(Chsc6xReport {
-        sample,
-        press_byte,
-        int_asserted,
         encoding,
-        raw_xy,
+        point_num,
+        points,
         raw,
-        raw_len: expected,
+        int_asserted: None,
     })
 }
 
@@ -462,12 +548,12 @@ pub fn decode_sample(
 /// GT911 path has no press-stability filter at all — `TouchDriver::poll_event`
 /// emits `Pressed` from the first buffer-ready frame with a non-zero count,
 /// because the GT911 only publishes complete frames behind that handshake.
-/// The CHSC6x has no ready/clear register, so every poll is a live read of a
-/// bare INT level; a contact landing or rolling off near a panel edge can
-/// chatter for a few frames and a single frame taken exactly at contact can
-/// carry a garbage coordinate. Two report periods (the CHSC6x reports on the
-/// order of 10 ms, the same ~100 Hz class as the GT911) is enough to reject
-/// that without adding perceptible tap latency.
+/// The CHSC6x has no ready/clear register: every poll is a live read, so a
+/// contact landing or rolling off near a panel edge can chatter for a frame
+/// or two and a single frame taken exactly at contact can carry a garbage
+/// coordinate. Upstream polls on an **8 ms** period, so 20 ms is two to
+/// three consecutive reports — enough to reject that without adding
+/// perceptible tap latency, and far below the 100 ms human-tap scale.
 ///
 /// `GT911_MIN_RELIABLE_TAP_MS` is *not* reusable as this window: that
 /// constant is a floor on how long a human tap lasts / how long the asleep
@@ -478,36 +564,35 @@ pub fn decode_sample(
 pub const CHSC6X_MIN_PRESS_STABLE_MS: u64 = 20;
 
 /// How long a press must be unobserved before [`Chsc6xDebouncer::poll_silence`]
-/// infers the release the INT line never delivered.
+/// infers the release the frame never delivered.
 ///
 /// Same value, and same reasoning, as the GT911 driver's private
 /// `SILENCE_RELEASE_DEBOUNCE_MS` (`firmware/src/ui/touch.rs`): comfortably
-/// longer than the controller's native report interval plus bus jitter, and
-/// well under the human perception of release lag. It cannot simply alias
-/// that constant — it is private to the firmware crate's hardware half, and
-/// it describes different silicon — so it is declared here, kept numerically
-/// equal so the two drivers do not diverge in feel, and cross-referenced in
-/// both directions.
+/// above upstream's 8 ms poll period plus I2C jitter (~2 ms per blocking
+/// read), and well under the human perception of release lag. It cannot
+/// simply alias that constant — it is private to the firmware crate's
+/// hardware half, and it describes different silicon — so it is declared
+/// here, kept numerically equal so the two drivers do not diverge in feel,
+/// and cross-referenced in both directions.
 pub const CHSC6X_RELEASE_SILENCE_MS: u64 = 40;
 
 /// Maximum poll gap that still guarantees a human tap is observable, in
-/// milliseconds — **aliased** from [`GT911_MIN_RELIABLE_TAP_MS`] rather
-/// than re-declared.
+/// milliseconds — **aliased** from [`GT911_MIN_RELIABLE_TAP_MS`] rather than
+/// re-declared.
 ///
-/// The CHSC6x shares the GT911's decisive property: it does **not queue**
-/// events. A tap whose whole press-then-release cycle happens between two
-/// polls is lost outright by the controller, not merely delayed by this
+/// The CHSC6x shares the GT911's decisive property: the frame is a snapshot,
+/// not a queue, so a tap whose whole press-then-release cycle happens between
+/// two polls is lost outright by the controller, not merely delayed by this
 /// module. That is the same failure mode the GT911 floor exists to bound,
 /// with the same human-tap timescale, so the same number applies — aliasing
-/// it means a future change to the GT911 floor automatically applies here
-/// too (pinned by
-/// `poll_gap_floor_is_the_gt911_constant_and_dominates_the_windows`).
+/// it means a future change to the GT911 floor automatically applies here too
+/// (pinned by `poll_gap_floor_is_the_gt911_constant_and_dominates_the_windows`).
 pub const CHSC6X_MAX_POLL_GAP_MS: u64 = GT911_MIN_RELIABLE_TAP_MS;
 
 /// Timing knobs for [`Chsc6xDebouncer`]. Defaults are
 /// [`CHSC6X_MIN_PRESS_STABLE_MS`] / [`CHSC6X_RELEASE_SILENCE_MS`]; they are
-/// fields (not just constants) so a bring-up run can shorten the press
-/// window and see whether a suspect panel is simply chattering.
+/// fields (not just constants) so a bring-up run can shorten the press window
+/// and see whether a suspect panel is simply chattering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chsc6xDebounceConfig {
     /// Continuous-contact time before a press is reported.
@@ -529,7 +614,7 @@ impl Default for Chsc6xDebounceConfig {
 ///
 /// Raw rather than screen coordinates on purpose: the caller owns the single
 /// [`Chsc6xTransform`] (one `let` at the top of its poll loop) and this event
-/// carries what the wire said, so correcting the orientation later is a
+/// carries what the wire said, so correcting the rotation later is a
 /// transform-config change, not a change at every call site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chsc6xEvent {
@@ -560,9 +645,9 @@ struct Contact {
 /// Mirrors the GT911 path's intent in `firmware/src/ui/touch.rs::poll_event`:
 /// one contact produces exactly one `Pressed`, coordinate changes become
 /// `Moved`, and the end of the contact becomes exactly one `Released` —
-/// either from an explicit [`Chsc6xSample::Released`] sample (INT line high)
-/// or inferred from silence when no sample arrives at all. On top of that it
-/// applies the press-stability window described at
+/// either from a frame that reports a lift (`point_num == 0` or an explicit
+/// [`CHSC6X_FLAG_UP`] point) or inferred from silence when no frame arrives
+/// at all. On top of that it applies the press-stability window described at
 /// [`CHSC6X_MIN_PRESS_STABLE_MS`]; the GT911 path needs no such window
 /// because its buffer-ready handshake already guarantees whole frames.
 ///
@@ -606,17 +691,17 @@ impl Chsc6xDebouncer {
         matches!(self.contact, Some(c) if c.reported)
     }
 
-    /// Feed one fresh decoded sample. Returns the gesture event it completed,
-    /// if any.
+    /// Feed one fresh sample — normally [`Chsc6xReport::sample`] of a decoded
+    /// frame. Returns the gesture event it completed, if any.
     ///
     /// - A press is only reported once it has been continuously present for
     ///   `press_stable_ms`; before that, samples only advance the candidate.
     /// - A candidate that ends before that window emits **nothing** (that is
     ///   the bounce being rejected).
     /// - An explicit [`Chsc6xSample::Released`] ends a reported contact
-    ///   immediately — the INT line deasserting is a real edge, not silence
-    ///   (mirrors the GT911's explicit zero-count frame, which also releases
-    ///   without waiting for the debounce).
+    ///   immediately — a lift frame is a real event, not silence (mirrors the
+    ///   GT911's explicit zero-count frame, which also releases without
+    ///   waiting for the debounce).
     /// - `now_ms` moving backwards cannot fabricate an event: the windows use
     ///   saturating arithmetic.
     pub fn update(&mut self, now_ms: u64, sample: Chsc6xSample) -> Option<Chsc6xEvent> {
@@ -674,13 +759,13 @@ impl Chsc6xDebouncer {
         }
     }
 
-    /// Call even when no fresh sample arrived (e.g. the INT line produced no
-    /// new edge, or the caller polls on a timer): infers the release from
-    /// `release_silence_ms` of silence since the last `Touched` sample.
+    /// Call even when no fresh frame arrived (e.g. the caller polls on a
+    /// timer): infers the release from `release_silence_ms` of silence since
+    /// the last `Touched` sample.
     ///
-    /// This is the release path the INT line cannot always provide — when a
-    /// finger lifts and the controller emits no further edge on this board's
-    /// wiring, nothing else would ever end the gesture.
+    /// This is the release path a snapshot frame cannot always provide — if
+    /// a poll is skipped or a lift frame is missed entirely, nothing else
+    /// would ever end the gesture.
     pub fn poll_silence(&mut self, now_ms: u64) -> Option<Chsc6xEvent> {
         let contact = self.contact?;
         if !silence_implies_release(now_ms, contact.last_seen_ms, self.config.release_silence_ms) {
@@ -700,72 +785,117 @@ impl Chsc6xDebouncer {
 
 // ─── coordinate transform ──────────────────────────────────────────────────
 
-/// How the controller's native axes map onto the landscape UI.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Chsc6xOrientation {
-    /// The panel's axes are **swapped and both mirrored** relative to the
-    /// landscape UI — Meshtastic's working implementation for this exact
-    /// panel:
-    ///
-    /// ```text
-    /// x = (native.1 - 1) - raw_y
-    /// y = (native.0 - 1) - raw_x
-    /// ```
-    ///
-    /// With `native == CHSC6X_NATIVE_EXTENT == (240, 320)` that is the
-    /// documented `x = 320 - 1 - raw_y`, `y = 240 - 1 - raw_x`.
-    #[default]
-    SwappedMirrored,
-    /// Pass-through (`x = raw_x`, `y = raw_y`). No known panel needs it;
-    /// it exists so a bring-up run can log raw and transformed values side
-    /// by side and identify the axis assignment without editing this module.
-    Identity,
+/// The four rotation formulas from the hardware-verified WADA implementation
+/// (`applyPointRotation`, `HeltecV4CapTouch.cpp:116-160`).
+///
+/// `W` = [`Chsc6xTransform::native`]`.0` (240 on this panel) and `H` =
+/// [`Chsc6xTransform::native`]`.1` (320), so `px`/`py` are the raw portrait
+/// coordinates and `lx`/`ly` the UI coordinates:
+///
+/// | Variant | Formula | Output extent |
+/// |---------|---------|---------------|
+/// | [`Chsc6xRotation::Deg0`] | `lx = px`, `ly = py` | `W × H` (portrait) |
+/// | [`Chsc6xRotation::Deg90`] | `lx = (H-1) - py`, `ly = px` | `H × W` (landscape) |
+/// | [`Chsc6xRotation::Deg180`] | `lx = (W-1) - px`, `ly = (H-1) - py` | `W × H` (portrait) |
+/// | [`Chsc6xRotation::Deg270`] | `lx = py`, `ly = (W-1) - px` | `H × W` (landscape) |
+///
+/// # These are named by FORMULA, and the display rotation is NOT the
+/// # variant name
+///
+/// The raw frame is already **180° off** the panel's rotation-0 MADCTL
+/// baseline, so a landscape display uses the "+180" case: a display at
+/// 90° selects [`Chsc6xRotation::Deg270`], and a display at 270° selects
+/// [`Chsc6xRotation::Deg90`]. That is why [`CHSC6X_UI_ROTATION`] exists as a
+/// named, hardware-verified constant instead of being computed from the
+/// display driver's rotation at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chsc6xRotation {
+    /// Identity: `lx = px`, `ly = py`. Portrait output.
+    Deg0,
+    /// `lx = (H-1) - py`, `ly = px`. Landscape output.
+    Deg90,
+    /// `lx = (W-1) - px`, `ly = (H-1) - py`. Portrait output.
+    Deg180,
+    /// `lx = py`, `ly = (W-1) - px`. Landscape output.
+    Deg270,
 }
 
-/// The one place the raw→screen mapping lives.
+impl Default for Chsc6xRotation {
+    /// Defaults to the verify-on-hardware selection, never to a
+    /// mathematical "no rotation": see [`CHSC6X_UI_ROTATION`].
+    fn default() -> Self {
+        CHSC6X_UI_ROTATION
+    }
+}
+
+/// The rotation case this panel's UI uses — a **hardware-verified
+/// constant, not something to derive at runtime**. Confirm it with the
+/// 4-corner tap test described in the module doc before trusting it.
 ///
-/// Callers hold ONE of these (constructed once, defaulted, or overridden
-/// from config) and call [`Chsc6xTransform::to_screen`] on every raw
-/// coordinate; correcting the mapping after hardware bring-up is a change to
-/// this value's `orientation`/`native`, never a change at call sites.
+/// `Deg270` is the current best evidence, from two independent angles:
+///
+/// - The firmware drives this class of display at `mipidsi::Rotation::Deg90`
+///   (`firmware/src/ui/display.rs`), i.e. a 320 × 240 landscape logical
+///   frame, and because the controller's raw frame is 180° off the
+///   rotation-0 MADCTL baseline, a 90° display selects the 270 formula.
+/// - That formula is *identical* to the transform this repo already ships
+///   and has verified for its GT911-on-the-same-display-rotation path
+///   (`firmware/src/ui/platform.rs::dispatch_touch`): `lx = raw_y`,
+///   `ly = (240 - 1) - raw_x` — the same two lines this variant expands to
+///   (pinned by `deg90_display_selects_the_deg270_formula`).
+///
+/// Note this is **not** Meshtastic's mapping for this panel
+/// (`(319 - py, 239 - px)`, i.e. what you get when a 180°-off baseline is
+/// composed with a *different* MADCTL convention). Meshtastic's mapping is
+/// not the same function as any of the four cases above (they necessarily
+/// agree at a couple of points — the raw and UI corners overlap — but
+/// disagree everywhere else), which is exactly why the rotation is declared
+/// here as a checked constant rather than copied from another project's
+/// driver.
+pub const CHSC6X_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg270;
+
+/// The one place the raw→UI mapping lives.
+///
+/// Callers hold ONE of these (constructed once, defaulted, or overridden from
+/// config) and call [`Chsc6xTransform::to_screen`] on every raw coordinate;
+/// correcting the rotation after hardware bring-up is a change to this
+/// value's `rotation` (or [`CHSC6X_UI_ROTATION`]), never a change at call
+/// sites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chsc6xTransform {
-    /// Axis mapping.
-    pub orientation: Chsc6xOrientation,
-    /// The controller's native extent — `(max_raw_x + 1, max_raw_y + 1)`,
-    /// i.e. the *inclusive* maximum is `native.0 - 1` / `native.1 - 1`.
+    /// Which of the four verified formulas applies. See
+    /// [`CHSC6X_UI_ROTATION`] for why this is a constant.
+    pub rotation: Chsc6xRotation,
+    /// The controller's native extent — `(W, H)` = `(max_raw_x + 1,
+    /// max_raw_y + 1)`, i.e. the *inclusive* maximum is `W - 1` / `H - 1`.
     ///
-    /// Parameterised (rather than fixed to [`CHSC6X_NATIVE_EXTENT`]) because
-    /// it is exactly what the module doc's byte-width ambiguity changes: an
-    /// 8-bit report may span `0..=255` and need `(240, 256)`, while a 12-bit
-    /// report spans `0..=319` and needs `(240, 320)`.
+    /// Defaults to [`CHSC6X_NATIVE_EXTENT`] (240 × 320), which is what the
+    /// controller actually reports at scale 1.0. Parameterised only so a
+    /// differently-sized panel (or a test) can state its own.
     pub native: (u16, u16),
 }
 
 impl Default for Chsc6xTransform {
     fn default() -> Self {
         Self {
-            orientation: Chsc6xOrientation::default(),
+            rotation: CHSC6X_UI_ROTATION,
             native: CHSC6X_NATIVE_EXTENT,
         }
     }
 }
 
 impl Chsc6xTransform {
-    /// Build a transform from an explicit orientation and native extent.
-    pub const fn new(orientation: Chsc6xOrientation, native: (u16, u16)) -> Self {
-        Self {
-            orientation,
-            native,
-        }
+    /// Build a transform from an explicit rotation and native extent.
+    pub const fn new(rotation: Chsc6xRotation, native: (u16, u16)) -> Self {
+        Self { rotation, native }
     }
 
-    /// The UI extent this transform produces (the native extent with its axes
-    /// swapped, for [`Chsc6xOrientation::SwappedMirrored`]).
+    /// The UI extent this transform produces: `(W, H)` for the portrait
+    /// cases, `(H, W)` for the landscape ones.
     pub const fn screen_extent(&self) -> (u16, u16) {
-        match self.orientation {
-            Chsc6xOrientation::SwappedMirrored => (self.native.1, self.native.0),
-            Chsc6xOrientation::Identity => self.native,
+        match self.rotation {
+            Chsc6xRotation::Deg0 | Chsc6xRotation::Deg180 => self.native,
+            Chsc6xRotation::Deg90 | Chsc6xRotation::Deg270 => (self.native.1, self.native.0),
         }
     }
 
@@ -773,86 +903,75 @@ impl Chsc6xTransform {
     ///
     /// # Off-by-one
     ///
-    /// The `- 1` is Meshtastic's working formula for this panel and encodes
-    /// the assumption that a raw coordinate is an *inclusive* pixel index
-    /// (raw `0` = first pixel, raw `native.1 - 1` = last pixel) and that the
-    /// UI draws inclusive `0..=319` / `0..=239`. If a bring-up run shows the
-    /// whole image offset by exactly one pixel at one edge, or a one-pixel
-    /// band that no raw coordinate can reach, the fix is the arithmetic
-    /// here — nowhere else.
+    /// Every mirrored case subtracts from `W - 1` / `H - 1`, encoding the
+    /// assumption that a raw coordinate is an *inclusive* pixel index
+    /// (`0` = first pixel, `extent - 1` = last) and the same for the UI. If a
+    /// bring-up run shows the whole image offset by exactly one pixel at one
+    /// edge, or a one-pixel band no raw coordinate can reach, the fix is the
+    /// arithmetic here — nowhere else.
     ///
     /// # Edge clamp
     ///
     /// Results are clamped into the screen rect rather than returned raw: a
-    /// 12-bit report decoded against a 240-wide native extent (or plain bus
-    /// garbage) would otherwise yield negative or screen-sized-exceeded
-    /// coordinates. A UI must never be handed a coordinate outside its own
-    /// rect, so an out-of-range sample pins to the nearest edge instead.
-    /// That makes an edge slide indistinguishable from an out-of-range
-    /// sample *in the transformed value*, which is why the untransformed raw
-    /// value travels separately in [`Chsc6xReport::raw_xy`] /
-    /// [`Chsc6xEvent::raw`] — log both during bring-up.
+    /// glitched frame can carry `x`/`y` up to `4095`, which would otherwise
+    /// yield negative or out-of-screen coordinates. A UI must never be handed
+    /// a coordinate outside its own rect, so an out-of-range sample pins to
+    /// the nearest edge. That makes an edge slide indistinguishable from an
+    /// out-of-range sample *in the transformed value*, which is why the
+    /// untransformed raw value travels separately in
+    /// [`Chsc6xReport::points`] / [`Chsc6xEvent::raw`] — log both during
+    /// bring-up.
     pub fn to_screen(&self, raw: (u16, u16)) -> (i32, i32) {
-        let (nx, ny) = self.native;
-        let (max_x, max_y) = (nx.saturating_sub(1), ny.saturating_sub(1));
-        let (x, y) = match self.orientation {
-            Chsc6xOrientation::SwappedMirrored => {
-                (max_y as i32 - raw.1 as i32, max_x as i32 - raw.0 as i32)
-            }
-            Chsc6xOrientation::Identity => (raw.0 as i32, raw.1 as i32),
+        let (w, h) = self.native;
+        let (wx, hy) = (w.saturating_sub(1), h.saturating_sub(1));
+        let (px, py) = (raw.0 as i32, raw.1 as i32);
+        let (lx, ly) = match self.rotation {
+            Chsc6xRotation::Deg0 => (px, py),
+            Chsc6xRotation::Deg90 => (hy as i32 - py, px),
+            Chsc6xRotation::Deg180 => (wx as i32 - px, hy as i32 - py),
+            Chsc6xRotation::Deg270 => (py, wx as i32 - px),
         };
-        // Clamp against the orientation's own output extent (swapped for
-        // `SwappedMirrored`, native for `Identity`) — not against `native`
-        // directly, which would clip a swapped mapping one axis early.
         let (screen_w, screen_h) = self.screen_extent();
         (
-            x.clamp(0, screen_w.saturating_sub(1) as i32),
-            y.clamp(0, screen_h.saturating_sub(1) as i32),
+            lx.clamp(0, screen_w.saturating_sub(1) as i32),
+            ly.clamp(0, screen_h.saturating_sub(1) as i32),
         )
     }
 
     /// Inverse of [`Chsc6xTransform::to_screen`], for tests, log round-trips
-    /// and (later) hit-testing screen coordinates back to raw ones.
+    /// and (later) hit-testing UI coordinates back to raw ones.
     ///
-    /// Deliberately NOT a copy of `to_screen`'s arithmetic: the mapping is a
-    /// transpose plus a mirror per axis, and a transpose is only its own
-    /// inverse in a SQUARE rect. With `native == (240, 320)` the two maxima
-    /// differ (`239` vs `319`), so feeding a screen coordinate back through
-    /// `to_screen` shifts it by `319 - 239 = 80` px. Hence the inverse
-    /// subtracts screen x from the native-Y maximum and screen y from the
-    /// native-X maximum — the round-trip tests
-    /// (`transform_round_trips_all_four_corners_and_the_centre`) pin that,
-    /// so a future corrected mapping cannot leave this half stale.
+    /// Re-derived per rotation rather than assumed: the mappings are not
+    /// transposes here, and the two landscape cases are *different* functions
+    /// (`Deg90` mirrors Y then swaps, `Deg270` swaps then mirrors Y), so a
+    /// copy of `to_screen`'s arithmetic would be wrong for every case but
+    /// the identity. The round-trip tests pin all four.
     pub fn from_screen(&self, screen: (i32, i32)) -> (u16, u16) {
-        let (nx, ny) = self.native;
-        let (max_x, max_y) = (nx.saturating_sub(1), ny.saturating_sub(1));
-        // Screen x is the native y axis (and vice versa), so the inverse
-        // subtracts from the OPPOSITE maximum. Saturating: `from_screen`
-        // accepts arbitrary `i32`s, including `i32::MIN` (a caller bug, but
-        // not a panic).
-        let (raw_x, raw_y) = match self.orientation {
-            Chsc6xOrientation::SwappedMirrored => (
-                (max_x as i32).saturating_sub(screen.1),
-                (max_y as i32).saturating_sub(screen.0),
-            ),
-            Chsc6xOrientation::Identity => (screen.0, screen.1),
+        let (w, h) = self.native;
+        let (wx, hy) = (w.saturating_sub(1) as i32, h.saturating_sub(1) as i32);
+        let (lx, ly) = screen;
+        let (px, py) = match self.rotation {
+            Chsc6xRotation::Deg0 => (lx, ly),
+            // lx = hy - py, ly = px
+            Chsc6xRotation::Deg90 => (ly, hy.saturating_sub(lx)),
+            // lx = wx - px, ly = hy - py
+            Chsc6xRotation::Deg180 => (wx.saturating_sub(lx), hy.saturating_sub(ly)),
+            // lx = py, ly = wx - px
+            Chsc6xRotation::Deg270 => (wx.saturating_sub(ly), lx),
         };
-        (
-            raw_x.clamp(0, max_x as i32) as u16,
-            raw_y.clamp(0, max_y as i32) as u16,
-        )
+        (px.clamp(0, wx) as u16, py.clamp(0, hy) as u16)
     }
 }
 
-/// The documented default mapping, as a free function: raw controller
-/// coordinates + native extent → landscape UI pixels.
+/// The default mapping, as a free function: raw controller coordinates +
+/// native extent + rotation → UI pixels.
 ///
-/// Equivalent to `Chsc6xTransform::new(Chsc6xOrientation::SwappedMirrored,
-/// native).to_screen(raw)` (pinned by a test). Prefer
-/// [`Chsc6xTransform`] in driver code — it keeps the orientation/native
-/// choice in one value instead of threaded through every call.
-pub fn to_screen(raw: (u16, u16), native: (u16, u16)) -> (i32, i32) {
-    Chsc6xTransform::new(Chsc6xOrientation::SwappedMirrored, native).to_screen(raw)
+/// Equivalent to `Chsc6xTransform::new(rotation, native).to_screen(raw)`
+/// (pinned by a test). Prefer [`Chsc6xTransform`] in driver code — it keeps
+/// the rotation/native choice in one value instead of threaded through every
+/// call.
+pub fn to_screen(raw: (u16, u16), native: (u16, u16), rotation: Chsc6xRotation) -> (i32, i32) {
+    Chsc6xTransform::new(rotation, native).to_screen(raw)
 }
 
 #[cfg(test)]
@@ -875,202 +994,266 @@ mod tests {
         fn next_u8(&mut self) -> u8 {
             (self.next_u32() >> 8) as u8
         }
-
-        fn next_usize(&mut self, modulo: usize) -> usize {
-            (self.next_u32() as usize) % modulo
-        }
     }
 
-    /// A 5-byte burst for the 8-bit layout.
-    fn burst8(press: u8, x: u8, y: u8) -> [u8; CHSC6X_READ_LEN] {
-        [press, 0x00, x, 0x00, y]
+    /// A 16-byte frame with `point_num` set and no other bytes touched.
+    fn empty_frame(point_num: u8) -> [u8; CHSC6X_READ_LEN] {
+        let mut f = [0u8; CHSC6X_READ_LEN];
+        // Keep it non-degenerate: b[1] is unused by the layout but must not
+        // make the frame look like an all-zero bus read.
+        f[1] = 0xA5;
+        f[CHSC6X_IDX_POINT_NUM] = point_num;
+        f
     }
 
-    /// A 6-byte burst for the 12-bit layout.
-    fn burst12(press: u8, x: u16, y: u16) -> [u8; CHSC6X_READ_LEN_12BIT] {
-        let [x_lo, x_hi] = x.to_le_bytes();
-        let [y_lo, y_hi] = y.to_le_bytes();
-        [press, 0x00, x_lo, x_hi, y_lo, y_hi]
+    /// Write one point slot into a frame: 12-bit big-endian pairs with the
+    /// flag/id nibbles packed into the high nibbles of the X/Y high bytes.
+    fn set_point(frame: &mut [u8; CHSC6X_READ_LEN], slot: usize, flag: u8, id: u8, x: u16, y: u16) {
+        let base = point_offset(slot);
+        frame[base] = (flag << 4) | ((x >> 8) as u8 & 0x0F);
+        frame[base + 1] = (x & 0xFF) as u8;
+        frame[base + 2] = (id << 4) | ((y >> 8) as u8 & 0x0F);
+        frame[base + 3] = (y & 0xFF) as u8;
     }
 
-    fn decode8(buf: &[u8], int_asserted: bool) -> Chsc6xReport {
-        decode_sample(buf, Chsc6xEncoding::Bits8, int_asserted).expect("8-bit burst must decode")
+    /// Build a one-point frame at `(x, y)` with flag `flag`, id 0.
+    fn one_point(x: u16, y: u16) -> [u8; CHSC6X_READ_LEN] {
+        let mut frame = empty_frame(1);
+        set_point(&mut frame, 0, CHSC6X_FLAG_DOWN, 0, x, y);
+        frame
     }
 
-    fn decode12(buf: &[u8], int_asserted: bool) -> Chsc6xReport {
-        decode_sample(buf, Chsc6xEncoding::Bits12Le, int_asserted)
-            .expect("12-bit burst must decode")
+    fn decode(frame: &[u8]) -> Chsc6xReport {
+        decode_sample(frame, Chsc6xEncoding::Bits12Be).expect("valid frame must decode")
     }
 
-    // ── decode: release / press ──────────────────────────────────────────
+    fn decoded_sample(frame: &[u8]) -> Chsc6xSample {
+        decode(frame).sample()
+    }
+
+    // ── frame layout: point count and degenerate frames ──────────────────
 
     #[test]
-    fn zero_press_byte_is_released() {
-        let r = decode8(&burst8(0x00, 0x12, 0x34), false);
-        assert_eq!(r.sample, Chsc6xSample::Released);
-        assert_eq!(r.press_byte, 0x00);
-        assert!(!r.int_asserted);
-        assert!(!r.signals_disagree());
+    fn point_num_zero_is_a_release_not_an_error() {
+        let r = decode(&empty_frame(0));
+        assert_eq!(r.point_num, 0);
+        assert_eq!(r.sample(), Chsc6xSample::Released);
+        assert_eq!(r.active_points().count(), 0);
     }
 
     #[test]
-    fn zero_press_byte_is_released_even_with_int_asserted() {
-        // Documented asymmetric policy (see `contact_asserted`): INT low but
-        // no contact byte is NOT promoted to a touch — a phantom coordinate
-        // is worse than a lost tap. The disagreement stays visible, which is
-        // what a bring-up run keys on if hardware turns out to need the
-        // other policy.
-        let r = decode8(&burst8(0x00, 0x12, 0x34), true);
-        assert_eq!(r.sample, Chsc6xSample::Released);
-        assert_eq!(r.raw_xy, (0x12, 0x34));
-        assert!(
-            r.signals_disagree(),
-            "INT low + press byte 0 must be flagged for bring-up logging"
+    fn all_zero_frame_is_a_typed_error() {
+        let frame = [0u8; CHSC6X_READ_LEN];
+        assert_eq!(
+            decode_sample(&frame, Chsc6xEncoding::Bits12Be),
+            Err(Chsc6xDecodeError::DegenerateFrame { all_ones: false })
         );
     }
 
     #[test]
-    fn int_deasserted_vetoes_a_press_byte() {
-        // The required conflict case: press byte says down, INT line high.
-        // INT is the more reliable signal, so this resolves to Released.
-        let r = decode8(&burst8(0x01, 0x78, 0xC8), false);
-        assert_eq!(r.sample, Chsc6xSample::Released);
-        assert_eq!(r.press_byte, 0x01, "the disputed byte is kept verbatim");
-        assert!(!r.int_asserted);
-        assert!(r.signals_disagree());
+    fn all_ones_frame_is_a_typed_error_not_a_touch_at_4095() {
+        // The reason this check exists: `0xFF` bytes decode to
+        // (0x0FFF, 0x0FFF) = (4095, 4095) if you naively run the nibble
+        // math, which is entirely plausible-looking to a UI.
+        let frame = [0xFFu8; CHSC6X_READ_LEN];
+        assert_eq!(
+            decode_sample(&frame, Chsc6xEncoding::Bits12Be),
+            Err(Chsc6xDecodeError::DegenerateFrame { all_ones: true })
+        );
+        // ... and the naive decode really would have produced that.
+        let naive_x = (((frame[3] & 0x0F) as u16) << 8) | frame[4] as u16;
+        let naive_y = (((frame[5] & 0x0F) as u16) << 8) | frame[6] as u16;
+        assert_eq!((naive_x, naive_y), (4095, 4095));
     }
 
     #[test]
-    fn int_asserted_and_press_byte_is_touched() {
-        let r = decode8(&burst8(0x01, 0x78, 0xC8), true);
-        assert_eq!(r.sample, Chsc6xSample::Touched { x: 120, y: 200 });
-        assert_eq!(r.raw_xy, (120, 200));
-        assert!(!r.signals_disagree());
+    fn point_num_is_masked_to_three_bits() {
+        let mut frame = empty_frame(0);
+        frame[CHSC6X_IDX_POINT_NUM] = 0xF9; // low three bits = 1
+        assert_eq!(decode(&frame).point_num, 1);
+        frame[CHSC6X_IDX_POINT_NUM] = 0xFA; // low three bits = 2
+        assert_eq!(decode(&frame).point_num, 2);
     }
 
     #[test]
-    fn any_non_zero_press_byte_counts_as_pressed() {
-        // Byte [0] is a touch COUNT on most of this controller family; only
-        // zero means up.
-        for press in [0x01u8, 0x02, 0x03, 0x7F, 0xFF] {
-            let r = decode8(&burst8(press, 1, 2), true);
+    fn point_num_above_the_two_decodable_slots_keeps_both_points_and_the_count() {
+        let mut frame = empty_frame(5);
+        set_point(&mut frame, 0, CHSC6X_FLAG_DOWN, 1, 10, 20);
+        set_point(&mut frame, 1, CHSC6X_FLAG_DOWN, 2, 30, 40);
+        let r = decode(&frame);
+        assert_eq!(r.point_num, 5, "the count is kept verbatim as evidence");
+        assert_eq!(r.active_points().count(), 2, "only two slots fit the frame");
+        assert_eq!(r.points[0].x, 10);
+        assert_eq!(r.points[1].x, 30);
+    }
+
+    // ── frame layout: coordinates ────────────────────────────────────────
+
+    #[test]
+    fn single_point_at_each_native_corner() {
+        for (x, y) in [(0u16, 0u16), (239, 0), (0, 319), (239, 319)] {
             assert_eq!(
-                r.sample,
-                Chsc6xSample::Touched { x: 1, y: 2 },
-                "press byte 0x{:02X} must be treated as a contact",
-                press
+                decoded_sample(&one_point(x, y)),
+                Chsc6xSample::Touched { x, y },
+                "raw ({}, {})",
+                x,
+                y
             );
         }
     }
 
     #[test]
-    fn default_encoding_is_8_bit() {
-        assert_eq!(Chsc6xEncoding::default(), Chsc6xEncoding::Bits8);
-        assert_eq!(Chsc6xEncoding::Bits8.read_len(), 5);
-        assert_eq!(Chsc6xEncoding::Bits8.max_raw(), 255);
-        assert_eq!(Chsc6xEncoding::Bits12Le.read_len(), 6);
-        assert_eq!(Chsc6xEncoding::Bits12Le.max_raw(), 0x0FFF);
-        assert_eq!(CHSC6X_MAX_READ_LEN, CHSC6X_READ_LEN_12BIT);
+    fn twelve_bit_width_is_visible_in_the_high_nibble() {
+        // y = 319 arrives as high nibble 0x1 + low byte 0x3F, and x = 239 as
+        // 0x00 + 0xEF: single-byte reads could not express either the Y axis
+        // range or the panel's Y extent at all.
+        let frame = one_point(239, 319);
+        let base = point_offset(0);
+        assert_eq!(frame[base], 0x00, "x high nibble (flag=0)");
+        assert_eq!(frame[base + 1], 0xEF, "x low byte");
+        assert_eq!(frame[base + 2] & 0x0F, 0x01, "y high nibble");
+        assert_eq!(frame[base + 3], 0x3F, "y low byte");
+
+        let p = *decode(&frame).primary_point().expect("must have a point");
+        assert_eq!((p.x, p.y), (239, 319));
+        assert!(p.y > 255, "the whole point of 12 bits: Y is a 320-px axis");
     }
 
-    // ── decode: byte widths ──────────────────────────────────────────────
+    #[test]
+    fn flags_and_ids_come_from_the_high_nibbles_without_leaking_into_xy() {
+        let mut frame = empty_frame(1);
+        set_point(&mut frame, 0, CHSC6X_FLAG_CONTACT, 0xA, 0x123, 0x2AB);
+        let p = decode(&frame).points[0];
+        assert_eq!(p.flag, CHSC6X_FLAG_CONTACT);
+        assert_eq!(p.id, 0xA);
+        assert_eq!((p.x, p.y), (0x123, 0x2AB));
+        assert!(!p.skipped);
+    }
 
     #[test]
-    fn bits8_reads_bytes_2_and_4_and_ignores_1_and_3() {
-        // Byte [1] / [3] are NOT high bytes in the 8-bit layout — a burst
-        // full of 0xFF there must not leak into the coordinates.
-        let buf = [0x01, 0xFF, 0x40, 0xFF, 0x80];
+    fn a_skip_marked_point_is_decoded_but_not_active() {
+        // `(b[base] & 0xC0) == 0xC0` marks the slot as not-a-real-point.
+        let mut frame = empty_frame(1);
+        set_point(&mut frame, 0, CHSC6X_FLAG_DOWN, 0, 100, 200);
+        let base = point_offset(0);
+        frame[base] |= CHSC6X_SKIP_MASK;
+        let r = decode(&frame);
+        assert!(r.points[0].skipped, "the skip marker must be seen");
         assert_eq!(
-            decode8(&buf, true).sample,
-            Chsc6xSample::Touched { x: 0x40, y: 0x80 }
+            (r.points[0].x, r.points[0].y),
+            (100, 200),
+            "coordinates are still decoded as evidence"
         );
+        assert_eq!(r.active_points().count(), 0);
+        assert_eq!(r.sample(), Chsc6xSample::Released);
     }
 
     #[test]
-    fn bits8_corners_and_centre() {
-        let cases = [
-            ((0x00, 0x00), Chsc6xSample::Touched { x: 0, y: 0 }),
-            ((0xFF, 0x00), Chsc6xSample::Touched { x: 255, y: 0 }),
-            ((0x00, 0xFF), Chsc6xSample::Touched { x: 0, y: 255 }),
-            ((0xFF, 0xFF), Chsc6xSample::Touched { x: 255, y: 255 }),
-            ((0x78, 0x80), Chsc6xSample::Touched { x: 120, y: 128 }),
-        ];
-        for ((x, y), expected) in cases {
-            let r = decode8(&burst8(0x01, x, y), true);
-            assert_eq!(r.sample, expected, "raw ({}, {})", x, y);
-            assert_eq!(r.raw_xy, (x as u16, y as u16));
+    fn only_the_full_c0_pattern_skips() {
+        // Flag values 0x4 (up) and 0x8 (contact) must NOT be mistaken for a
+        // skip: the marker needs both bits.
+        for flag in [CHSC6X_FLAG_DOWN, CHSC6X_FLAG_UP, CHSC6X_FLAG_CONTACT] {
+            let mut frame = empty_frame(1);
+            set_point(&mut frame, 0, flag, 0, 10, 20);
+            let p = decode(&frame).points[0];
+            assert!(!p.skipped, "flag {} must not look skipped", flag);
+        }
+        // 0xC..0xF do have both bits and are skipped.
+        for flag in [0xC, 0xD, 0xE, 0xF] {
+            let mut frame = empty_frame(1);
+            set_point(&mut frame, 0, flag, 0, 10, 20);
+            assert!(decode(&frame).points[0].skipped, "flag {}", flag);
         }
     }
 
     #[test]
-    fn bits12_reads_little_endian_pairs() {
-        let r = decode12(&burst12(0x01, 0x0123, 0x01AB), true);
+    fn two_points_are_both_decoded_and_point_one_evidence_is_kept() {
+        let mut frame = empty_frame(2);
+        set_point(&mut frame, 0, CHSC6X_FLAG_DOWN, 3, 10, 20);
+        set_point(&mut frame, 1, CHSC6X_FLAG_DOWN, 7, 200, 300);
+        let r = decode(&frame);
+        assert_eq!(r.point_num, 2);
         assert_eq!(
-            r.sample,
-            Chsc6xSample::Touched {
-                x: 0x0123,
-                y: 0x01AB
+            r.points[1],
+            Chsc6xPoint {
+                index: 1,
+                flag: CHSC6X_FLAG_DOWN,
+                id: 7,
+                skipped: false,
+                x: 200,
+                y: 300,
             }
         );
-        assert_eq!(r.raw_slice(), &burst12(0x01, 0x0123, 0x01AB)[..]);
-    }
-
-    #[test]
-    fn bits12_masks_to_twelve_bits() {
-        // The upper nibble of the high byte belongs to other fields; it must
-        // not widen the coordinate.
-        let buf = [0x01, 0x00, 0xFF, 0x0F, 0x34, 0x12];
-        let r = decode12(&buf, true);
+        assert_eq!(r.active_points().count(), 2);
         assert_eq!(
-            r.sample,
-            Chsc6xSample::Touched {
-                x: 0x0FFF,
-                y: 0x0234
-            }
+            r.sample(),
+            Chsc6xSample::Touched { x: 10, y: 20 },
+            "point 0 is the primary"
         );
     }
 
     #[test]
-    fn bits12_corners_of_the_panel_extent() {
-        // 240x320 native portrait: the four panel corners in raw 12-bit
-        // space (inclusive maxima 239 / 319).
-        let cases = [
-            ((0u16, 0u16), Chsc6xSample::Touched { x: 0, y: 0 }),
-            ((239, 0), Chsc6xSample::Touched { x: 239, y: 0 }),
-            ((0, 319), Chsc6xSample::Touched { x: 0, y: 319 }),
-            ((239, 319), Chsc6xSample::Touched { x: 239, y: 319 }),
-            ((120, 160), Chsc6xSample::Touched { x: 120, y: 160 }),
-        ];
-        for ((x, y), expected) in cases {
-            assert_eq!(decode12(&burst12(1, x, y), true).sample, expected);
-        }
+    fn point_one_becomes_primary_when_point_zero_lifts() {
+        // A two-finger gesture where finger 0 lifted: the still-down finger 1
+        // must drive the sample rather than the frame reading as a release.
+        let mut frame = empty_frame(2);
+        set_point(&mut frame, 0, CHSC6X_FLAG_UP, 0, 10, 20);
+        set_point(&mut frame, 1, CHSC6X_FLAG_CONTACT, 1, 200, 300);
+        let r = decode(&frame);
+        assert!(r.points[0].is_up());
+        assert_eq!(
+            r.sample(),
+            Chsc6xSample::Touched { x: 200, y: 300 },
+            "the non-lifting active point is primary"
+        );
     }
 
     #[test]
-    fn bits12_records_six_raw_bytes() {
-        let buf = burst12(0x01, 0x0123, 0x01AB);
-        let r = decode12(&buf, true);
-        assert_eq!(r.encoding, Chsc6xEncoding::Bits12Le);
-        assert_eq!(r.raw_len, 6);
-        assert_eq!(r.raw_slice(), &buf[..]);
+    fn a_lone_explicit_up_point_reads_as_released() {
+        let mut frame = empty_frame(1);
+        set_point(&mut frame, 0, CHSC6X_FLAG_UP, 0, 10, 20);
+        let r = decode(&frame);
+        assert_eq!(r.active_points().count(), 1, "the lift is still evidence");
+        assert_eq!(r.sample(), Chsc6xSample::Released);
     }
 
-    // ── decode: buffer handling ──────────────────────────────────────────
+    #[test]
+    fn second_slot_is_inactive_when_only_one_point_is_reported() {
+        let mut frame = empty_frame(1);
+        set_point(&mut frame, 0, CHSC6X_FLAG_DOWN, 0, 10, 20);
+        // Stale leftovers in slot 1, as a real controller can leave behind.
+        set_point(&mut frame, 1, CHSC6X_FLAG_DOWN, 0, 239, 319);
+        let r = decode(&frame);
+        assert!(
+            !r.points[1].is_active(r.point_num),
+            "slot 1 is outside point_num"
+        );
+        assert_eq!(r.active_points().count(), 1);
+        assert_eq!(r.sample(), Chsc6xSample::Touched { x: 10, y: 20 });
+    }
+
+    #[test]
+    fn raw_is_all_sixteen_bytes_verbatim() {
+        let frame = one_point(0x123, 0x2AB);
+        let r = decode(&frame);
+        assert_eq!(r.raw_slice(), &frame[..]);
+        assert_eq!(r.raw_slice().len(), 16);
+        assert_eq!(r.encoding, Chsc6xEncoding::Bits12Be);
+        assert_eq!(r.encoding.read_len(), 16);
+        assert_eq!(r.encoding.as_str(), "bits12be");
+        assert_eq!(Chsc6xEncoding::default(), Chsc6xEncoding::Bits12Be);
+        assert_eq!(Chsc6xEncoding::Bits12Be.max_raw(), 0x0FFF);
+    }
+
+    // ── frame layout: buffer handling ────────────────────────────────────
 
     #[test]
     fn empty_buffer_is_a_typed_error() {
         assert_eq!(
-            decode_sample(&[], Chsc6xEncoding::Bits8, true),
+            decode_sample(&[], Chsc6xEncoding::Bits12Be),
             Err(Chsc6xDecodeError::ShortBuffer {
                 got: 0,
-                expected: 5
-            })
-        );
-        assert_eq!(
-            decode_sample(&[], Chsc6xEncoding::Bits12Le, true),
-            Err(Chsc6xDecodeError::ShortBuffer {
-                got: 0,
-                expected: 6
+                expected: 16
             })
         );
     }
@@ -1078,138 +1261,116 @@ mod tests {
     #[test]
     fn truncated_buffers_are_typed_errors() {
         for len in 1..CHSC6X_READ_LEN {
-            let buf = vec![0x01u8; len];
+            // Non-degenerate content, so the length check is what fires.
+            let buf = vec![0x5Au8; len];
             assert_eq!(
-                decode_sample(&buf, Chsc6xEncoding::Bits8, true),
+                decode_sample(&buf, Chsc6xEncoding::Bits12Be),
                 Err(Chsc6xDecodeError::ShortBuffer {
                     got: len,
-                    expected: 5
-                })
+                    expected: 16
+                }),
+                "length {}",
+                len
             );
         }
     }
 
     #[test]
-    fn bits12_needs_six_bytes_so_a_5_byte_read_is_short() {
-        // The exact trap this config exists to make visible: a 12-bit Y
-        // cannot be read from the 5-byte burst every other driver performs.
-        assert_eq!(
-            decode_sample(&burst8(0x01, 1, 2), Chsc6xEncoding::Bits12Le, true),
-            Err(Chsc6xDecodeError::ShortBuffer {
-                got: 5,
-                expected: 6
-            })
-        );
-    }
-
-    #[test]
-    fn six_byte_diagnostic_read_must_be_decoded_as_bits12_not_bits8() {
-        // Pins the module doc's bring-up instruction ("decode a 6-byte read
-        // as Bits12Le, never Bits8"). Strictness is the deliberate choice
-        // here: tolerating the extra byte would make the diagnostic
-        // convenient but would equally tolerate a wrong-register or
-        // off-by-one-length transaction, whose first N bytes decode into
-        // perfectly plausible coordinates — the silent-wrong-axis failure
-        // this whole module exists to de-risk. A typed error at bring-up is
-        // loud and costs one line; a tolerated misread is invisible.
-        //
-        // 6-byte read with the high bytes zero: identical digits to the
-        // 8-bit interpretation, so the diagnostic loses nothing.
-        let zero_high = [0x01u8, 0x00, 0x78, 0x00, 0xC8, 0x00];
-        assert_eq!(
-            decode_sample(&zero_high, Chsc6xEncoding::Bits8, true),
-            Err(Chsc6xDecodeError::LongBuffer {
-                got: 6,
-                expected: 5
-            }),
-            "a 6-byte diagnostic read must fail loudly under Bits8"
-        );
-        assert_eq!(
-            decode12(&zero_high, true).raw_xy,
-            (120, 200),
-            "decoded as Bits12Le it reports the same X/Y an 8-bit read would"
-        );
-
-        // 6-byte read with non-zero high bytes: same Bits8 rejection, and
-        // the Bits12Le pair interpretation is the signal being looked for.
-        let high_set = [0x01u8, 0x00, 0x10, 0x01, 0x20, 0x01];
-        assert_eq!(
-            decode_sample(&high_set, Chsc6xEncoding::Bits8, true),
-            Err(Chsc6xDecodeError::LongBuffer {
-                got: 6,
-                expected: 5
-            })
-        );
-        let pair = decode12(&high_set, true);
-        assert_eq!(pair.raw_xy, (0x0110, 0x0120));
-        assert_eq!(pair.raw_slice(), &high_set[..]);
-        assert!(
-            pair.raw_xy.0 > 255 && pair.raw_xy.1 > 255,
-            "X fits 8 bits, Y does not — this pair reading is what the bring-up \
-             run looks for when Y is supposed to span 0..=319"
-        );
-    }
-
-    #[test]
     fn over_long_buffers_are_typed_errors_not_truncated_reads() {
-        let six = [0x01u8, 0, 1, 0, 2, 0];
-        assert_eq!(
-            decode_sample(&six, Chsc6xEncoding::Bits8, true),
-            Err(Chsc6xDecodeError::LongBuffer {
-                got: 6,
-                expected: 5
-            })
-        );
-        assert_eq!(
-            decode_sample(&[0x01u8; 64], Chsc6xEncoding::Bits12Le, true),
-            Err(Chsc6xDecodeError::LongBuffer {
-                got: 64,
-                expected: 6
-            })
-        );
+        // Includes the 17-byte case: a one-byte register pointer read one
+        // byte too far must fail loudly rather than silently decode.
+        for len in [17usize, 32, 64] {
+            let buf = vec![0x5Au8; len];
+            assert_eq!(
+                decode_sample(&buf, Chsc6xEncoding::Bits12Be),
+                Err(Chsc6xDecodeError::LongBuffer {
+                    got: len,
+                    expected: 16
+                }),
+                "length {}",
+                len
+            );
+        }
     }
 
     #[test]
     fn decode_errors_display_and_implement_error() {
         let short = Chsc6xDecodeError::ShortBuffer {
             got: 3,
-            expected: 5,
+            expected: 16,
         };
         let long = Chsc6xDecodeError::LongBuffer {
-            got: 9,
-            expected: 5,
+            got: 20,
+            expected: 16,
         };
+        let ones = Chsc6xDecodeError::DegenerateFrame { all_ones: true };
+        let zeros = Chsc6xDecodeError::DegenerateFrame { all_ones: false };
         assert!(short.to_string().contains("truncated"));
         assert!(long.to_string().contains("over-long"));
-        // Usable through `?`-into-`anyhow`/`Box<dyn Error>` in the future
-        // hardware half.
+        assert!(ones.to_string().contains("0xFF"));
+        assert!(zeros.to_string().contains("0x00"));
         let _boxed: Box<dyn std::error::Error> = Box::new(short);
     }
 
     #[test]
-    fn report_display_carries_int_press_encoding_and_every_raw_byte() {
-        let buf = burst8(0x01, 0x78, 0xC8);
-        let line = decode8(&buf, true).to_string();
-        assert!(line.contains("int=asserted"), "{}", line);
-        assert!(line.contains("press=0x01"), "{}", line);
-        assert!(line.contains("enc=bits8"), "{}", line);
-        assert!(line.contains("touched(120,200)"), "{}", line);
-        for byte in buf {
+    fn report_display_carries_count_flags_ids_and_every_raw_byte() {
+        let mut frame = empty_frame(2);
+        set_point(&mut frame, 0, CHSC6X_FLAG_DOWN, 0x2, 120, 200);
+        set_point(&mut frame, 1, CHSC6X_FLAG_UP, 0xB, 239, 319);
+        let r = decode(&frame);
+        let line = r.to_string();
+        assert!(line.contains("num=2"), "{}", line);
+        assert!(line.contains("int=unobserved"), "{}", line);
+        assert!(line.contains("enc=bits12be"), "{}", line);
+        assert!(line.contains("sample=touched(120,200)"), "{}", line);
+        assert!(line.contains("p0={flag=0 id=2 xy=(120,200)}"), "{}", line);
+        assert!(
+            line.contains("p1={flag=4 id=11 xy=(239,319) up}"),
+            "{}",
+            line
+        );
+        for byte in frame {
             assert!(
                 line.contains(&format!("{:02X}", byte)),
-                "{} must appear in {}",
+                "byte {:02X} must appear in {}",
                 byte,
                 line
             );
         }
 
-        let released = decode8(&burst8(0x00, 0, 0), false).to_string();
-        assert!(released.contains("int=released"), "{}", released);
-        assert!(released.contains("sample=released"), "{}", released);
+        // Skipped + inactive markers.
+        let mut skip = empty_frame(1);
+        set_point(&mut skip, 1, 0xF, 0, 1, 2);
+        let line = decode(&skip).to_string();
+        assert!(
+            line.contains("p1={flag=15 id=0 xy=(1,2) skip inactive}"),
+            "{}",
+            line
+        );
 
-        let twelve = decode12(&burst12(0x01, 0x0123, 0x01AB), true).to_string();
-        assert!(twelve.contains("enc=bits12le"), "{}", twelve);
-        assert!(twelve.contains("touched(291,427)"), "{}", twelve);
+        // Released sample rendering.
+        assert!(decode(&empty_frame(0))
+            .to_string()
+            .contains("sample=released"));
+    }
+
+    #[test]
+    fn int_observation_is_optional_and_cannot_change_a_decode() {
+        let frame = one_point(11, 22);
+        let base = decode(&frame);
+        for int_asserted in [None, Some(true), Some(false)] {
+            let r = base.with_int_asserted(int_asserted);
+            assert_eq!(r.int_asserted, int_asserted);
+            // Everything the driver acts on is untouched.
+            assert_eq!(r.sample(), base.sample());
+            assert_eq!(r.point_num, base.point_num);
+            assert_eq!(r.points, base.points);
+            assert_eq!(r.raw, base.raw);
+        }
+        assert!(base
+            .with_int_asserted(Some(true))
+            .to_string()
+            .contains("int=asserted"));
     }
 
     // ── fuzz / property ─────────────────────────────────────────────────
@@ -1218,212 +1379,336 @@ mod tests {
     fn random_buffers_never_panic_and_decode_only_at_the_exact_length() {
         let mut rng = Lcg(0x5EED_6C35_0000_0001);
         for round in 0..2_000 {
-            let len = rng.next_usize(CHSC6X_MAX_READ_LEN + 4);
-            let mut buf = [0u8; CHSC6X_MAX_READ_LEN + 3];
+            let len = (rng.next_u32() as usize) % 21;
+            let mut buf = [0u8; 20];
             for byte in buf.iter_mut() {
                 *byte = rng.next_u8();
             }
-            let int_asserted = rng.next_u8() & 1 == 1;
             let slice = &buf[..len];
-            for encoding in [Chsc6xEncoding::Bits8, Chsc6xEncoding::Bits12Le] {
-                match decode_sample(slice, encoding, int_asserted) {
-                    Ok(report) => {
-                        assert_eq!(
-                            len,
-                            encoding.read_len(),
-                            "round {}: a {}-byte buffer must not decode as {}",
-                            round,
-                            len,
-                            encoding.as_str()
-                        );
-                        assert_eq!(report.raw_slice(), slice);
-                        assert_eq!(report.raw_len, encoding.read_len());
-                        if let Chsc6xSample::Touched { x, y } = report.sample {
-                            assert!(x <= encoding.max_raw(), "x={} out of range", x);
-                            assert!(y <= encoding.max_raw(), "y={} out of range", y);
-                        }
-                    }
-                    Err(_) => assert_ne!(
-                        len,
-                        encoding.read_len(),
-                        "round {}: an exactly-sized buffer must decode",
+            match decode_sample(slice, Chsc6xEncoding::Bits12Be) {
+                Ok(report) => {
+                    assert_eq!(
+                        slice.len(),
+                        16,
+                        "round {}: only a 16-byte frame may decode",
                         round
-                    ),
+                    );
+                    assert_eq!(report.raw_slice(), slice);
+                    assert!(report.point_num <= CHSC6X_POINT_NUM_MASK);
+                    for p in &report.points {
+                        assert!(p.x <= 0x0FFF, "x={} exceeds 12 bits", p.x);
+                        assert!(p.y <= 0x0FFF, "y={} exceeds 12 bits", p.y);
+                    }
+                }
+                Err(e) => {
+                    if slice.len() != 16 {
+                        assert!(
+                            matches!(
+                                e,
+                                Chsc6xDecodeError::ShortBuffer { .. }
+                                    | Chsc6xDecodeError::LongBuffer { .. }
+                            ),
+                            "round {}: wrong-length buffer gave {:?}",
+                            round,
+                            e
+                        );
+                    } else {
+                        assert_eq!(
+                            e,
+                            Chsc6xDecodeError::DegenerateFrame {
+                                all_ones: slice.iter().all(|&b| b == 0xFF)
+                            },
+                            "round {}: a 16-byte non-degenerate frame must decode",
+                            round
+                        );
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn random_touches_map_into_the_screen_rect() {
+    fn random_points_stay_inside_the_screen_rect_for_every_rotation() {
         let mut rng = Lcg(0xC0FF_EE00_1234_5678);
-        let t = Chsc6xTransform::default();
-        for _ in 0..5_000 {
-            let raw = (rng.next_u32() as u16, rng.next_u32() as u16);
-            let (x, y) = t.to_screen(raw);
-            assert!(
-                (0..UI_SCREEN_EXTENT.0 as i32).contains(&x),
-                "raw {:?} gave x={} outside 0..{}",
-                raw,
-                x,
-                UI_SCREEN_EXTENT.0
-            );
-            assert!(
-                (0..UI_SCREEN_EXTENT.1 as i32).contains(&y),
-                "raw {:?} gave y={} outside 0..{}",
-                raw,
-                y,
-                UI_SCREEN_EXTENT.1
-            );
-            // The inverse of a clamped result is always a valid raw value.
-            let back = t.from_screen((x, y));
-            assert!(back.0 < CHSC6X_NATIVE_EXTENT.0);
-            assert!(back.1 < CHSC6X_NATIVE_EXTENT.1);
+        for rotation in [
+            Chsc6xRotation::Deg0,
+            Chsc6xRotation::Deg90,
+            Chsc6xRotation::Deg180,
+            Chsc6xRotation::Deg270,
+        ] {
+            let t = Chsc6xTransform::new(rotation, CHSC6X_NATIVE_EXTENT);
+            let (sw, sh) = t.screen_extent();
+            for _ in 0..1_500 {
+                let raw = (rng.next_u32() as u16, rng.next_u32() as u16);
+                let (x, y) = t.to_screen(raw);
+                assert!(
+                    (0..sw as i32).contains(&x) && (0..sh as i32).contains(&y),
+                    "{:?}: raw {:?} gave ({}, {}) outside {}x{}",
+                    rotation,
+                    raw,
+                    x,
+                    y,
+                    sw,
+                    sh
+                );
+                let back = t.from_screen((x, y));
+                assert!(back.0 < CHSC6X_NATIVE_EXTENT.0);
+                assert!(back.1 < CHSC6X_NATIVE_EXTENT.1);
+            }
         }
     }
 
     #[test]
     fn random_screen_points_clamp_without_panicking() {
         let mut rng = Lcg(0x1234_ABCD_0000_9876);
-        let t = Chsc6xTransform::default();
-        for _ in 0..2_000 {
-            let screen = (rng.next_u32() as i32, rng.next_u32() as i32);
-            let raw = t.from_screen(screen);
-            assert!(raw.0 < CHSC6X_NATIVE_EXTENT.0);
-            assert!(raw.1 < CHSC6X_NATIVE_EXTENT.1);
-            let negative = (-(rng.next_u32() as i32), -(rng.next_u32() as i32));
-            let raw = t.from_screen(negative);
-            assert!(raw.0 < CHSC6X_NATIVE_EXTENT.0);
-            assert!(raw.1 < CHSC6X_NATIVE_EXTENT.1);
+        for rotation in [
+            Chsc6xRotation::Deg0,
+            Chsc6xRotation::Deg90,
+            Chsc6xRotation::Deg180,
+            Chsc6xRotation::Deg270,
+        ] {
+            let t = Chsc6xTransform::new(rotation, CHSC6X_NATIVE_EXTENT);
+            for _ in 0..500 {
+                let _ = t.from_screen((rng.next_u32() as i32, rng.next_u32() as i32));
+                let _ = t.from_screen((-(rng.next_u32() as i32), -(rng.next_u32() as i32)));
+                let _ = t.from_screen((i32::MIN, i32::MAX));
+            }
         }
     }
 
-    // ── transform ──────────────────────────────────────────────────────
+    // ── transform: the four rotation cases ──────────────────────────────
 
     #[test]
-    fn all_four_raw_corners_land_on_the_expected_screen_corners() {
-        // Native portrait (240x320); raw inclusive maxima (239, 319).
-        let cases = [
-            // raw (0,0) = the native panel's first pixel -> screen (319, 239)
-            ((0u16, 0u16), (319, 239)),
-            // raw (239,0) -> screen (319, 0)
-            ((239, 0), (319, 0)),
-            // raw (0,319) -> screen (0, 239)
-            ((0, 319), (0, 239)),
-            // raw (239,319) -> screen (0, 0)
-            ((239, 319), (0, 0)),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(
-                to_screen(raw, CHSC6X_NATIVE_EXTENT),
-                expected,
-                "raw {:?}",
-                raw
-            );
-            assert_eq!(
-                Chsc6xTransform::default().to_screen(raw),
-                expected,
-                "default transform must match the free function"
-            );
+    fn deg0_is_the_identity_in_portrait() {
+        let t = Chsc6xTransform::new(Chsc6xRotation::Deg0, CHSC6X_NATIVE_EXTENT);
+        assert_eq!(t.screen_extent(), (240, 320));
+        for (raw, expected) in [
+            ((0u16, 0u16), (0, 0)),
+            ((239, 0), (239, 0)),
+            ((0, 319), (0, 319)),
+            ((239, 319), (239, 319)),
+            ((120, 160), (120, 160)),
+        ] {
+            assert_eq!(t.to_screen(raw), expected, "raw {:?}", raw);
         }
     }
 
     #[test]
-    fn centre_maps_to_the_screen_centre() {
-        // 320x240 has an even extent, so the exact centre falls between
-        // pixels; raw (120, 160) — the native panel's midpoint — maps to the
-        // closest integer pixel (159, 119), i.e. floor of (319/2, 239/2).
-        assert_eq!(
-            to_screen((120, 160), CHSC6X_NATIVE_EXTENT),
-            (159, 119),
-            "x = 320 - 1 - 160, y = 240 - 1 - 120"
-        );
-        let t = Chsc6xTransform::default();
+    fn deg90_corners() {
+        // lx = (H-1) - py, ly = px
+        let t = Chsc6xTransform::new(Chsc6xRotation::Deg90, CHSC6X_NATIVE_EXTENT);
         assert_eq!(t.screen_extent(), UI_SCREEN_EXTENT);
-        assert_eq!(t.screen_extent(), (320, 240));
+        for (raw, expected) in [
+            ((0u16, 0u16), (319, 0)),
+            ((239, 0), (319, 239)),
+            ((0, 319), (0, 0)),
+            ((239, 319), (0, 239)),
+            ((120, 160), (159, 120)),
+        ] {
+            assert_eq!(t.to_screen(raw), expected, "raw {:?}", raw);
+        }
     }
 
     #[test]
-    fn transform_round_trips_all_four_corners_and_the_centre() {
-        let t = Chsc6xTransform::default();
-        for screen in [(0, 0), (319, 0), (0, 239), (319, 239), (159, 119)] {
-            let raw = t.from_screen(screen);
-            assert_eq!(
-                t.to_screen(raw),
-                screen,
-                "screen {:?} -> raw {:?} must map back",
-                screen,
-                raw
-            );
+    fn deg180_corners() {
+        // lx = (W-1) - px, ly = (H-1) - py
+        let t = Chsc6xTransform::new(Chsc6xRotation::Deg180, CHSC6X_NATIVE_EXTENT);
+        assert_eq!(t.screen_extent(), (240, 320), "portrait output");
+        for (raw, expected) in [
+            ((0u16, 0u16), (239, 319)),
+            ((239, 0), (0, 319)),
+            ((0, 319), (239, 0)),
+            ((239, 319), (0, 0)),
+            ((120, 160), (119, 159)),
+        ] {
+            assert_eq!(t.to_screen(raw), expected, "raw {:?}", raw);
         }
-        // ... and the same round trip starting from raw coordinates.
-        for raw in [(0u16, 0u16), (239, 0), (0, 319), (239, 319), (120, 160)] {
-            let screen = t.to_screen(raw);
-            assert_eq!(
-                t.from_screen(screen),
-                raw,
-                "raw {:?} -> screen {:?} must map back",
-                raw,
-                screen
-            );
+    }
+
+    #[test]
+    fn deg270_corners() {
+        // lx = py, ly = (W-1) - px
+        let t = Chsc6xTransform::new(Chsc6xRotation::Deg270, CHSC6X_NATIVE_EXTENT);
+        assert_eq!(t.screen_extent(), UI_SCREEN_EXTENT);
+        for (raw, expected) in [
+            ((0u16, 0u16), (0, 239)),
+            ((239, 0), (0, 0)),
+            ((0, 319), (319, 239)),
+            ((239, 319), (319, 0)),
+            ((120, 160), (160, 119)),
+        ] {
+            assert_eq!(t.to_screen(raw), expected, "raw {:?}", raw);
+        }
+    }
+
+    #[test]
+    fn each_rotation_round_trips_all_four_screen_corners() {
+        for rotation in [
+            Chsc6xRotation::Deg0,
+            Chsc6xRotation::Deg90,
+            Chsc6xRotation::Deg180,
+            Chsc6xRotation::Deg270,
+        ] {
+            let t = Chsc6xTransform::new(rotation, CHSC6X_NATIVE_EXTENT);
+            let (sw, sh) = t.screen_extent();
+            let corners = [
+                (0i32, 0i32),
+                (sw as i32 - 1, 0),
+                (0, sh as i32 - 1),
+                (sw as i32 - 1, sh as i32 - 1),
+                (sw as i32 / 2, sh as i32 / 2),
+            ];
+            for screen in corners {
+                let raw = t.from_screen(screen);
+                assert_eq!(
+                    t.to_screen(raw),
+                    screen,
+                    "{:?}: screen {:?} -> raw {:?} must map back",
+                    rotation,
+                    screen,
+                    raw
+                );
+            }
+            // ... and from the raw side, for the native corners.
+            for raw in [(0u16, 0u16), (239, 0), (0, 319), (239, 319), (120, 160)] {
+                let screen = t.to_screen(raw);
+                assert_eq!(
+                    t.from_screen(screen),
+                    raw,
+                    "{:?}: raw {:?} -> screen {:?} must map back",
+                    rotation,
+                    raw,
+                    screen
+                );
+            }
         }
     }
 
     #[test]
     fn out_of_range_raw_clamps_to_the_nearest_edge() {
-        let t = Chsc6xTransform::default();
-        // A 12-bit sample decoded against the 240x320 native extent, and
-        // plain garbage above the native maxima: both pin to an edge rather
-        // than escaping the screen rect.
-        assert_eq!(t.to_screen((4095, 4095)), (0, 0));
-        assert_eq!(t.to_screen((240, 320)), (0, 0));
-        assert_eq!(t.to_screen((65535, 65535)), (0, 0));
-        assert_eq!(t.to_screen((0, 0)), (319, 239));
-        // One past the last valid raw row pins to the same edge as the last
-        // valid row.
-        assert_eq!(t.to_screen((239, 319)), t.to_screen((239, 320)));
-    }
-
-    #[test]
-    fn identity_orientation_passes_coordinates_through() {
-        let t = Chsc6xTransform::new(Chsc6xOrientation::Identity, UI_SCREEN_EXTENT);
-        assert_eq!(t.to_screen((0, 0)), (0, 0));
-        assert_eq!(t.to_screen((319, 239)), (319, 239));
-        assert_eq!(t.to_screen((400, 400)), (319, 239), "still clamped");
-        assert_eq!(t.from_screen((100, 50)), (100, 50));
-        assert_eq!(t.screen_extent(), UI_SCREEN_EXTENT);
-    }
-
-    #[test]
-    fn transform_screen_extent_swaps_only_when_swapped() {
-        assert_eq!(
-            Chsc6xTransform::default().screen_extent(),
-            (CHSC6X_NATIVE_EXTENT.1, CHSC6X_NATIVE_EXTENT.0)
-        );
-        assert_eq!(UI_SCREEN_EXTENT, (320, 240));
-    }
-
-    #[test]
-    fn degenerate_native_extent_never_panics() {
-        // A zero/garbage native extent must clamp to (0,0), not underflow.
-        for native in [(0u16, 0u16), (0, 320), (240, 0), (1, 1)] {
-            let t = Chsc6xTransform::new(Chsc6xOrientation::SwappedMirrored, native);
-            let _ = t.to_screen((0, 0));
-            let _ = t.to_screen((u16::MAX, u16::MAX));
-            let _ = t.from_screen((i32::MAX, i32::MIN));
+        // A 12-bit sample can carry x/y up to 4095 even though the panel's
+        // native extent is 240x320; each rotation must pin it to an edge of
+        // ITS OWN output rect rather than escaping it.
+        let cases = [
+            (Chsc6xRotation::Deg0, (239, 319)),
+            (Chsc6xRotation::Deg90, (0, 239)),
+            (Chsc6xRotation::Deg180, (0, 0)),
+            (Chsc6xRotation::Deg270, (319, 0)),
+        ];
+        for (rotation, expected) in cases {
+            let t = Chsc6xTransform::new(rotation, CHSC6X_NATIVE_EXTENT);
+            assert_eq!(
+                t.to_screen((4095, 4095)),
+                expected,
+                "{:?}: (4095, 4095) must pin to the nearest edge",
+                rotation
+            );
+            // Nothing can escape the screen rect, whatever the input.
+            let (sw, sh) = t.screen_extent();
+            for raw in [(4095u16, 0u16), (0, 4095), (u16::MAX, u16::MAX), (240, 320)] {
+                let (x, y) = t.to_screen(raw);
+                assert!(
+                    (0..sw as i32).contains(&x) && (0..sh as i32).contains(&y),
+                    "{:?}: raw {:?} escaped the {}x{} screen rect",
+                    rotation,
+                    raw,
+                    sw,
+                    sh
+                );
+            }
         }
     }
 
     #[test]
-    fn free_function_matches_the_default_transform() {
+    fn meshtastic_mapping_is_not_any_of_the_four_cases() {
+        // The caveat in `CHSC6X_UI_ROTATION`'s doc: Meshtastic's working
+        // mapping for this panel is (319 - py, 239 - px), which is the
+        // composition of ITS MADCTL baseline with its rotation — not the
+        // same function as any single case here, so it cannot be used to
+        // derive the selection. Two rotations necessarily agree at some
+        // points (the corners of the raw and UI rects overlap), so compare
+        // over a probe set and require a real disagreement from each case.
+        let meshtastic = |raw: (u16, u16)| (319 - raw.1 as i32, 239 - raw.0 as i32);
+        let probes = [(0u16, 0u16), (239, 0), (0, 319), (239, 319), (33, 77)];
+        for rotation in [
+            Chsc6xRotation::Deg0,
+            Chsc6xRotation::Deg90,
+            Chsc6xRotation::Deg180,
+            Chsc6xRotation::Deg270,
+        ] {
+            let ours = Chsc6xTransform::new(rotation, CHSC6X_NATIVE_EXTENT);
+            assert!(
+                probes
+                    .iter()
+                    .any(|&raw| ours.to_screen(raw) != meshtastic(raw)),
+                "{:?} must not be the same mapping as Meshtastic's",
+                rotation
+            );
+        }
+        // Concrete disagreement for the selected case, for the record.
         let t = Chsc6xTransform::default();
+        assert_ne!(t.to_screen((0, 0)), meshtastic((0, 0)));
+        assert_ne!(t.to_screen((120, 160)), meshtastic((120, 160)));
+    }
+
+    #[test]
+    fn deg90_display_selects_the_deg270_formula() {
+        // The firmware drives the UI's display at `mipidsi::Rotation::Deg90`
+        // (firmware/src/ui/display.rs), which — given the controller's 180°
+        // baseline — selects the Deg270 formula. That formula is exactly the
+        // GT911 transform this repo already ships for the same display
+        // rotation (`firmware/src/ui/platform.rs::dispatch_touch`):
+        //   lx = raw_y; ly = (240 - 1) - raw_x
+        assert_eq!(CHSC6X_UI_ROTATION, Chsc6xRotation::Deg270);
+        let t = Chsc6xTransform::default();
+        for (raw_x, raw_y) in [(0u16, 0u16), (239, 0), (0, 319), (239, 319), (17, 250)] {
+            let platform = (raw_y as i32, (239i32).saturating_sub(raw_x as i32));
+            assert_eq!(
+                t.to_screen((raw_x, raw_y)),
+                platform,
+                "raw ({}, {}) must match platform.rs's verified Deg90 math",
+                raw_x,
+                raw_y
+            );
+        }
+    }
+
+    #[test]
+    fn default_transform_uses_the_verified_constant_and_native_extent() {
+        let t = Chsc6xTransform::default();
+        assert_eq!(t.rotation, CHSC6X_UI_ROTATION);
+        assert_eq!(t.native, CHSC6X_NATIVE_EXTENT);
+        assert_eq!(t.screen_extent(), UI_SCREEN_EXTENT);
+        assert_eq!(CHSC6X_NATIVE_EXTENT, (240, 320));
+        assert_eq!(UI_SCREEN_EXTENT, (320, 240));
+        // The free function is the same mapping.
         for raw in [(0u16, 0u16), (1, 2), (120, 160), (239, 319), (300, 400)] {
             assert_eq!(
-                to_screen(raw, CHSC6X_NATIVE_EXTENT),
+                to_screen(raw, CHSC6X_NATIVE_EXTENT, CHSC6X_UI_ROTATION),
                 t.to_screen(raw),
                 "raw {:?}",
                 raw
             );
+        }
+    }
+
+    #[test]
+    fn degenerate_native_extent_never_panics() {
+        // A zero/garbage native extent must clamp to the origin, not
+        // underflow.
+        for rotation in [
+            Chsc6xRotation::Deg0,
+            Chsc6xRotation::Deg90,
+            Chsc6xRotation::Deg180,
+            Chsc6xRotation::Deg270,
+        ] {
+            for native in [(0u16, 0u16), (0, 320), (240, 0), (1, 1)] {
+                let t = Chsc6xTransform::new(rotation, native);
+                let _ = t.to_screen((0, 0));
+                let _ = t.to_screen((u16::MAX, u16::MAX));
+                let _ = t.from_screen((0, 0));
+                let _ = t.from_screen((i32::MAX, i32::MIN));
+            }
         }
     }
 
@@ -1457,8 +1742,8 @@ mod tests {
         assert_eq!(d.update(0, at(1, 2)), None);
         assert_eq!(d.update(5, Chsc6xSample::Released), None, "5ms bounce");
         assert!(!d.is_contact_down());
-        // A real press afterwards still works, i.e. the bounce left no
-        // state behind.
+        // A real press afterwards still works, i.e. the bounce left no state
+        // behind.
         assert_eq!(d.update(100, at(3, 4)), None);
         assert_eq!(
             d.update(120, at(3, 4)),
@@ -1538,7 +1823,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_infers_the_release_the_int_line_never_delivered() {
+    fn silence_infers_the_release_the_frame_never_delivered() {
         let mut d = Chsc6xDebouncer::new();
         assert_eq!(d.update(0, at(7, 8)), None);
         assert_eq!(
@@ -1548,9 +1833,8 @@ mod tests {
                 raw: (7, 8)
             })
         );
-        // No further sample at all (no INT edge): only the silence timer can
-        // end the gesture. 39ms after the last contact is still inside the
-        // window...
+        // No further frame at all: only the silence timer can end the
+        // gesture. 39ms after the last contact is still inside the window...
         assert_eq!(d.poll_silence(59), None);
         // ...40ms is not.
         assert_eq!(
@@ -1613,32 +1897,50 @@ mod tests {
     }
 
     #[test]
-    fn int_driven_decode_sample_releases_a_held_contact_end_to_end() {
-        // Deliverables 1+3 together: a burst whose press byte says down
-        // while INT has gone high decodes to Released, and feeding that to
-        // the debouncer ends the gesture.
+    fn a_real_frame_sequence_drives_press_move_release_end_to_end() {
+        // Deliverable integration: decode → sample → debouncer, using real
+        // 16-byte frames rather than hand-built samples.
         let mut d = Chsc6xDebouncer::new();
+        let press = one_point(120, 200);
+        assert_eq!(d.update(0, decode(&press).sample()), None);
         assert_eq!(
-            d.update(0, decode8(&burst8(0x01, 0x10, 0x20), true).sample),
-            None
-        );
-        assert_eq!(
-            d.update(20, decode8(&burst8(0x01, 0x10, 0x20), true).sample),
+            d.update(20, decode(&press).sample()),
             Some(Chsc6xEvent {
                 kind: TouchKind::Pressed,
-                raw: (16, 32)
+                raw: (120, 200)
             })
         );
-        // Same press byte, INT now high (finger lifted).
-        let released = decode8(&burst8(0x01, 0x10, 0x20), false);
-        assert_eq!(released.sample, Chsc6xSample::Released);
+        let moved = one_point(130, 210);
         assert_eq!(
-            d.update(40, released.sample),
+            d.update(40, decode(&moved).sample()),
+            Some(Chsc6xEvent {
+                kind: TouchKind::Moved,
+                raw: (130, 210)
+            })
+        );
+        // point_num == 0 is the controller's own release frame.
+        assert_eq!(
+            d.update(60, decode(&empty_frame(0)).sample()),
             Some(Chsc6xEvent {
                 kind: TouchKind::Released,
-                raw: (16, 32)
+                raw: (130, 210)
             })
         );
+        assert!(!d.is_contact_down());
+    }
+
+    #[test]
+    fn degenerate_frame_is_not_a_press() {
+        // Whatever the caller does with the error, the frame never becomes a
+        // touch: the driver contract is "error -> feed Released".
+        let mut d = Chsc6xDebouncer::new();
+        let sample = match decode_sample(&[0xFFu8; CHSC6X_READ_LEN], Chsc6xEncoding::Bits12Be) {
+            Ok(report) => report.sample(),
+            Err(_) => Chsc6xSample::Released,
+        };
+        assert_eq!(sample, Chsc6xSample::Released);
+        assert_eq!(d.update(0, sample), None);
+        assert!(!d.is_contact_down());
     }
 
     #[test]
