@@ -17,6 +17,7 @@
 | [0013](0013-screen-lock-policy-layer.md) | Screen Lock: Policy/UI Layer, No Wire-Protocol Change | Accepted (2026-08-23) |
 | [0014](0014-power-policy.md) | Power Policy: Invariants, Estimate Labelling, and the Light-Sleep/RX-Integrity Contract | Accepted (2026-08-23) |
 | [0015](0015-region-scoping.md) | Region Scoping: Outbound-Only Transport-Code Scope, Provisioner/CLI-Only Config | Accepted (2026-10-22) |
+| [0016](0016-board-abstraction.md) | Board Abstraction and Second-Board Support: Compile-Time Board Tables, Orthogonal Variants, and a T-Deck Parity Gate | Proposed (2026-11-26) |
 
 ADR-0001 is the project's founding charter: the design decisions made before
 any code was written. Subsequent ADRs (UI toolkit choice, provisioning wire
