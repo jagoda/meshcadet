@@ -80,9 +80,9 @@ What differs, from the prior investigation:
 
 | Axis | T-Deck Plus | Heltec V4 + touch kit |
 |---|---|---|
-| PSRAM | 8 MB octal (`CONFIG_SPIRAM_MODE_OCT=y`) | 2 MB quad |
+| PSRAM | 8 MB octal (`CONFIG_SPIRAM_MODE_OCT=y`) | R2: 2 MB quad; R8: 8 MB octal (GPIO33–37 reserved) |
 | touch controller | GT911 | CHSC6x |
-| display SPI | 4-wire (MISO present on the shared bus) | 3-wire, no MISO |
+| display SPI | 4-wire (MISO present on the shared bus) | R2 TFT kit: 3-wire, no MISO; R8 TFT kit: MISO on GPIO45 |
 | front end | none | external FEM with a PA path |
 | rail control | `BOARD_POWERON` on GPIO10 | Vext rail enable |
 | keyboard | ESP32-C3 co-processor over I²C | none |
@@ -105,9 +105,10 @@ malfunction:
    board.
 3. Selecting the wrong PSRAM mode drives octal data pins (GPIO33–37) that are
    peripherals on the board that does not have octal PSRAM.
-4. GPIO45 is a boot strap (`VDD_SPI` voltage) on this SoC and is the touch INT
-   line on the new board. (It is also the T-Deck's `PIN_DIO1`.) A pin number is
-   not a role, and a boot phase is not a runtime phase.
+4. GPIO45 is a boot strap (`VDD_SPI` voltage) on this SoC, the T-Deck's
+   `PIN_DIO1`, and on the Heltec TFT kit either the touch INT line (R2) or LCD
+   MISO (R8). A pin number is not a role, and a boot phase is not a runtime
+   phase.
 
 An abstraction that makes these facts representable as data is worth having
 even if only one board ever ships. An abstraction that hides them behind a
@@ -124,11 +125,11 @@ as its own change with its own review and its own proof.
 ### D1 — Board facts are compile-time data in `firmware-core`
 
 Board facts live as **data**, not as `#[cfg]` branches scattered through
-drivers and not behind a runtime object. The home is a new
-`firmware_core::board` module — `firmware-core` depends only on `protocol`,
-is host-tested by `cargo test --workspace`, and is already the project's answer
-to "firmware tests never run" (ADR-0005). The board data model must therefore contain **no
-`esp-idf` types at all**: GPIOs are `u8` numbers and enums, never
+drivers and not behind a runtime object. The home is the
+`firmware_core::board` module — `firmware-core` depends only on `protocol`, is
+host-tested by `cargo test --workspace`, and is already the project's answer to
+"firmware tests never run" (ADR-0005). The board data model must therefore
+contain **no `esp-idf` types at all**: GPIOs are `u8` numbers and enums, never
 `esp_idf_hal::gpio::GpioN`.
 
 ```rust
@@ -139,28 +140,40 @@ pub struct Claim {
 }
 
 pub enum Kind {
-    /// Ordinary I/O. A handle exists only through a claim for `role`.
-    Io,
-    /// Board- or SoC-owned. No handle is obtainable at all.
+    /// ESP32 input only.
+    Input,
+    /// ESP32 output only.
+    Output,
+    /// Bus line that can change direction (I²C, USB data).
+    Bidirectional,
+    /// ADC input.
+    Analog,
+    /// Board-owned. Firmware must not touch it; generic code must not claim it.
     Reserved,
-    /// An input whose level the boot ROM also samples as a strap.
+    /// Input that is also an ESP32-S3 boot strap. It can be read, but driving
+    /// or repurposing it during boot is hazardous.
     StrapInput,
 }
 ```
 
 `Role` is a closed enum of the roles this firmware actually binds (radio
 CS/RST/BUSY/DIO1, display CS/DC/RST/backlight, I²C SDA/SCL, rail enable, touch
-INT, battery ADC, GNSS TX/RX, and the optional keyboard/trackball/FEM roles).
+INT, battery ADC, GNSS TX/RX, the optional keyboard/trackball/FEM roles, and a
+`BoardReserved(u8)` placeholder for a pin with no firmware-visible role).
+`Role::is_output()` records which roles are unambiguously driven, so
+validation can reject an output role mislabelled `Reserved`/`StrapInput`.
 Closed rather than `&'static str` so a missing or misspelled claim is a
 compile/test failure, not a runtime absence. The non-pin facts are a separate
-struct, because they are what `sdkconfig` needs rather than what a driver
-needs:
+struct, because they describe the build's flash/PSRAM/FEM configuration rather
+than a driver's wiring:
 
 ```rust
 pub struct BoardProfile {
-    pub flash: Flash,
-    pub psram: Psram,        // size + mode (quad / octal)
-    pub fem: FemCapability,  // none | external PA with bypass control
+    pub board: BoardId,
+    pub memory: Option<MemoryVariant>,   // None for the T-Deck
+    pub flash_mb: u8,
+    pub psram: Option<PsramProfile>,     // size_mb + mode (Quad/Octal)
+    pub fem_pa_path_capable: bool,
 }
 ```
 
@@ -171,35 +184,44 @@ Three properties are the point:
    table declares them so that a conflict is representable and therefore
    testable — the octal-PSRAM hazard (GPIO33–37) is a validation failure on
    the host, not a boot-time surprise on a bench.
-2. **`StrapInput` is not `Io`.** It is an input whose level is sampled by the
-   boot ROM, so the table must record it, the accessor must be input-only, and
-   the claim must carry the documented reset-state constraint. GPIO45 on the
-   new board is the worked example.
-3. **The pin map is one table per board**, with a pure `validate` that checks
-   the whole set. At minimum: no duplicate GPIO claims; no `Reserved` pin with
-   a role; memory-mode reservations do not collide with board claims; every
-   capability the profile declares has the claims it needs (a FEM PA path
-   implies PA-enable *and* bypass control); the panel variant is compatible
-   with the board id; every role the firmware requires is present.
+2. **`StrapInput` is not `Input`.** It is an input whose level is sampled by
+   the boot ROM, so the table must record it, the accessor must be input-only,
+   and the claim must carry the documented reset-state constraint. GPIO45 is
+   the worked example: a strap used as the T-Deck's radio DIO1, and on the R2
+   TFT kit as the touch INT line.
+3. **The pin map is one table per `BoardVariant`**, with a pure `validate`
+   that checks the whole set. At minimum: no duplicate GPIO claims; a
+   `Reserved` pin carries `Role::BoardReserved(gpio)` rather than a
+   firmware-visible role; memory-mode reservations do not collide with board
+   claims; every capability the profile declares has the claims it needs (a
+   FEM PA path implies PA-enable *and* bypass control); the panel variant is
+   compatible with the board id; every role the firmware requires is present.
+   A duplicate that is a declared hardware fact — the T-Deck genuinely routes
+   GPIO16 to both LCD reset and touch INT — is listed in the table's
+   `known_conflicts`, still reported by the raw check, and classified as
+   documented rather than silently dropped.
 
 Radio power is a checked function, not a driver literal:
 
 ```rust
-pub fn checked_radio_power_dbm(
-    requested_dbm: i8,
-    profile: &BoardProfile,
-    fem: FemState,
-) -> Result<i8, RadioPowerError>;
+pub const fn checked_radio_dbm(
+    requested: u8,
+    kind: FemKind,
+    mode: FemMode,
+) -> Result<u8, RadioClampError>;
 ```
 
-It returns `Err` when the request exceeds what the profile and the detected
-front end permit. It does **not** silently clamp: a silent clamp is how a
-22 dBm request becomes a lower-power transmission with no log, no test
+It returns `Err` when the request exceeds what the detected front end and the
+selected mode permit — `TxDisabled` for a disabled or not-yet-identified FEM,
+`AboveRadioMax` above the SX1262's own 22 dBm ceiling, and `ExceedsClamp`
+above the mode's safe input. `BoardProfile::checked_radio_dbm` is a thin
+method that delegates to it. It does **not** silently clamp: a silent clamp is
+how a 22 dBm request becomes a lower-power transmission with no log, no test
 failure, and an invisible coverage hole in the field. The caller must choose a
 lower value deliberately, and the error names the constraint that refused it.
 
 Board selection stays a build-time act — a Cargo feature (or equivalent build
-selector) chooses which `Target` is compiled — but the selector chooses a
+selector) chooses which `BoardVariant` is compiled — but the selector chooses a
 *table*, and no driver contains a board conditional. The distinction matters:
 features are the selector, the table is the model. "Feature flags only, with
 no data model" is rejected in Alternatives.
@@ -208,23 +230,33 @@ no data model" is rejected in Alternatives.
 nothing in `firmware/` reads them. A defect in the table therefore cannot
 become a boot regression, and the data can be reviewed as data.
 
-### D2 — Four orthogonal axes, one target tuple
+**Implementation note (2026-11-26).** The slice (a) validator on branch
+`board-table` checks duplicate GPIOs (across all three `FemKind` states) and
+rejects an output role claimed as `Reserved`/`StrapInput`; board/panel
+compatibility is enforced structurally by `BoardVariant`; the
+capability-completeness checks above remain an obligation of the leg that
+wires the tables to drivers.
+
+### D2 — Four orthogonal axes, one variant enum
 
 A single `BoardId` enum with a value per product would be wrong, because four
 independent things vary:
 
 | Axis | Values in scope | Why it is its own axis |
 |---|---|---|
-| board | `tdeck_plus`, `heltec_v4` | PCB design: pin routing, connectors, fitted peripherals |
-| memory variant | `R2` = 2 MB quad; `R8` = 8 MB octal | BOM flavour; selects the PSRAM mode, which is the damaging variable |
-| panel variant | bare OLED, TFT kit | the UI's geometry contract; only the TFT kit is the 320×240 ST7789 |
-| FEM kind | none, external PA | a fitted front end is a runtime fact, not a build target |
+| board | `BoardId::{TDeckPlus, HeltecV4}` | PCB design: pin routing, connectors, fitted peripherals |
+| memory variant | `MemoryVariant::{R2, R8}` (2 MB quad / 8 MB octal) | BOM flavour; selects the PSRAM mode, which is the damaging variable |
+| panel variant | `PanelVariant::{Bare, TftKit}` (SSD1306 OLED / ST7789 + CHSC6x) | the UI's geometry contract; only the TFT kit is the 320×240 ST7789 |
+| FEM kind | `FemKind::{Gc1109, Kct8103L, Unknown}` | a fitted front end is a runtime fact, not a build target |
 
-The compile-time tuple is `Target { board, memory, panel }`.
-`BoardProfile::for_target` derives the non-pin profile and **fails** for
-combinations that are not real products, so the product matrix is a checked
-table rather than an assumption. `FemState` is detected at runtime and is
-deliberately not part of `Target`.
+The compile-time tuple is `BoardVariant` — `BoardVariant::TDeckPlus`, or
+`BoardVariant::HeltecV4 { memory, panel }` — and `BoardVariant::profile()`
+returns the non-pin `BoardProfile`. The landed API makes the product matrix a
+**closed enum** rather than a fallible constructor: only the variants
+enumerated in `ALL_BOARD_VARIANTS` can be named, and adding an unreal
+combination is a source change, not a runtime value. `FemKind` is detected at
+runtime and is deliberately not part of `BoardVariant`; `FemMode` carries the
+requested TX path and is resolved against the detected part.
 
 **Why memory flavour must not be folded into board revision.** Four reasons,
 in increasing order of severity:
@@ -234,23 +266,26 @@ in increasing order of severity:
    either a duplicate board id per flavour (and every board fact duplicated
    with it) or a "revision" that is not a revision.
 2. *Matrix honesty.* The real product matrix is not the Cartesian product of
-   everything. The T-Deck is fixed at 8 MB octal; the second board's tested
-   configuration is 2 MB quad, and which `R2`/`R8` flavours it actually ships
-   is an inventory fact the implementing leg must record. Separate axes let
-   invalid combinations be *rejected* (`for_target` returns `Err`) instead of
-   being represented as plausible-looking targets.
+   everything. The T-Deck is fixed at 8 MB octal; the Heltec family has both
+   `R2` (2 MB quad) and `R8` (8 MB octal), and which of those ship with which
+   panel kit is an inventory fact. Separate axes let the variant set be
+   enumerated explicitly (`ALL_BOARD_VARIANTS`) instead of collapsing into
+   plausible-looking board names.
 3. *The failure mode follows the mode, not the PCB.* Octal PSRAM drives
    GPIO33–37. If the mode is keyed off a board string, an `R2` board flashed
    with an `R8`-keyed image gets octal mode and drives those pins — the exact
-   damage case this ADR exists to prevent. Keying it off the memory axis makes
-   the selector and the hazard the same variable.
+   damage case this ADR exists to prevent. The landed `R8` tables show this
+   is not a one-bit variation: Vext moves to GPIO40, GNSS enable to GPIO42,
+   GPIO33–37 become `Reserved`, and the ADC-divider enable disappears. Keying
+   the mode off the memory axis makes the selector and the hazard the same
+   variable.
 4. *The flasher asks two questions.* A user picks a board and a memory
    flavour. If those are one string, the flasher has to parse board names;
    if they are two fields, it can validate the pair against the same matrix
    the firmware is built from.
 
-The same reasoning applies to the panel. The bare-OLED variant is not the
-320×240 ST7789 the Slint layout is built for, so the "no re-layout" argument is
+The same reasoning applies to the panel. `PanelVariant::Bare` is an SSD1306
+OLED, not the 320×240 ST7789 the Slint layout is built for, so the "no re-layout" argument is
 scoped to the TFT kit and does not extend to the bare board. Panel variant is
 therefore an axis, not a profile bit. It also carries more than geometry:
 `firmware/src/ui/display.rs`'s own comments record hard-won panel-init facts
@@ -262,9 +297,11 @@ T-Deck's values by default.
 **The FEM is runtime-detected, not a build target.** A compile-time FEM target
 would have to be correct about which module is fitted; a wrong guess produces
 the overdrive hazard directly. A runtime fact can at least be wrong
-*observably*. This ADR fixes that the state is a runtime value with an
-`Unknown` case and that `Unknown` fails closed for high power; it does not
-settle the detection mechanism, and no detection mechanism is claimed here.
+*observably*. This ADR fixes that the state is `FemKind` — `Gc1109`,
+`Kct8103L`, or `Unknown` — that `FemMode` carries the requested TX path, and
+that `Unknown` fails closed for high power. The module documents
+identification through GPIO2/FEM probing (GPIO2 is the `FemCsd` control line
+in the tables); the probe protocol itself is not specified here.
 
 ### D3 — Additive slices, T-Deck first
 
@@ -274,24 +311,37 @@ reviewable, independently revertable, and has an explicit exit criterion.
 | Slice | What lands | Consumed by | Proof required before the next slice |
 |---|---|---|---|
 | **(a)** | board tables + validation in `firmware-core` | nothing | host tests green; T-Deck build unchanged |
-| **(b)** | on-device pin-map dump | boot log only | dump emitted on the T-Deck and matches the table; no boot-path change |
+| **(b)** | on-device pin-map dump (`--features diagnostics`) | boot log only | dump emitted on the T-Deck and matches the table; no boot-path change |
 | **(c)** | T-Deck pin constants move into the board module; existing call sites read them | the existing T-Deck path | dump byte-identical to (b)'s, **and** UI regression gate green |
 | **(d)** | second board: table + profile + driver selection | a new build target | (a)–(c) proofs still green on the T-Deck; second board verified on hardware |
 
-**(a) — data, consumed by nothing.** The tables, `Target`,
-`BoardProfile::for_target`, `validate` and `checked_radio_power_dbm` land with
-their host tests. Nothing in `firmware/` imports them. This is the slice that
-makes the model reviewable without risking a boot path.
+**(a) — data, consumed by nothing.** The tables, `BoardVariant`,
+`BoardProfile`, `validate` and `checked_radio_dbm` land with their host tests.
+Nothing in `firmware/` imports them. This is the slice that makes the model
+reviewable without risking a boot path.
 
-**(b) — the pin-map dump.** At boot, print the active target and every claim,
-sorted by GPIO, one line each:
-`board=tdeck_plus memory=r8 panel=tft gpio=45 role=radio.dio1 kind=strap_input`.
-The dump **must be derived from the same table the firmware consumes** — a
-hand-written log line proves nothing. Full table behind `--features
-diagnostics`; a one-line summary unconditionally. The purpose is a diffable
-artefact: the dump from the build before slice (c) and the dump after it must
-be byte-identical for the T-Deck. That is the wiring half of the parity proof,
-and no host test can substitute for it.
+**(b) — the pin-map dump.** Under `--features diagnostics`, boot prints one
+deterministic block, every line prefixed `board: `:
+
+```text
+board: begin format=1
+board: board_id=TDeckPlus board_variant="T-Deck Plus" memory=none panel=none
+board: fem_kind=none fem_mode=none
+board: profile flash_mb=16 psram_size_mb=8 psram_mode=Octal fem_pa_path=false
+...
+board: pin=45 role=RadioDio1 kind=StrapInput
+...
+board: pinmap=0123456789abcdef
+board: end pins=27
+```
+
+Pin lines are sorted by `(gpio, role, kind)`; `pinmap` is an FNV-1a 64
+checksum over exactly that ordered sequence. The dump **must be derived from
+the same table the firmware consumes** — a hand-written log line proves
+nothing. The checksum is the diffable artefact: the `pinmap=` line from the
+build before slice (c) and the build after it must be identical for the
+T-Deck. That is the wiring half of the parity proof, and no host test can
+substitute for it.
 
 **(c) — move, do not retype.** The T-Deck's literals move into the board
 module and the existing call sites read them. This is a **pure move**: the
@@ -312,6 +362,12 @@ acceptance — it is the slice that this ADR makes safe to attempt.
 **The default target is the T-Deck**, stated in one place and asserted by a
 test. Changing the default is a reviewed decision, never a side effect of
 adding a table.
+
+**Implementation status (2026-11-26).** Slice (a) is on branch `board-table`
+(commit `feec672`); slice (b) is on branch `pin-dump` (commit `a3243d4`),
+based on `board-table`. Neither is an ancestor of `main` in the worktree this
+ADR was revised against. Slices (c) and (d) are outside this revision; the API
+names in this ADR follow the two branches above.
 
 **One unavoidable piece of code.** `esp-idf-hal`'s pin singletons are distinct
 types (`Gpio4`, `Gpio45`, …), so a numeric claim cannot be indexed at runtime;
@@ -339,10 +395,10 @@ little-endian `u16` — so the PNG encoder is not in the path and cannot move th
 gate. An 8×6 grid of 40×40-pixel block hashes is committed alongside it so a
 failure reports rough magnitude and location — for example `1 of 48 (40x40 px)
 blocks differ, first differing block at x=280, y=200` — instead of only
-"hashes differ". Determinism is enforced by
-registering the real on-device `MeshCadetEmoji` bitmap font on every gated rig
-and pinning a fixed sentinel version for the splash capture; `build.rs`'s
-font-provisioning lint fails the build if a gated rig drops that registration.
+"hashes differ". Determinism is enforced by registering the real on-device
+`MeshCadetEmoji` bitmap font on every gated rig and pinning a fixed sentinel
+version for the splash capture; `build.rs`'s font-provisioning lint fails the
+build if a gated rig drops that registration.
 `UPDATE_GOLDEN=1` is the only write path; a normal `cargo test` never writes.
 It runs as an ordinary integration test, so `cargo test --workspace` picks it
 up with no workflow change.
@@ -355,10 +411,10 @@ mirror. `xtask verify-screen-markup-drift`
 extracts each `slint!{}` block from `firmware/src/ui/screens/*.rs`,
 normalises comments and whitespace (including one documented import-path
 rewrite), and compares the result literally against the corresponding rig's
-hand-copied block. Firmware is the source of truth. The
-only differences permitted are an explicit, finite list of documented per-rig
-substitutions, and a substitution that stops matching fails the check — an
-exemption cannot silently widen.
+hand-copied block. Firmware is the source of truth. The only differences
+permitted are an explicit, finite list of documented per-rig substitutions,
+and a substitution that stops matching fails the check — an exemption cannot
+silently widen.
 
 **Known coverage gaps, stated rather than papered over:**
 
@@ -385,10 +441,10 @@ behaviour-preserving refactor.** Five reasons:
    edits their construction inputs and slice (d) introduces selection. A gate
    over the rendered result is the closest observable to "the T-Deck still
    boots the same UI".
-4. It is cheap because it already exists. The marginal cost is one expectation
-   update per intentional pixel change — which is precisely the moment a
-   reviewer should look — plus keeping the drift guard's finite exemption list
-   honest, which fails loudly when it goes stale.
+4. It is cheap because the gate is already written. The marginal cost is one
+   expectation update per intentional pixel change — which is precisely the
+   moment a reviewer should look — plus keeping the drift guard's finite
+   exemption list honest, which fails loudly when it goes stale.
 5. It makes "behaviour-preserving" falsifiable. Without it, the claim is
    reviewable only by reading a diff of pin constants, which is exactly the
    kind of diff where a transposed digit looks plausible.
@@ -397,11 +453,11 @@ The honest limit: it is **necessary, not sufficient**. It cannot prove wiring,
 and it cannot prove the panel lights up. Slice (b)'s dump diff is the wiring
 half; on-device boot remains a device predicate (Consequences).
 
-*State at the time of writing:* the gate lands as its own change (commit
-`a4506a9`, the `regression-gate` line of work) and is not an ancestor of
-`main` in the tree this ADR was drafted against. D3's ordering is what makes
-that a prerequisite rather than a footnote: slice (c) must not begin until the
-gate is on `main` and green.
+*State at the time of writing:* the gate lands as its own change on branch
+`regression-gate` (commit `a4506a9`), which is not an ancestor of `main` in
+the tree this ADR was revised against. D3's ordering is what makes that a
+prerequisite rather than a footnote: slice (c) must not begin until the gate
+is on `main` and green.
 
 ### D5 — Failure modes are made unrepresentable where possible
 
@@ -410,27 +466,45 @@ will eventually be expressed by accident. Prefer a type that cannot be
 constructed wrongly over a runtime check that has to remember to run.
 
 - **Claims produce handles; `Reserved` produces none.** A driver obtains a pin
-  handle only through a claim of the role it needs. There is no accessor for a
-  `Reserved` claim, so "do not touch GPIO33–37" is not a comment a future
-  change can ignore — there is no expression that touches them. A missing or
-  duplicate claim is a validation failure, and on the firmware side a missing
-  `match` arm is a compile error.
+  handle only through a claim of the role it needs. A `Reserved` pin carries
+  `Role::BoardReserved(gpio)` and no role a driver can ask for, so "do not
+  touch GPIO33–37" is not a comment a future change can ignore — there is no
+  role to request. A missing or duplicate claim is a validation failure, and
+  on the firmware side a missing `match` arm is a compile error.
 - **`StrapInput` produces an input-only handle.** Its reset-state constraint
   travels with the claim. Output configuration of a strap pin is not
   representable, so the GPIO45-as-touch-INT case cannot become
   GPIO45-as-an-output by a one-line edit.
-- **`checked_radio_power_dbm` returns `Result`.** Overdrive is an error path,
+
+  The handle layer these two bullets describe is not built yet — the
+  `firmware-core` module is data-only. Until it exists, `validate` plus the
+  table are the enforcement point; the decision stands for the leg that wires
+  drivers.
+- **`checked_radio_dbm` returns `Result`.** Overdrive is an error path,
   not a clamp. There is no "just cap it" branch to hide behind.
-- **High power is an opt-in mode with witnesses.**
+- **High power is an opt-in `FemMode` variant with witnesses.**
 
   ```rust
-  pub struct HighPowerMode { /* ... */ }
+  pub enum FemMode {
+      Disabled,
+      Bypass,
+      Pa22,
+      PaBoost28(Boost28Authorization),
+  }
 
-  impl HighPowerMode {
+  impl FemMode {
       /// Both witnesses are required; neither has a `Default`.
-      pub fn enable(_: SupplyCapability, _: AntennaAttached) -> Self { /* ... */ }
+      pub const fn pa_boost_28(
+          supply: BoostSupply,   // BoostSupply::OneAmpPlus
+          antenna: AntennaState, // AntennaState::Attached
+      ) -> Self { /* PaBoost28(Boost28Authorization { .. }) */ }
   }
   ```
+
+  `Boost28Authorization` has a private field, so `FemMode::PaBoost28` cannot
+  be constructed outside the module without going through `pa_boost_28`. The
+  only construction path is
+  `FemMode::pa_boost_28(BoostSupply::OneAmpPlus, AntennaState::Attached)`.
 
   A boolean `fem_pa_enabled: true` can be flipped by a config typo and reads as
   ordinary data at the call site. A witness type cannot appear without a
@@ -440,14 +514,16 @@ constructed wrongly over a runtime check that has to remember to run.
   current capability or whether an antenna is attached. What the type buys is
   that the assertion is explicit, single-sited and reviewable — not that it is
   true.
-- **`FemState::Unknown` fails closed.** An undetected front end is treated as
-  "cannot assert high power", never as "no FEM".
+- **`FemKind::Unknown` fails closed.** An undetected front end resolves to
+  `FemMode::Disabled`, so TX is refused entirely, never treated as "no FEM".
 - **The PSRAM mode is not type-enforceable**, because it is an `sdkconfig`
-  decision consumed before Rust runs. The compensating mechanism is a
-  host-runnable consistency check between the selected target's declared PSRAM
-  mode and the build's `sdkconfig`, plus the GPIO-conflict validation in D1.
-  The implementing leg must add that check in the same slice that adds the
-  memory axis.
+  decision consumed before Rust runs. `BoardProfile.psram` declares the
+  intended size/mode and the tables reserve GPIO33–37 on `R8`, but nothing
+  yet compares the declaration against the build's `sdkconfig`. The
+  compensating mechanism is a host-runnable consistency check between the
+  selected variant's declared PSRAM mode and the build's `sdkconfig`, plus the
+  GPIO-conflict validation in D1; the implementing leg must add that check in
+  the same slice that adds the memory axis.
 - **What cannot be made unrepresentable: the wrong image on the right board.**
   No Rust type prevents a user from flashing a T-Deck build onto a Heltec. The
   mitigation has to be loud and early: a boot-time identity check against an
@@ -492,7 +568,7 @@ bootloader, the flash offsets, the 320×240 logical layout, the T-Deck's
 |---|---|---|---|---|
 | R1 | Wrong-board image driven onto the other board's pins | 40 MHz display SPI on pins that are power rails or FEM controls on the other board | compile-time target selection; `Reserved` claims unaddressable; boot-time identity check required before slice (d) ships | D1, D5 |
 | R2 | Octal PSRAM mode on a quad board | drives GPIO33–37, which are peripherals there | memory variant axis plus a validation test that rejects the collision on the host | D1, D2 |
-| R3 | SX1262 at 22 dBm into an enabled FEM PA | overdrives the front end | `checked_radio_power_dbm` returns `Err`; high power requires supply + antenna witnesses; `Unknown` FEM fails closed | D1, D5 |
+| R3 | SX1262 at 22 dBm into an enabled FEM PA | overdrives the front end | `checked_radio_dbm` returns `Err`; high power requires supply + antenna witnesses; `Unknown` FEM fails closed | D1, D5 |
 | R4 | GPIO45 strap vs touch INT | boot ROM samples `VDD_SPI`; a wrong level at reset selects the wrong flash voltage | `StrapInput` kind with an input-only handle and a documented reset constraint | D1, D5 |
 | R5 | T-Deck regression in the move | the only shipped target | additive slices; dump diff; UI regression gate; revert-on-failure rule | D3, D4 |
 | R6 | The board table drifts from the schematic | a plausible table is indistinguishable from a correct one | table is reviewed as data; the dump is the on-device artefact; each claim cites its schematic/datasheet source in a comment | D1, D3 |
@@ -597,13 +673,17 @@ before the slice that depends on it ships.
 
 - **Which FEM part is fitted on which board revision.** The pin map and the
   power ceiling depend on it; until it is known, the FEM capability is a
-  profile entry with an `Unknown` state and high power fails closed.
+  profile entry with an `Unknown` state and high power fails closed. *(Update
+  2026-11-26: the landed tables model `FemKind::{Gc1109, Kct8103L}` and treat
+  the fitted part as a runtime detection, with `FemKind::Unknown` failing
+  closed. What remains open is mapping a given unit/revision to its part
+  without trusting the probe, and whether any further revision exists.)*
 - **Whether the second board ships at 22 dBm through the FEM PA or bypassed.**
   This decides whether the shipped configuration uses the high-power path at
   all, and therefore which witnesses the default configuration must carry.
 - **Whether panel auto-detection replaces a manual picker in the flasher.**
-  A manual picker keeps `Target` compile-time and small; auto-detection makes
-  the panel variant a runtime value and compiles both init paths (see
+  A manual picker keeps `BoardVariant` compile-time and small; auto-detection
+  makes the panel variant a runtime value and compiles both init paths (see
   Consequences).
 
 ## Out of scope
@@ -644,11 +724,19 @@ before the slice that depends on it ships.
 - `firmware/.cargo/config.toml` — target triple, `MCU`, IDF version pin.
 - `Cargo.toml` — root workspace members, including `firmware-core`.
 - `firmware-core/src/lib.rs` — the pure-crate contract and module split.
+- `firmware-core/src/board.rs` — the landed board data model (branch
+  `board-table`, commit `feec672`): `BoardId`, `MemoryVariant`, `PanelVariant`,
+  `BoardVariant`, `Claim`/`Role`/`Kind`, `FemKind`/`FemMode`,
+  `BoardProfile::checked_radio_dbm` and the free `checked_radio_dbm`,
+  `validate_table`.
+- `firmware-core/src/board_diag.rs`, `firmware/src/board_diag.rs` — the
+  diagnostics-only `board:` pin-map block and `pinmap=` checksum (branch
+  `pin-dump`, commit `a3243d4`).
 - `sdkconfig.defaults` (repo root) — the explicitly non-build-consumed
   reference copy, illustrating the copying problem.
 - `ui_sim/tests/golden_framebuffers.rs`, `ui_sim/src/golden.rs`,
   `ui_sim/tests/golden/framebuffers.golden` — the golden-framebuffer gate
-  (D4); landed by commit `a4506a9`, not an ancestor of `main` in the tree this
-  ADR was drafted against.
+  (D4); landed on branch `regression-gate` (commit `a4506a9`), not an ancestor
+  of `main` in the tree this ADR was revised against.
 - `xtask/src/screen_markup_drift.rs` — the markup drift guard (D4), same
   provenance.
