@@ -186,6 +186,30 @@ pub const TX_POWER: u8 = 0x16;
 /// Ramp time: 200 µs (code 0x04).
 pub const RAMP_TIME: u8 = 0x04;
 
+/// `SetTx` timeout unit: 15.625 µs per step (DS_SX1261-2 V2.1 §13.1.4), i.e.
+/// 64 steps per millisecond.
+const SET_TX_TIMEOUT_STEPS_PER_MS: u32 = 64;
+
+/// Largest finite `SetTx` timeout the driver will ever program, in 15.625 µs
+/// steps.
+///
+/// `SetTx`'s timeout field is three bytes wide (`timeout(23:0)`); the datasheet
+/// documents `0x000000` as "timeout disable, Tx single mode" and every other
+/// value as an active timeout that returns the radio to STBY_RC on end-of-count,
+/// with a 262 s maximum (DS_SX1261-2 V2.1 §13.1.4, Table 13-7). The clamp stops
+/// one step short of all-ones anyway: `0xFFFFFF` is the sentinel the
+/// neighbouring `SetRx` field uses for *continuous* mode, so avoiding it removes
+/// any doubt about which field a value that large belongs to. The derivation
+/// below cannot exceed ≈134 400 steps (≈2100 ms) at this preset, so the clamp is
+/// unreachable in production — it exists only so the arithmetic can never land
+/// on a value that disables the timeout it is there to set.
+const SET_TX_TIMEOUT_MAX_STEPS: u32 = 0xFF_FFFE;
+
+/// Fixed slack, in ms, added to the analytic airtime for BOTH the host-side
+/// DIO1 deadline and the radio-level hardware TX timeout budget — one constant
+/// so the two derivations cannot silently drift apart.
+const TX_SLACK_MS: u32 = 500;
+
 // ── SX1262 opcodes ────────────────────────────────────────────────────────────
 
 const CMD_SET_STANDBY: u8 = 0x80;
@@ -497,6 +521,51 @@ impl Dio1Wait for GpioDio1Wait<'_> {
     }
 }
 
+/// Finite hardware TX timeout to program into `SetTx`, in the command's
+/// 15.625 µs steps (`timeout_steps = ms × 64`, DS_SX1261-2 V2.1 §13.1.4).
+///
+/// # Why a hardware timeout at all
+///
+/// `SetTx` with timeout `0x000000` means *no timeout*: the SX1262 stays in TX
+/// with its PA energised until a `SetStandby`/`SetRx`/`SetCad` command arrives.
+/// If the host-side TxDone wait misses its IRQ — a DIO1 glitch, an SPI hiccup,
+/// a task stall, a watchdog hiccup — nothing ever issues that command, and the
+/// PA transmits indefinitely. The datasheet singles out this exact use: the TX
+/// timeout "can be used as a security to ensure that if for any reason the Tx
+/// is aborted or does not succeed (i.e. the TxDone IRQ is never triggered), the
+/// TxTimeout prevents the system from waiting for an undefined amount of time"
+/// (§13.1.4). It is the last-resort backstop *under* the active abort in
+/// [`Radio::transmit`], which is the primary recovery.
+///
+/// # Derivation and margin
+///
+/// `airtime_ms` is the same analytic airtime `transmit` returns and the caller
+/// budgets for, computed from the packet parameters in use (SF7 / 62.5 kHz /
+/// CR4/5 / 8-symbol preamble / explicit header / CRC on) by
+/// `crate::dispatcher::lora_airtime_ms`. The budget is `2 × airtime + 500 ms`:
+///
+/// - `1 × airtime` covers the frame itself and `+ TX_SLACK_MS` is the same
+///   fixed slack the host-side wait already allows, so a healthy frame can
+///   never be cut short even if the analytic airtime runs slightly under the
+///   real one (it is `ceil`-ed, so normally it does not);
+/// - the second `airtime` makes the hardware timeout strictly *longer* than the
+///   host-side deadline (`airtime + TX_SLACK_MS`, unchanged), so the host's own
+///   abort is always the first thing to run and the radio-level timer fires
+///   only in the case this fix exists for — software never got to run the abort
+///   at all. That is why the margin is 2× and not 1×: a 1× budget would race
+///   the host deadline and could truncate a legitimate frame.
+///
+/// At the locked preset a 255-byte frame is ≈800 ms of airtime, so the largest
+/// value this can yield is ≈2100 ms ≈ 134 400 steps — far below
+/// [`SET_TX_TIMEOUT_MAX_STEPS`], which is unreachable here and present only as
+/// an overflow guard.
+fn tx_timeout_steps(airtime_ms: u32) -> u32 {
+    let budget_ms = airtime_ms.saturating_mul(2).saturating_add(TX_SLACK_MS);
+    budget_ms
+        .saturating_mul(SET_TX_TIMEOUT_STEPS_PER_MS)
+        .min(SET_TX_TIMEOUT_MAX_STEPS)
+}
+
 // ── Radio struct ──────────────────────────────────────────────────────────────
 
 /// SX1262 radio driver.
@@ -559,8 +628,16 @@ impl<'d> Radio<'d> {
 
     /// Transmit `frame` (already fully encoded wire bytes).
     ///
-    /// Blocks until TxDone IRQ fires (or timeout after ~500 ms).
-    /// Returns the actual airtime in milliseconds.
+    /// Blocks until the TxDone IRQ fires, with a host-side deadline of the
+    /// analytic airtime + `TX_SLACK_MS`. Returns the actual airtime in
+    /// milliseconds.
+    ///
+    /// `SetTx` is issued with a finite hardware timeout derived from that same
+    /// airtime (see `tx_timeout_steps`), long enough never to truncate a
+    /// healthy frame and short enough that a missed TxDone IRQ cannot leave the
+    /// PA transmitting indefinitely. If the host-side wait still times out, the
+    /// radio is actively returned to standby before [`RadioError::TxTimeout`]
+    /// is returned — see `abort_tx`.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<u32, RadioError> {
         let n = frame.len().min(255) as u8;
         let airtime = crate::dispatcher::lora_airtime_ms(n as usize);
@@ -588,18 +665,41 @@ impl<'d> Radio<'d> {
         ])?;
         self.clear_irq(0xFFFF)?;
 
-        // SetTx with timeout 0 (no timeout; we poll DIO1). This takes the radio
-        // out of continuous RX, so clear the armed flag — `ensure_continuous_rx`
+        // SetTx with a FINITE hardware timeout — never 0 ("no timeout"): see
+        // `tx_timeout_steps` for the derivation and for why a missed TxDone IRQ
+        // must not be able to leave the PA on. This takes the radio out of
+        // continuous RX, so clear the armed flag — `ensure_continuous_rx`
         // re-arms it on the next `try_receive`, immediately after this TX.
         self.in_continuous_rx = false;
+        let hw_timeout_steps = tx_timeout_steps(airtime);
         self.wait_not_busy()?;
-        self.write_cmd(&[CMD_SET_TX, 0x00, 0x00, 0x00])?;
+        self.write_cmd(&[
+            CMD_SET_TX,
+            ((hw_timeout_steps >> 16) & 0xFF) as u8,
+            ((hw_timeout_steps >> 8) & 0xFF) as u8,
+            (hw_timeout_steps & 0xFF) as u8,
+        ])?;
 
         // Wait for TxDone on DIO1 (interrupt/notification-driven — see
         // `GpioDio1Wait`'s doc for the re-arm-race and lost-wakeup argument).
-        // Generous timeout above the analytically computed airtime.
-        let deadline_ms = (airtime as u64 + 500).min(u32::MAX as u64) as u32;
+        // Generous timeout above the analytically computed airtime; unchanged,
+        // and deliberately shorter than the hardware timeout above so this
+        // recovery wins the race and the radio timer is only the backstop for
+        // "this task never ran again". `Dio1Wait::wait_high` is infallible by
+        // signature (an ISR-arm failure degrades to the bounded spin-poll
+        // inside `GpioDio1Wait`), so `TimedOut` is the only failure it can
+        // report.
+        let tx_start_ms = uptime_ms();
+        let deadline_ms = (airtime as u64 + TX_SLACK_MS as u64).min(u32::MAX as u64) as u32;
         if self.dio1.wait_high(deadline_ms) == Dio1WaitOutcome::TimedOut {
+            log::warn!(
+                "radio: TX timed out — no TxDone after {}ms (airtime {}ms, radio TxTimeout {} steps = {}ms); aborting TX to standby",
+                uptime_ms().saturating_sub(tx_start_ms),
+                airtime,
+                hw_timeout_steps,
+                hw_timeout_steps / SET_TX_TIMEOUT_STEPS_PER_MS,
+            );
+            self.abort_tx();
             return Err(RadioError::TxTimeout);
         }
         self.clear_irq(IRQ_TX_DONE)?;
@@ -921,6 +1021,41 @@ impl<'d> Radio<'d> {
             0x01,        // CRC on
             0x00,        // IQ not inverted
         ])
+    }
+
+    /// Take the radio out of TX after a missed/failed TxDone.
+    ///
+    /// The SX1262 exposes no TX-abort opcode: any mode command terminates an
+    /// in-progress `SetTx` (DS_SX1261-2 V2.1 §13.1.4), so `SetStandby` *is* the
+    /// abort. This leaves the radio in the same state the successful path
+    /// leaves it in — `STDBY_XOSC`, `in_continuous_rx == false` — which is the
+    /// driver's existing convention for "next operation re-arms what it needs":
+    /// every operation that waits on DIO1 programs its own IRQ mask, the payload
+    /// length is rewritten per TX, and the next `try_receive` re-arms continuous
+    /// RX through `ensure_continuous_rx`. A failed TX therefore wedges neither a
+    /// following RX nor a following TX.
+    ///
+    /// Both commands are best-effort: this runs on the error path and must return
+    /// the caller's typed `TxTimeout` rather than substitute a secondary SPI
+    /// error. A failure is logged; the finite hardware timeout `transmit`
+    /// programmed into `SetTx` (see [`tx_timeout_steps`]) still bounds the PA.
+    fn abort_tx(&mut self) {
+        let standby = self
+            .wait_not_busy()
+            .and_then(|()| self.write_cmd(&[CMD_SET_STANDBY, STDBY_XOSC]));
+        if let Err(e) = standby {
+            log::error!(
+                "radio: TX abort — SetStandby failed ({:?}); the hardware TxTimeout is the remaining backstop",
+                e,
+            );
+        }
+        // Drop any IRQ that latched after the host-side wait gave up (a late
+        // TxDone, or the radio's own TxTimeout), so the next operation starts
+        // from a clean IRQ status instead of inheriting a stale latch.
+        if let Err(e) = self.clear_irq(0xFFFF) {
+            log::warn!("radio: TX abort — ClearIrqStatus failed ({:?})", e);
+        }
+        self.in_continuous_rx = false;
     }
 
     fn wait_not_busy(&mut self) -> Result<(), RadioError> {
