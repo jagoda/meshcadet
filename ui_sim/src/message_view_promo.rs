@@ -166,7 +166,7 @@ slint::slint! {
         }
     }
 
-    export component MessageViewPromoUi inherits Window {
+    export component MessageViewScreenUi inherits Window {
         width: 320px;
         height: 240px;
         background: Theme.bg-space;
@@ -199,6 +199,17 @@ slint::slint! {
 
         public function scroll_to_bottom() {
             flick.viewport-y = min(0px, flick.height - flick.viewport-height);
+        }
+
+        // Trackball roll: nudge the viewport by `delta_px` (positive = toward
+        // the top/older messages, negative = toward the bottom/newer),
+        // clamped to the same bounds `scroll_to_bottom` respects so a roll can
+        // never scroll past either end of the thread.
+        public function scroll_by(delta_px: int) {
+            flick.viewport-y = max(
+                min(0px, flick.height - flick.viewport-height),
+                min(0px, flick.viewport-y + delta_px * 1px),
+            );
         }
 
         // `SpaceBackdrop` no longer carries a default `source` (production
@@ -379,7 +390,7 @@ impl Platform for MessageViewPromoPlatform {
 /// ensure exactly one [`MessageViewPromoFrame::new`] runs per process.
 pub struct MessageViewPromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: MessageViewPromoUi,
+    ui: MessageViewScreenUi,
 }
 
 impl MessageViewPromoFrame {
@@ -393,8 +404,8 @@ impl MessageViewPromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = MessageViewPromoUi::new().expect("MessageViewPromoUi::new");
-        ui.show().expect("MessageViewPromoUi::show");
+        let ui = MessageViewScreenUi::new().expect("MessageViewScreenUi::new");
+        ui.show().expect("MessageViewScreenUi::show");
 
         MessageViewPromoFrame { window, ui }
     }

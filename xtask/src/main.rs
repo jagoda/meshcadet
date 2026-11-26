@@ -523,6 +523,23 @@ fn main() -> ExitCode {
         }
     }
 
+    let screen_markup_drift = xtask::screen_markup_drift::check(&repo_root);
+    if screen_markup_drift.is_empty() {
+        println!(
+            "xtask verify-screen-markup-drift: OK — every ui_sim full-markup rig matches its \
+             firmware screen under the documented substitutions."
+        );
+    } else {
+        ok = false;
+        eprintln!(
+            "xtask verify-screen-markup-drift: FAILED — {} violation(s):",
+            screen_markup_drift.len()
+        );
+        for v in &screen_markup_drift {
+            eprintln!("  - {v}");
+        }
+    }
+
     if ok {
         ExitCode::SUCCESS
     } else {

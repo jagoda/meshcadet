@@ -76,6 +76,7 @@ slint::slint! {
         Rectangle {
             border-radius: 9px;
             background: reject ? Theme.alert : (filled ? Theme.brand-signal : Theme.surface-raised);
+            animate background { duration: 120ms; easing: ease-out; }
             width: 18px;
             height: 18px;
         }
@@ -89,7 +90,8 @@ slint::slint! {
 
         height: 36px;
         Rectangle {
-            background: Theme.surface;
+            background: btn_touch.has-hover ? Theme.select : Theme.surface;
+            animate background { duration: 100ms; easing: ease-out; }
             border-radius: 8px;
             Text {
                 text: label;
@@ -99,13 +101,16 @@ slint::slint! {
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
-            TouchArea { enabled: enabled; clicked => { root.clicked(); } }
+            btn_touch := TouchArea {
+                enabled: enabled;
+                clicked => { root.clicked(); }
+            }
         }
     }
 
     // Verbatim copy of `lock.rs`'s `LockScreenUi`, minus `backdrop_image`/
     // `SpaceBackdrop`/`reveal_opacity` — see this file's module doc for why.
-    export component LockScreenTestUi inherits Window {
+    export component LockScreenUi inherits Window {
         width: 320px;
         height: 240px;
         background: Theme.bg-space;
@@ -256,7 +261,7 @@ impl Platform for LockScreenPlatform {
     }
 }
 
-/// Render harness driving ONE live `LockScreenTestUi` instance through
+/// Render harness driving ONE live `LockScreenUi` instance through
 /// multiple states — see this file's module doc for why that's truer to
 /// the real `LockScreen` wrapper than four independent components.
 ///
@@ -266,7 +271,7 @@ impl Platform for LockScreenPlatform {
 /// must ensure exactly one [`LockScreenFrame::new`] runs per process.
 pub struct LockScreenFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: LockScreenTestUi,
+    ui: LockScreenUi,
 }
 
 impl LockScreenFrame {
@@ -280,8 +285,8 @@ impl LockScreenFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = LockScreenTestUi::new().expect("LockScreenTestUi::new");
-        ui.show().expect("LockScreenTestUi::show");
+        let ui = LockScreenUi::new().expect("LockScreenUi::new");
+        ui.show().expect("LockScreenUi::show");
 
         LockScreenFrame { window, ui }
     }

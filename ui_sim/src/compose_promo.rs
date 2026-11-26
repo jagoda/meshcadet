@@ -240,7 +240,7 @@ slint::slint! {
         }
     }
 
-    export component ComposePromoUi inherits Window {
+    export component ComposeScreenUi inherits Window {
         width: 320px;
         height: 240px;
         background: Theme.bg-space;
@@ -257,13 +257,6 @@ slint::slint! {
         in property <[string]>          category_names;
         in property <[AutocompleteEntry]> completions;
         in-out property <string>        draft;
-        // Phase B (`meshcadet-room-firmware-post-and-notify`) room-permission
-        // gate — mirrors `compose.rs`'s `read_only` property (see that
-        // file's doc). Always `false` for this promo shot (a read-only
-        // banner is not the compelling screenshot), but declared here so
-        // this rig's markup stays a structural match to the real screen
-        // rather than silently missing the gate entirely.
-        in property <bool>              read_only: false;
         in-out property <bool>          picker_open: false;
         in-out property <bool>          show_completions: false;
         // Repeater signal-meter reading (ADR-0010): 0 = direct-only,
@@ -273,6 +266,13 @@ slint::slint! {
         // indicator`): 0 = Unknown, 1 = Charging, 2..=5 =
         // Critical/Low/Medium/High. See `BatteryIndicator`'s embedding below.
         in property <int>               battery_level: 0;
+        // Phase B (`meshcadet-room-firmware-post-and-notify`) room-permission
+        // gate — mirrors `compose.rs`'s `read_only` property (see that
+        // file's doc). Always `false` for this promo shot (a read-only
+        // banner is not the compelling screenshot), but declared here so
+        // this rig's markup stays a structural match to the real screen
+        // rather than silently missing the gate entirely.
+        in property <bool>              read_only: false;
         in-out property <bool>          rocket_trigger: false;
         in-out property <bool>          sent: false;
 
@@ -499,7 +499,7 @@ impl Platform for ComposePromoPlatform {
 /// ensure exactly one [`ComposePromoFrame::new`] runs per process.
 pub struct ComposePromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: ComposePromoUi,
+    ui: ComposeScreenUi,
 }
 
 impl ComposePromoFrame {
@@ -513,8 +513,8 @@ impl ComposePromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = ComposePromoUi::new().expect("ComposePromoUi::new");
-        ui.show().expect("ComposePromoUi::show");
+        let ui = ComposeScreenUi::new().expect("ComposeScreenUi::new");
+        ui.show().expect("ComposeScreenUi::show");
         // Empty models — the picker/autocomplete overlays are never opened
         // for this screenshot (see module doc), but the properties are
         // still `in property` on the root and must be given a model.
