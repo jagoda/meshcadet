@@ -190,7 +190,7 @@ slint::slint! {
         is_room: bool,
     }
 
-    export component ContactListPromoUi inherits Window {
+    export component ContactListScreenUi inherits Window {
         width: 320px;
         height: 240px;
         background: Theme.bg-space;
@@ -223,6 +223,22 @@ slint::slint! {
         callback contact_selected(int);
         callback channel_selected(int);
         callback settings_pressed;
+
+        // Scroll `main_flick` so `selected_index`'s row is in view. Called
+        // from Rust right after `set_selected_index` — same "Rust drives a
+        // public function after a model/property update" pattern as
+        // `MessageViewScreenUi.scroll_to_bottom()`. `54px` mirrors
+        // `ContactRow.height` below (kept in sync by hand; the two can't share
+        // a named constant across Slint components here).
+        public function scroll_selected_into_view() {
+            if selected_index < 0 {
+                return;
+            }
+            main_flick.viewport-y = max(
+                min(0px, main_flick.height - main_flick.viewport-height),
+                -(selected_index * 54px),
+            );
+        }
 
         in property <string> touch_debug;
 
@@ -455,7 +471,7 @@ impl Platform for ContactListPromoPlatform {
 /// ensure exactly one [`ContactListPromoFrame::new`] runs per process.
 pub struct ContactListPromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: ContactListPromoUi,
+    ui: ContactListScreenUi,
 }
 
 impl ContactListPromoFrame {
@@ -469,8 +485,8 @@ impl ContactListPromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = ContactListPromoUi::new().expect("ContactListPromoUi::new");
-        ui.show().expect("ContactListPromoUi::show");
+        let ui = ContactListScreenUi::new().expect("ContactListScreenUi::new");
+        ui.show().expect("ContactListScreenUi::show");
 
         ContactListPromoFrame { window, ui }
     }

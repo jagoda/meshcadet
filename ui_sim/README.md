@@ -168,11 +168,14 @@ structurally shadows whatever the `SLINT_EMBED_TEXTURES` compile-time bake
 did or didn't manage to embed, regardless of the build host's fontconfig.
 `build.rs::lint_font_provisioning` enforces this at BUILD time (`cargo
 build`/`run`/`test`, not just a pre-flight checklist step a human can skip):
-it fails the build with a named, actionable error if any of the five promo
-rigs, `lock_screen`, or `splash_lineart` stops calling
+it fails the build with a named, actionable error if any gated render rig
+(the five promo screenshots, `HostSimUi`, `compose_send`,
+`gps_status_rows`, `list_pane_backdrop`, `motif_library`/`space_backdrop`,
+`lock_screen`, or `splash_lineart`) stops calling
 `ui_sim::register_device_font` before showing its UI, or moves the call
-after `.show()`. See `build.rs::lint_font_provisioning`'s doc comment for
-the full incident writeup and the mechanism this enforces.
+after `.show()`, or adds a second window without registering for it. See
+`build.rs::lint_font_provisioning`'s doc comment for the full incident
+writeup and the mechanism this enforces.
 
 Still required on the build machine (`build_emoji_font`'s own
 prerequisites, same as `firmware/build.rs`'s): `gcc`, `pkg-config`,
@@ -180,6 +183,78 @@ prerequisites, same as `firmware/build.rs`'s): `gcc`, `pkg-config`,
 `/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf` (`fonts-dejavu-core`) —
 already installed by CI's "Install native build prerequisites" step for
 every `ui_sim`/`firmware` job.
+
+## Golden-framebuffer regression gate
+
+There is no golden *PNG* comparison anywhere in this repo — PNG bytes depend
+on the encoder, and a single changed pixel is hard to spot in an image diff.
+Instead, `tests/golden_framebuffers.rs` renders all twelve `cargo run --bin`
+rigs (each in its own process; Slint allows one `Platform` per process),
+hashes each framebuffer, and compares it with the committed
+expectations in `tests/golden/framebuffers.golden`:
+
+```sh
+cargo test -p ui_sim --test golden_framebuffers   # the gate (part of `cargo test -p ui_sim`)
+```
+
+The hash is FNV-1a 64 over the framebuffer's pixel data (width/height plus
+every RGB565 pixel as a little-endian `u16`) — the PNG encoder is not in the
+path. Alongside the whole-frame hash the expectation file stores an 8x6 grid
+of block hashes (40x40 px each) so a failure can report a rough magnitude and
+location instead of only "hashes differ":
+
+```text
+rig `gps_status_rows`: expected hash 1234... Actual hash 5678...
+  rough mismatch magnitude: 1 of 48 (40x40 px) blocks differ,
+  first differing block at x=280, y=200
+```
+
+Every gated rig registers the real on-device `MeshCadetEmoji` bitmap font
+(above), and the splash capture pins a fixed sentinel version string instead
+of `env!("CARGO_PKG_VERSION")`, so the gate is host-independent and does not
+move on a release-version bump. Verified by rebuilding with a deliberately
+different compile-time default font (`SLINT_DEFAULT_FONT=DejaVuSerif.ttf`, a
+different face from the usual sans-serif bake): all twelve hashes still
+matched. Temporarily removing `register_device_font` from just
+`gps_status_rows` under that same build changed 24 of its 48 blocks — i.e.
+the bake really was different, and registration is what neutralises it.
+`build.rs::lint_font_provisioning` fails the build if any gated rig drops
+registration or adds a second window without it.
+
+Regenerate the expectations ONLY for an intentional pixel change:
+
+```sh
+UPDATE_GOLDEN=1 cargo test -p ui_sim --test golden_framebuffers
+# or simply: UPDATE_GOLDEN=1 cargo test -p ui_sim
+```
+
+A normal `cargo test` run never writes the file — the update path is gated on
+an exact `UPDATE_GOLDEN=1`. Commit the expectation diff with the markup
+change; regenerate the human-visible PNGs separately (`site/assets/*.png`,
+`docs/renders/*.png`) rather than folding them into a pixel-gate change.
+
+## Markup drift guard
+
+The golden gate proves the *rig's* pixels did not change; it cannot prove the
+rig is still a copy of the real T-Deck screen. `xtask`'s
+`verify-screen-markup-drift` guard closes that half: it extracts each
+`slint!{}` block from `firmware/src/ui/screens/*.rs` and compares it with the
+corresponding rig's hand-copied block, after normalising comments,
+whitespace/reflow, the necessarily-different import paths, and an explicit
+per-rig allow-list of documented substitutions (backdrop-image binding,
+`lock_screen`'s omitted backdrop/fade, `splash_lineart`'s pinned version,
+and `compose_promo`'s deliberately unported colour-emoji cell). The firmware
+screen is the source of truth: when the two disagree, the rig is wrong.
+
+```sh
+cargo run -p xtask --bin xtask        # includes verify-screen-markup-drift
+cargo test -p xtask screen_markup_drift
+```
+
+A new screen file that is neither bound to a rig nor explicitly allow-listed
+fails the guard, so the gap cannot silently reopen. The allow-list itself is
+checked: a substitution or allow-list entry that no longer applies is a hard
+failure, never a silent skip.
 
 ## Env requirements
 

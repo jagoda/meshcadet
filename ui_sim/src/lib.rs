@@ -204,6 +204,10 @@ pub mod splash_backdrop_steal_probe;
 /// hand-built minimal `BitmapFont` this rig registers and why.
 pub mod emoji_blank_cell_probe;
 
+/// Golden-framebuffer gate over every gated render rig. See its own module
+/// doc; the integration test lives in `tests/golden_framebuffers.rs`.
+pub mod golden;
+
 /// Host-sim render rig for `compose.rs`'s `EmojiPickerGrid` — proves the
 /// 96-entry/6-category-tab picker's touch reachability on a REAL Slint
 /// render (`meshcadet-emoji-picker-expansion`). See that module's own doc
@@ -318,6 +322,11 @@ pub fn render_host_sim_frame() -> Vec<Rgb565Pixel> {
         start: Instant::now(),
     }))
     .expect("Slint platform already set in this process");
+    // Host-independence: every gated ui_sim rig renders with the REAL
+    // on-device MeshCadetEmoji bitmap font, so no rig depends on the build
+    // host's fontconfig / SLINT_EMBED_TEXTURES bake. See
+    // `build.rs::lint_font_provisioning`.
+    register_device_font(&window);
 
     let ui = HostSimUi::new().expect("HostSimUi::new");
     ui.set_fallback_mascot(Image::from_rgb8(fallback_image_rgb8()));

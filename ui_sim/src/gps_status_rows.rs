@@ -211,6 +211,7 @@ impl GpsStatusRowsFrame {
             start: Instant::now(),
         }))
         .expect("Slint platform already set in this process");
+        crate::register_device_font(&window);
 
         let ui = GpsStatusRowsUi::new().expect("GpsStatusRowsUi::new");
         ui.show().expect("GpsStatusRowsUi::show");
