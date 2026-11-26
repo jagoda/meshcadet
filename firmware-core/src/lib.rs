@@ -75,6 +75,9 @@
 pub mod advert;
 pub mod battery;
 pub mod board;
+/// Boot-time board/pin-map diagnostic formatting — `diagnostics` only.
+#[cfg(feature = "diagnostics")]
+pub mod board_diag;
 pub mod config_store;
 pub mod dispatcher;
 pub mod gps;
