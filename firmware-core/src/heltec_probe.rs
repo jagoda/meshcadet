@@ -17,17 +17,31 @@
 //! pastes the serial log, so the block must be readable and greppable:
 //!
 //! ```text
-//! probe: begin build=heltec-probe version="abc1234" board="Heltec V4 R2 TftKit" format=1
+//! probe: begin build=heltec-probe version="abc1234" target_board="Heltec V4 R2 TftKit" format=1
+//! probe: expect flash=16MB psram=2-mb-quad fem_gpio2=LOW:GC1109,HIGH:KCT8103L
 //! probe: chip model=ESP32-S3 revision=v0.2 cores=2 flash_mb=16 mac=AA:BB:CC:DD:EE:FF
-//! probe: psram mode=quad initialized=yes size_mb=2 spiram_heap_mb=2 expected=2MB/quad verdict=R2_CONFIRMED
-//! probe: fem ldo=on csd=low raw=LOW pull_down=LOW pull_up=LOW agree=yes verdict=GC1109 confidence=high
-//! probe: i2c bus=touch sda=47 scl=48 acked=0x2E
-//! probe: panel gate=run reason="CHSC6x 0x2E ACKed on 47/48 and no SSD1306 on 17/18"
-//! probe: done
+//! probe: psram build_mode=quad
+//! probe: psram initialized=yes size_mb=2 spiram_heap_mb=2 expected=2-mb-quad verdict=MATCHES_CONFIGURED conclusive=yes
+//! probe: psram note="2 MB quad PSRAM initialised and usable: this is the R2 memory part (ESP32-S3R2)"
+//! probe: fem ldo=on csd=low raw=LOW pull_down=LOW pull_up=LOW agree=yes verdict=GC1109 kind=GC1109 confidence=high
+//! probe: i2c bus=touch sda=47 scl=48 acked=0x2E count=1
+//! probe: panel gate=run reason="CHSC6x 0x2E ACKed on 47/48 and no SSD1306 on 17/18 (touch kit confirmed)"
+//! probe: done stages_failed=0 reset=needed
 //! ```
 //!
 //! Every formatter returns a string whose lines each start with
 //! [`LINE_PREFIX`] and which ends with exactly one `\n`; the tests pin that.
+//!
+//! # Conclusions are limited to what this build can prove
+//!
+//! The probe runs under a *compiled* sdkconfig, and some observations only
+//! identify the fitted part when that sdkconfig matches the part's bus mode.
+//! `target_board=` names the wiring this build drives (a build target, never a
+//! detection result), and [`format_psram`] prints `conclusive=yes|no`: a 0 MB
+//! PSRAM reading is only evidence about the memory part when the quad overlay
+//! was compiled in (`scripts/build-heltec-probe.sh`). Without that overlay the
+//! note says the result is inconclusive rather than naming a part — see
+//! [`PsramBuildMode`].
 //!
 //! # FEM verdict
 //!
@@ -165,7 +179,7 @@ pub fn format_header(version: &str, variant: BoardVariant) -> String {
     push_line(
         &mut out,
         &format!(
-            "begin build=heltec-probe version=\"{}\" board=\"{}\" format={}",
+            "begin build=heltec-probe version=\"{}\" target_board=\"{}\" format={}",
             one_line(version),
             variant,
             FORMAT_VERSION
@@ -192,27 +206,90 @@ fn psram_mode_str(mode: crate::board::PsramMode) -> &'static str {
     }
 }
 
-/// A line naming the build's configured PSRAM mode, plus a loud warning when
-/// the probe was built without the quad-mode sdkconfig overlay.
+/// Which PSRAM bus mode the probe binary was actually compiled with.
 ///
-/// `mode` is `option_env!("MESHCADET_HELTEC_PROBE_PSRAM_MODE")`, which
-/// `firmware/scripts/build-heltec-probe.sh` sets to `quad`. A plain
-/// `cargo build --features heltec-probe` inherits the repo's octal
-/// `sdkconfig.defaults`, in which case an R2 part cannot initialise and the
-/// PSRAM verdict would be misread as "wrong part" instead of "wrong build".
-pub fn format_psram_build_mode(mode: Option<&str>) -> String {
-    let mut out = String::new();
-    match mode {
-        Some(mode) => push_line(&mut out, &format!("psram build_mode={}", one_line(mode))),
-        None => {
-            push_line(&mut out, "psram build_mode=unset");
-            push_line(
-                &mut out,
-                "psram WARNING plain --features heltec-probe build: the repo's octal \
-                 sdkconfig is in effect, so PSRAM results do NOT answer R2 vs R8 — rebuild \
-                 via scripts/build-heltec-probe.sh",
-            );
+/// This is the build assumption every PSRAM conclusion depends on, so it is a
+/// first-class value rather than a string compare spread over the formatter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsramBuildMode {
+    /// The quad overlay was applied
+    /// (`MESHCADET_HELTEC_PROBE_PSRAM_MODE=quad`, which
+    /// `firmware/scripts/build-heltec-probe.sh` sets together with
+    /// `sdkconfig.heltec-probe.defaults`). This is the mode the targeted 2 MB
+    /// quad part needs.
+    Quad,
+    /// The repo's default octal `sdkconfig.defaults` is in effect: either the
+    /// witness value was never set (a plain `--features heltec-probe` build) or
+    /// it says `octal`. A quad part cannot initialise under this mode.
+    Octal,
+    /// A witness value this module does not recognise. Treated exactly like
+    /// [`Self::Octal`]: not the mode the targeted part needs.
+    Unrecognised,
+}
+
+impl PsramBuildMode {
+    /// Classify the `option_env!("MESHCADET_HELTEC_PROBE_PSRAM_MODE")` witness.
+    ///
+    /// `None` means the build did not go through
+    /// `scripts/build-heltec-probe.sh`, which in this repo means the octal
+    /// `sdkconfig.defaults` is compiled in — not "unknown mode".
+    pub fn from_witness(witness: Option<&str>) -> Self {
+        match witness.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("quad") => Self::Quad,
+            None => Self::Octal,
+            Some(value) if value.eq_ignore_ascii_case("octal") => Self::Octal,
+            Some(_) => Self::Unrecognised,
         }
+    }
+
+    /// `true` only for the overlay build this probe is designed around.
+    pub const fn is_quad(self) -> bool {
+        matches!(self, Self::Quad)
+    }
+
+    /// `true` when this build compiled the bus mode `configured` needs, so a
+    /// PSRAM init failure is itself evidence about the fitted part.
+    ///
+    /// Only the `quad` witness counts as a match, and only for the R2 part this
+    /// probe is defined around. No probe build configures the octal part today,
+    /// and an absent witness means "the repo's octal default", not "an octal
+    /// build for an octal part" — so an R8-configured caller is answered
+    /// conservatively (`false`) rather than inheriting a match that was never
+    /// witnessed.
+    pub const fn matches_configured(self, configured: MemoryVariant) -> bool {
+        match configured {
+            MemoryVariant::R2 => self.is_quad(),
+            MemoryVariant::R8 => false,
+        }
+    }
+}
+
+/// A line naming the build's configured PSRAM mode, plus a warning whenever the
+/// compiled mode is not the quad mode this probe targets.
+///
+/// `witness` is the raw `option_env!("MESHCADET_HELTEC_PROBE_PSRAM_MODE")`
+/// value (see [`PsramBuildMode::from_witness`]). The warning fires for an
+/// unset witness (plain `cargo build --features heltec-probe`, which compiles
+/// the repo's octal `sdkconfig.defaults`), an explicit `octal`, and any
+/// unrecognised value — never only for the unset case, because an explicitly
+/// non-quad build is just as unable to answer the memory-part question.
+pub fn format_psram_build_mode(witness: Option<&str>) -> String {
+    let mode = PsramBuildMode::from_witness(witness);
+    let mut out = String::new();
+    match witness {
+        Some(value) => push_line(&mut out, &format!("psram build_mode={}", one_line(value))),
+        None => push_line(&mut out, "psram build_mode=unset"),
+    }
+    if !mode.is_quad() {
+        push_line(
+            &mut out,
+            "psram WARNING build_mode is not the quad mode this probe targets (the repo \
+             default sdkconfig is octal): a 0 MB reading is then NOT evidence about the \
+             fitted memory part, because the targeted part cannot initialise under this \
+             mode either — such a reading is marked conclusive=no. Rebuild via \
+             scripts/build-heltec-probe.sh before drawing any conclusion about the memory \
+             part",
+        );
     }
     out
 }
@@ -236,6 +313,23 @@ impl PsramVerdict {
             Self::MatchesConfigured => "MATCHES_CONFIGURED",
             Self::NotInitialised => "NOT_INITIALISED",
             Self::SizeMismatch => "SIZE_MISMATCH",
+        }
+    }
+
+    /// `true` when this observation identifies the fitted part *given* whether
+    /// the build compiled the bus mode that part needs.
+    ///
+    /// An initialised PSRAM is informative on its own (it initialises only at
+    /// the size and bus mode it really is), so `MATCHES_CONFIGURED` and
+    /// `SIZE_MISMATCH` are conclusive either way. `NOT_INITIALISED` is only
+    /// evidence when the compiled mode matches the configured part — under the
+    /// wrong mode the *correct* part also fails to initialise, so `0 MB` proves
+    /// nothing. This is the rule that keeps the zero-MB note from inverting the
+    /// answer in a default (octal) build.
+    pub const fn is_conclusive(self, mode_matches_configured: bool) -> bool {
+        match self {
+            Self::MatchesConfigured | Self::SizeMismatch => true,
+            Self::NotInitialised => mode_matches_configured,
         }
     }
 }
@@ -266,10 +360,19 @@ pub fn psram_verdict(
 }
 
 /// The `probe: psram ...` fact line plus its implication note (and, when the
-/// build mode is unknown, the warning above).
+/// compiled mode is not quad, the warning above).
 ///
 /// `size_bytes` / `heap_bytes` are `esp_psram_get_size()` and
 /// `heap_caps_get_total_size(MALLOC_CAP_SPIRAM)`.
+///
+/// # Conclusion strength depends on the build
+///
+/// `build_mode` is the build-time witness, not a hardware fact. A `0 MB`
+/// reading only rules the targeted part *out* when the compiled PSRAM bus mode
+/// is the one that part needs ([`PsramBuildMode::matches_configured`]); in a
+/// default (octal) build the correct 2 MB quad part also reports `0 MB`, so the
+/// note there says "inconclusive" and never names a part. `conclusive=` on the
+/// fact line carries the same judgement in one greppable token.
 pub fn format_psram(
     configured: MemoryVariant,
     build_mode: Option<&str>,
@@ -278,7 +381,9 @@ pub fn format_psram(
     heap_bytes: usize,
 ) -> String {
     let mut out = format_psram_build_mode(build_mode);
+    let mode = PsramBuildMode::from_witness(build_mode);
     let verdict = psram_verdict(configured, initialized, size_bytes);
+    let conclusive = verdict.is_conclusive(mode.matches_configured(configured));
     let size_mb = size_bytes / (1024 * 1024);
     let heap_mb = heap_bytes / (1024 * 1024);
     let expected = match configured.profile().psram {
@@ -288,29 +393,41 @@ pub fn format_psram(
     push_line(
         &mut out,
         &format!(
-            "psram initialized={} size_mb={} spiram_heap_mb={} expected={} verdict={}",
+            "psram initialized={} size_mb={} spiram_heap_mb={} expected={} verdict={} \
+             conclusive={}",
             yes_no(initialized),
             size_mb,
             heap_mb,
             expected,
-            verdict.as_str()
+            verdict.as_str(),
+            yes_no(conclusive)
         ),
     );
     let note = match verdict {
         PsramVerdict::MatchesConfigured => format!(
             "{size_mb} MB {mode} PSRAM initialised and usable: this is the \
-             {memory} memory part (R2 = ESP32-S3R2)",
+             {memory} memory part (ESP32-S3{memory})",
             mode = mode_word(configured),
             memory = memory_word(configured),
         ),
-        PsramVerdict::NotInitialised => "0 MB means PSRAM did NOT initialise. In this \
-             QUAD-mode build that is not an R2: the fitted part is almost certainly the 8 MB \
-             OCTAL ESP32-S3R8 (R8, needs CONFIG_SPIRAM_MODE_OCT), or PSRAM is disabled / \
-             the mode is wrong. An R2 never reports 0 MB in a quad build"
+        PsramVerdict::NotInitialised if conclusive => "0 MB means PSRAM did NOT initialise, \
+             and this build compiled the QUAD mode an R2 needs (build_mode=quad): the fitted \
+             part is therefore not a 2 MB quad R2 — almost certainly the 8 MB OCTAL \
+             ESP32-S3R8 (R8, needs CONFIG_SPIRAM_MODE_OCT) — or PSRAM is disabled in \
+             sdkconfig. An R2 never reports 0 MB in a quad build"
+            .to_string(),
+        PsramVerdict::NotInitialised => "0 MB means PSRAM did NOT initialise, but this build \
+             did NOT use the quad overlay (build_mode is not quad), so the compiled PSRAM bus \
+             mode is not the one the targeted part needs and the correct part fails to \
+             initialise here too. This result is INCONCLUSIVE: it says nothing about which \
+             memory part is fitted. Rebuild via scripts/build-heltec-probe.sh (it applies \
+             sdkconfig.heltec-probe.defaults with CONFIG_SPIRAM_MODE_QUAD=y) and re-run \
+             before drawing any conclusion"
             .to_string(),
         PsramVerdict::SizeMismatch => format!(
             "PSRAM initialised at {size_mb} MB but this build targets a {expected} part: \
-             the memory part is not the one this probe was built for"
+             the memory part is not the one this probe was built for (an initialised PSRAM \
+             means the compiled bus mode matches the fitted part)"
         ),
     };
     push_line(&mut out, &format!("psram note=\"{}\"", note));
@@ -837,22 +954,158 @@ mod tests {
     }
 
     #[test]
-    fn psram_line_states_what_zero_mb_implies() {
+    fn psram_build_mode_classification_is_by_witness_value() {
+        assert_eq!(
+            PsramBuildMode::from_witness(Some("quad")),
+            PsramBuildMode::Quad
+        );
+        assert_eq!(
+            PsramBuildMode::from_witness(Some(" QUAD ")),
+            PsramBuildMode::Quad
+        );
+        // An unset witness means a plain build in THIS repo, i.e. the octal
+        // sdkconfig.defaults — not "unknown mode".
+        assert_eq!(PsramBuildMode::from_witness(None), PsramBuildMode::Octal);
+        assert_eq!(
+            PsramBuildMode::from_witness(Some("octal")),
+            PsramBuildMode::Octal
+        );
+        assert_eq!(
+            PsramBuildMode::from_witness(Some("something-else")),
+            PsramBuildMode::Unrecognised
+        );
+
+        assert!(PsramBuildMode::Quad.matches_configured(MemoryVariant::R2));
+        assert!(!PsramBuildMode::Quad.matches_configured(MemoryVariant::R8));
+        assert!(!PsramBuildMode::Octal.matches_configured(MemoryVariant::R2));
+        // No probe build witnesses an octal/quad-octal match, so this must not
+        // silently become "conclusive" for an R8-configured caller.
+        assert!(!PsramBuildMode::Octal.matches_configured(MemoryVariant::R8));
+        assert!(!PsramBuildMode::Unrecognised.matches_configured(MemoryVariant::R2));
+        assert!(!PsramBuildMode::Unrecognised.matches_configured(MemoryVariant::R8));
+    }
+
+    #[test]
+    fn psram_line_states_what_zero_mb_implies_in_a_quad_build() {
         let ok = format_psram(MemoryVariant::R2, Some("quad"), true, 2 << 20, 2 << 20);
         assert_contract(&ok);
         assert!(ok.contains("build_mode=quad"));
         assert!(ok.contains("initialized=yes"));
         assert!(ok.contains("size_mb=2"));
         assert!(ok.contains("verdict=MATCHES_CONFIGURED"));
-        assert!(ok.contains("R2 = ESP32-S3R2"));
+        assert!(ok.contains("conclusive=yes"));
+        assert!(ok.contains("this is the R2 memory part (ESP32-S3R2)"));
 
+        // Quad build + 0 MB is evidence: the part cannot be the targeted R2.
         let absent = format_psram(MemoryVariant::R2, Some("quad"), false, 0, 0);
         assert_contract(&absent);
         assert!(absent.contains("initialized=no"));
         assert!(absent.contains("verdict=NOT_INITIALISED"));
+        assert!(absent.contains("conclusive=yes"));
         assert!(
             absent.contains("OCTAL") && absent.contains("R8"),
-            "0 MB must name the octal/R8 implication: {absent}"
+            "0 MB in a quad build must name the octal/R8 implication: {absent}"
+        );
+        assert!(absent.contains("not a 2 MB quad R2"));
+        // The confident note must never carry the inconclusive wording.
+        assert!(!absent.contains("INCONCLUSIVE"));
+        assert!(!absent.contains("says nothing"));
+    }
+
+    /// The defect this guards: without the quad overlay an R2 part reports
+    /// 0 MB, so the old unconditional note ("almost certainly the 8 MB octal
+    /// R8") inverted the answer for the most likely misinvocation. The note
+    /// must now say "inconclusive" and must not name a memory part at all.
+    #[test]
+    fn psram_zero_mb_without_the_quad_overlay_is_inconclusive_and_never_names_r8() {
+        for witness in [None, Some("octal"), Some("something-else")] {
+            let out = format_psram(MemoryVariant::R2, witness, false, 0, 0);
+            assert_contract(&out);
+            assert!(out.contains("verdict=NOT_INITIALISED"));
+            assert!(out.contains("conclusive=no"), "{witness:?}: {out}");
+            // The note must state the limitation and the remedy.
+            assert!(out.contains("INCONCLUSIVE"), "{witness:?}: {out}");
+            assert!(
+                out.contains("says nothing about which memory part"),
+                "{witness:?}: {out}"
+            );
+            assert!(out.contains("build-heltec-probe.sh"), "{witness:?}: {out}");
+            assert!(
+                out.contains("sdkconfig.heltec-probe.defaults"),
+                "{witness:?}: {out}"
+            );
+
+            // NEGATIVE assertions: the misleading conclusion must be absent.
+            // Not just "softened" — the part names must not appear anywhere in
+            // the block, so the previous inversion cannot be resurrected by
+            // re-phrasing it elsewhere.
+            assert!(
+                !out.contains("R8"),
+                "an inconclusive zero-MB reading must not name R8: {witness:?}: {out}"
+            );
+            assert!(
+                !out.contains("R2"),
+                "an inconclusive zero-MB reading must not name R2 either: {witness:?}: {out}"
+            );
+            let note = out
+                .lines()
+                .find(|line| line.contains("psram note="))
+                .expect("note line");
+            assert!(
+                !note.contains("OCTAL") && !note.contains("almost certainly"),
+                "the inconclusive note must not carry the R8 conclusion: {witness:?}: {note}"
+            );
+            // The build-mode warning still explains the octal default.
+            assert!(out.contains("WARNING"), "{witness:?}: {out}");
+        }
+    }
+
+    /// The note depends on the build mode, not on how the witness is spelled:
+    /// every non-quad witness produces the same inconclusive text, and the
+    /// quad build never produces it.
+    #[test]
+    fn psram_note_is_selected_by_build_mode_not_by_witness_spelling() {
+        let unset = format_psram(MemoryVariant::R2, None, false, 0, 0);
+        let octal = format_psram(MemoryVariant::R2, Some("octal"), false, 0, 0);
+        let quad = format_psram(MemoryVariant::R2, Some("quad"), false, 0, 0);
+
+        let note_of = |text: &str| {
+            text.lines()
+                .find(|line| line.contains("psram note="))
+                .expect("note line")
+                .to_string()
+        };
+        assert_eq!(note_of(&unset), note_of(&octal));
+        assert_ne!(note_of(&unset), note_of(&quad));
+        assert!(note_of(&quad).contains("OCTAL"));
+        assert!(!note_of(&unset).contains("OCTAL"));
+    }
+
+    /// `SIZE_MISMATCH` is a measured fact (PSRAM initialised at N MB), so its
+    /// wording must be identical in every build mode and always conclusive.
+    #[test]
+    fn psram_size_mismatch_wording_does_not_depend_on_build_mode() {
+        let unset = format_psram(MemoryVariant::R2, None, true, 8 << 20, 8 << 20);
+        let quad = format_psram(MemoryVariant::R2, Some("quad"), true, 8 << 20, 8 << 20);
+        assert_contract(&unset);
+        assert!(unset.contains("size_mb=8"));
+        assert!(unset.contains("verdict=SIZE_MISMATCH"));
+        assert!(unset.contains("conclusive=yes"));
+        assert!(unset.contains("not the one this probe was built for"));
+        let note_of = |text: &str| {
+            text.lines()
+                .find(|line| line.contains("psram note="))
+                .expect("note line")
+                .to_string()
+        };
+        assert_eq!(note_of(&unset), note_of(&quad));
+
+        // The non-quad warning is scoped to a 0 MB reading: it must not tell
+        // the reader to ignore the conclusive SIZE_MISMATCH right below it.
+        assert!(unset.contains("a 0 MB reading is then NOT evidence"));
+        assert!(
+            !unset.contains("PSRAM results do NOT answer"),
+            "warning must not blanket-disclaim conclusive size readings: {unset}"
         );
     }
 
@@ -863,6 +1116,15 @@ mod tests {
         assert!(unset.contains("build_mode=unset"));
         assert!(unset.contains("WARNING"));
         assert!(unset.contains("build-heltec-probe.sh"));
+
+        // An explicitly non-quad witness is just as unusable, so it warns too.
+        let octal = format_psram(MemoryVariant::R2, Some("octal"), false, 0, 0);
+        assert!(octal.contains("build_mode=octal"));
+        assert!(octal.contains("WARNING"));
+
+        // ... and the quad build does not warn.
+        let quad = format_psram(MemoryVariant::R2, Some("quad"), false, 0, 0);
+        assert!(!quad.contains("WARNING"));
     }
 
     #[test]
@@ -970,7 +1232,7 @@ mod tests {
         let all = lines(&header).join("\n");
         assert!(all.contains("build=heltec-probe"));
         assert!(all.contains("version=\"abc1234-dirty\""));
-        assert!(all.contains("Heltec V4 R2 TftKit"));
+        assert!(all.contains("target_board=\"Heltec V4 R2 TftKit\""));
         assert!(all.contains("flash=16MB"));
         assert!(all.contains("psram=2-mb-quad"));
         assert!(all.contains("GC1109") && all.contains("KCT8103L"));

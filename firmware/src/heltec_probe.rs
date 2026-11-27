@@ -94,9 +94,10 @@ const CONFIGURED_MEMORY: MemoryVariant = MemoryVariant::R2;
 
 /// Build-time PSRAM mode, set by `scripts/build-heltec-probe.sh` (the quad
 /// sdkconfig overlay). `None` for a plain `--features heltec-probe` build,
-/// which inherits the repo's octal `sdkconfig.defaults` — the formatter prints
-/// a loud warning for that case, because PSRAM results then say nothing about
-/// R2 vs R8.
+/// which inherits the repo's octal `sdkconfig.defaults`; the formatter then
+/// marks a 0 MB reading `conclusive=no` and prints an inconclusive note — the
+/// targeted quad part cannot initialise under the octal mode either, so that
+/// reading must never be turned into a memory-part verdict.
 const PSRAM_BUILD_MODE: Option<&str> = option_env!("MESHCADET_HELTEC_PROBE_PSRAM_MODE");
 
 /// How long the FEM LDO is allowed to settle before GPIO2 is read. The
