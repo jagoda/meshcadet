@@ -374,8 +374,9 @@ fn ui_task_main<C>(
             );
             #[cfg(feature = "board-heltec-v4")]
             log::info!(
-                "touch UI runtime initialised — {}×240 ST7789 (SPI3, ColorInversion::Normal) + CHSC6x",
+                "touch UI runtime initialised — {}×240 ST7789 (SPI3, ColorInversion::{}) + CHSC6x",
                 crate::ui::display::DISPLAY_WIDTH,
+                crate::ui::display::PANEL.inversion.as_str(),
             );
             runtime
         }

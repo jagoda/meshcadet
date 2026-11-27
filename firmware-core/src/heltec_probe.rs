@@ -26,6 +26,7 @@
 //! probe: fem ldo=on csd=low raw=LOW pull_down=LOW pull_up=LOW agree=yes verdict=GC1109 kind=GC1109 confidence=high
 //! probe: i2c bus=touch sda=47 scl=48 acked=0x2E count=1
 //! probe: panel gate=run reason="CHSC6x 0x2E ACKed on 47/48 and no SSD1306 on 17/18 (touch kit confirmed)"
+//! probe: panel wire spi3 sck=17 mosi=33 cs=15 dc=16 rst=18 bl=21 model=ST7789 size=240x320 rotation=Deg90 wires=3 no_miso=yes inversion=Normal color_order=Rgb
 //! probe: done stages_failed=0 reset=needed
 //! ```
 //!
@@ -52,7 +53,7 @@
 //! [`fem_verdict`] therefore only returns a part when all three reads agree,
 //! and `Unknown` (never a PA-enabled state) when they do not.
 
-use crate::board::{BoardVariant, FemKind, MemoryVariant};
+use crate::board::{BoardVariant, FemKind, MemoryVariant, PanelColorOrder, PanelInversion};
 
 /// Prefix every probe line starts with. One constant so the whole block is
 /// extractable with `grep '^probe: '`.
@@ -728,7 +729,35 @@ pub fn format_panel_gate(gate: PanelGate) -> String {
     out
 }
 
-/// The panel wiring the test uses (from the Heltec V4 R2 TFT-kit claim table).
+/// The `mipidsi` colour options the probe's panel test **actually drives**.
+///
+/// These are the probe's own settings, deliberately *not*
+/// [`HELTEC_V4_TFT_KIT_PANEL`](crate::board::HELTEC_V4_TFT_KIT_PANEL)'s: a
+/// measurement tool that inherits the value it is supposed to be checking
+/// cannot tell "the panel is inverted" from "we asked it to invert". The
+/// single source of truth is here — `firmware/src/heltec_probe.rs` passes
+/// these to `Builder::color_order`/`.invert_colors` **and**
+/// [`format_panel_wiring`] prints them from the same constants, so the log
+/// cannot disagree with what was driven.
+///
+/// `Normal`/`Rgb` are also what the first probe run used: it only set
+/// `.orientation(...)`, and `mipidsi`'s `Options::default()` takes
+/// `ColorInversion::default() == Normal` (INVOFF) and
+/// `ColorOrder::default() == Rgb`. That run's complemented colours are what
+/// identified the panel as needing `Inverted`; recording `inversion=Normal`
+/// in the log is what makes such a reading unambiguous next time.
+pub const PROBE_PANEL_INVERSION: PanelInversion = PanelInversion::Normal;
+/// See [`PROBE_PANEL_INVERSION`].
+pub const PROBE_PANEL_COLOR_ORDER: PanelColorOrder = PanelColorOrder::Rgb;
+
+/// The panel wiring the test uses (from the Heltec V4 R2 TFT-kit claim table),
+/// plus the two driver settings that are otherwise invisible in the log.
+///
+/// `inversion=` and `color_order=` report [`PROBE_PANEL_INVERSION`] and
+/// [`PROBE_PANEL_COLOR_ORDER`] — the values handed to the same `mipidsi`
+/// builder — so a pasted log is self-describing: "red rendered cyan" means
+/// something different under `inversion=Inverted` than under
+/// `inversion=Normal`.
 pub fn format_panel_wiring(variant: BoardVariant, fem: FemKind) -> String {
     use crate::board::Role;
     let gpio = |role| match variant.gpio_for(role, fem) {
@@ -740,13 +769,15 @@ pub fn format_panel_wiring(variant: BoardVariant, fem: FemKind) -> String {
         &mut out,
         &format!(
             "panel wire spi3 sck={} mosi={} cs={} dc={} rst={} bl={} model=ST7789 \
-             size=240x320 rotation=Deg90 wires=3 no_miso=yes",
+             size=240x320 rotation=Deg90 wires=3 no_miso=yes inversion={} color_order={}",
             gpio(Role::LcdSck),
             gpio(Role::LcdMosi),
             gpio(Role::LcdCs),
             gpio(Role::LcdDc),
             gpio(Role::LcdRst),
-            gpio(Role::LcdBacklight)
+            gpio(Role::LcdBacklight),
+            PROBE_PANEL_INVERSION.as_str(),
+            PROBE_PANEL_COLOR_ORDER.as_str(),
         ),
     );
     out
@@ -1187,12 +1218,64 @@ mod tests {
             "size=240x320",
             "rotation=Deg90",
             "no_miso=yes",
+            "inversion=Normal",
+            "color_order=Rgb",
         ] {
             assert!(
                 wire.contains(expected),
                 "{expected:?} missing from {wire:?}"
             );
         }
+        // The whole line is a log contract: the owner pastes serial output and
+        // greps it, so a field may not quietly vanish or move. Pin it whole.
+        assert_eq!(
+            lines(&wire),
+            vec![
+                "probe: panel wire spi3 sck=17 mosi=33 cs=15 dc=16 rst=18 bl=21 \
+                 model=ST7789 size=240x320 rotation=Deg90 wires=3 no_miso=yes \
+                 inversion=Normal color_order=Rgb"
+            ],
+            "panel wiring line changed shape"
+        );
+    }
+
+    /// The panel line must state the polarity and channel order the probe
+    /// actually drove, from the same constants the builder uses.
+    ///
+    /// Without those two fields the line is unreadable as evidence: "red
+    /// rendered cyan" means opposite things under `inversion=Normal` and
+    /// `inversion=Inverted`, and the run that produced this project's wrong
+    /// `Normal` table entry was read exactly that ambiguously.
+    #[test]
+    fn panel_wiring_reports_the_polarity_the_probe_drives() {
+        let wire = format_panel_wiring(TFT, FemKind::Unknown);
+        assert_contract(&wire);
+        let line = lines(&wire)[0];
+        assert!(
+            line.contains(&format!("inversion={}", PROBE_PANEL_INVERSION.as_str())),
+            "inversion= field does not match PROBE_PANEL_INVERSION: {line:?}"
+        );
+        assert!(
+            line.contains(&format!("color_order={}", PROBE_PANEL_COLOR_ORDER.as_str())),
+            "color_order= field does not match PROBE_PANEL_COLOR_ORDER: {line:?}"
+        );
+
+        // The two spellings the contract allows, pinned so a rename is caught.
+        assert_eq!(PROBE_PANEL_INVERSION.as_str(), "Normal");
+        assert_eq!(PROBE_PANEL_COLOR_ORDER.as_str(), "Rgb");
+
+        // The probe deliberately does NOT inherit the board profile: it is the
+        // instrument, and an instrument that copies the value under test
+        // proves nothing. If the probe ever follows the profile instead,
+        // rewrite this assertion and the doc on `PROBE_PANEL_INVERSION`
+        // together — do not just flip it.
+        let profile = TFT.panel_profile().expect("TFT kit has a panel profile");
+        assert_eq!(profile.inversion, PanelInversion::Inverted);
+        assert_ne!(
+            profile.inversion, PROBE_PANEL_INVERSION,
+            "probe polarity now matches the board profile; update the probe's \
+             doc and this test deliberately"
+        );
     }
 
     #[test]
