@@ -34,7 +34,7 @@
 //! # Ownership partition (D2)
 //!
 //! `ui_task` is the exclusive, lifetime-long owner of: the ST7789
-//! `SpiDeviceDriver` (LCD, CS GPIO12, 40 MHz), the DC/RST pins, the LEDC
+//! `SpiDeviceDriver` (LCD, `Role::LcdCs`, 40 MHz), the DC/RST pins, the LEDC
 //! backlight channel/timer, I2C1 (GT911 touch @0x5D, the ESP32-C3 keyboard
 //! co-processor @0x55), the I2S0 buzzer, the trackball's five GPIOs, and —
 //! obviously — the whole Slint runtime and every `UiRuntime` field. None of

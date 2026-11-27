@@ -191,13 +191,13 @@ pub use firmware_core::gps::*;
 
 // ── Pin constants ─────────────────────────────────────────────────────────────
 //
-// TX/RX pin numbers are NOT expressed as constants here: esp-idf-hal exposes
-// each GPIO as a distinct compile-time type (`peripherals.pins.gpio43`, not a
-// runtime-indexable `u32`), so the wiring in `main.rs::run()` and the doc
-// example below necessarily hardcode `gpio43`/`gpio44` field names — a loose
-// `u32` constant could never be substituted there and would just be dead
-// weight. The pin table in the module doc comment above is the source of
-// truth for the numbers; `GPS_BAUD`/`GPS_BAUD_CANDIDATES` below ARE wired
+// TX/RX pin numbers are NOT expressed as constants here, and no longer
+// anywhere in `firmware/src`: the wiring is a board fact owned by
+// `firmware_core::board`'s T-Deck Plus claim table (`Role::GnssTx` /
+// `Role::GnssRx`) and bound to hardware by `crate::board_pins`. This module
+// receives the constructed `UartDriver`, never a pin (ADR-0016 D3 slice (c)).
+// The pin table in the module doc comment above is documentation of that
+// table; `GPS_BAUD`/`GPS_BAUD_CANDIDATES` below ARE wired
 // into the init call since baud rate (unlike a pin) is an ordinary runtime
 // `u32`.
 
@@ -555,8 +555,8 @@ impl<'d> GpsDriver<'d> {
     ///
     /// let uart = UartDriver::new(
     ///     peripherals.uart1,
-    ///     peripherals.pins.gpio43,                        // TX: ESP → GPS
-    ///     peripherals.pins.gpio44,                        // RX: GPS → ESP
+    ///     board_pins::pin(Role::GnssTx),                  // TX: ESP → GPS
+    ///     board_pins::pin(Role::GnssRx),                  // RX: GPS → ESP
     ///     Option::<AnyIOPin>::None,                       // CTS unused
     ///     Option::<AnyIOPin>::None,                       // RTS unused
     ///     &UartConfig::new().baudrate(gps::GPS_BAUD.Hz()), // opened at the first candidate; `new` probes+locks from there

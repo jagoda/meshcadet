@@ -43,10 +43,12 @@
 //! the trackball's click line unconnected. Recorded here so it's diagnosable
 //! ("why did it not boot?") rather than a surprise.
 //!
-//! None of GPIO 0/1/2/3/15 are claimed anywhere else in this firmware's pin
-//! budget (see `main.rs`'s module doc and its `peripherals.pins.gpioNN` call
-//! sites) — verified by grep across `firmware/src` before wiring this up, as
-//! a hardware-feasibility gating requirement.
+//! None of the five trackball pins are claimed anywhere else in this firmware's
+//! pin budget: the five `Role::Trackball*` rows in `firmware_core::board`'s
+//! T-Deck Plus claim table resolve to GPIOs that are pairwise distinct from
+//! every other bound role, and `crate::board_pins`'s `const` check proves that
+//! at compile time (it was verified by grep across `firmware/src` before this
+//! device was wired up, as a hardware-feasibility gating requirement).
 //!
 //! # Read method: poll, not interrupt
 //!
@@ -132,8 +134,9 @@ pub struct TrackballDriver<'d> {
 impl<'d> TrackballDriver<'d> {
     /// Initialise all five trackball GPIOs as internal-pull-up inputs.
     ///
-    /// `up`/`down`/`left`/`right`/`press` are the raw peripheral pins
-    /// (`peripherals.pins.gpio3` etc. — see module doc for the mapping).
+    /// `up`/`down`/`left`/`right`/`press` are the raw peripheral pins — the
+    /// caller binds them from `Role::TrackballUp`/`Down`/`Left`/`Right`/`Click`
+    /// via `crate::board_pins` (see module doc for the mapping).
     /// Infallible in practice (GPIO input configuration does not probe for
     /// hardware presence the way an I2C ACK does), but returns `Result` to
     /// match this UI's graceful-degradation pattern for every other optional
