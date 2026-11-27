@@ -85,8 +85,8 @@ What differs, from the prior investigation:
 | display SPI | 4-wire (MISO present on the shared bus) | R2 TFT kit: 3-wire, no MISO; R8 TFT kit: MISO on GPIO45 |
 | front end | none | external FEM with a PA path |
 | rail control | `BOARD_POWERON` on GPIO10 | Vext rail enable |
-| keyboard | ESP32-C3 co-processor over I²C | none |
-| trackball | five GPIOs | none |
+| keyboard | ESP32-C3 co-processor over I²C | none — UI-drawn on-screen keyboard (D6) |
+| trackball | five GPIOs | none — touch only (D6, Open question 4) |
 | battery ADC | GPIO4 plus a board divider | different pin and divider |
 | GNSS | GPIO43/44 UART | different pins |
 
@@ -174,6 +174,7 @@ pub struct BoardProfile {
     pub flash_mb: u8,
     pub psram: Option<PsramProfile>,     // size_mb + mode (Quad/Octal)
     pub fem_pa_path_capable: bool,
+    pub text_entry: TextEntry,           // D6 — physical keyboard or on-screen
 }
 ```
 
@@ -194,8 +195,11 @@ Three properties are the point:
    `Reserved` pin carries `Role::BoardReserved(gpio)` rather than a
    firmware-visible role; memory-mode reservations do not collide with board
    claims; every capability the profile declares has the claims it needs (a
-   FEM PA path implies PA-enable *and* bypass control); the panel variant is
-   compatible with the board id; every role the firmware requires is present.
+   FEM PA path implies PA-enable *and* bypass control, and D6's
+   `TextEntry::PhysicalKeyboard` implies the keyboard's claim, while
+   `TextEntry::OnScreen` implies none and requires a touch controller); the
+   panel variant is compatible with the board id; every role the firmware
+   requires is present.
    A duplicate that is a declared hardware fact — the T-Deck genuinely routes
    GPIO16 to both LCD reset and touch INT — is listed in the table's
    `known_conflicts`, still reported by the raw check, and classified as
@@ -257,6 +261,17 @@ enumerated in `ALL_BOARD_VARIANTS` can be named, and adding an unreal
 combination is a source change, not a runtime value. `FemKind` is detected at
 runtime and is deliberately not part of `BoardVariant`; `FemMode` carries the
 requested TX path and is resolved against the detected part.
+
+**A fifth per-board fact is deliberately not an axis: text entry (D6).**
+`TextEntry::{PhysicalKeyboard, OnScreen}` is a `BoardProfile` field, not a
+`BoardVariant` value, because it does not vary independently of the board: the
+T-Deck's keyboard is wired to its I²C bus and the Heltec has no keyboard in any
+configuration. As an axis it would enumerate combinations that cannot exist —
+a T-Deck with an on-screen keyboard, a Heltec with a C3 co-processor — which is
+the same matrix-honesty argument that keeps memory flavour and panel variant
+separate. It belongs with the other per-board facts a reader scans (`board`,
+`memory`, `flash_mb`, `psram`, `fem_pa_path_capable`) so the profile stays the
+single answer to "what does this board have".
 
 **Why memory flavour must not be folded into board revision.** Four reasons,
 in increasing order of severity:
@@ -533,6 +548,156 @@ constructed wrongly over a runtime check that has to remember to run.
   satisfy before slice (d) ships; if no reliable signal exists, that fact must
   be recorded and compensated for in the flasher rather than silently skipped.
 
+### D6 — Text entry follows the hardware, selected at compile time
+
+**Decision.** A board with a physical keyboard uses only that keyboard. A
+board with no physical keyboard gets an on-screen keyboard. Neither device
+offers the other's input method, and neither build contains the other's
+text-entry code.
+
+| Board variant | Physical keyboard | On-screen keyboard |
+|---|---|---|
+| `BoardVariant::TDeckPlus` | fitted: ESP32-C3 co-processor over I²C, with its own backlight and modifier handling | **not provided, not linked** |
+| `BoardVariant::HeltecV4` + `PanelVariant::TftKit` | none | **provided**: drawn by the UI |
+| `BoardVariant::HeltecV4` + `PanelVariant::Bare` | none | neither — the bare OLED has no Slint UI at all (D2) |
+
+**The two input methods answer different constraints, not a preference.**
+
+- The T-Deck already has a keyboard on the I²C bus with its own backlight and
+  modifier handling. Adding a touch keyboard on a 320×240 surface would
+  consume roughly half the screen for something the device already does
+  better.
+- The Heltec has no keyboard and no room for one; the touch kit is the only
+  input hardware it has. Without an on-screen keyboard it has no text entry at
+  all, and compose is unreachable.
+
+**Compile-time inclusion, not runtime suppression.** The on-screen keyboard is
+linked only into a build whose board declares `OnScreen`. Three things follow
+from that one choice:
+
+1. *The T-Deck binary contains no on-screen-keyboard code at all.* "The
+   T-Deck UI is unchanged" becomes a property of the binary rather than a
+   property of a runtime branch, and the existing golden-framebuffer gate (D4)
+   stays meaningful without modification — there is no code path by which a
+   mis-set flag reaches a T-Deck frame.
+2. *There is no state space to test across boards.* A runtime toggle would have
+   to be exercised on both boards, and would create combinations that are not
+   products (a T-Deck showing an on-screen keyboard, a Heltec drawing a
+   keyboard it does not need).
+3. *A board capability cannot be misconfigured at runtime.* It is a value in
+   the table, checked on the host with the rest of the table (D1), and the
+   wrong side of it cannot be selected by a setting, a probe result or a
+   flashed config.
+
+**What the decision obliges.** Four things, in the order they become
+load-bearing:
+
+1. **`TextEntry` is a first-class capability on `BoardProfile`.** The board
+   model already separates what a board *is* (the `BoardVariant` key) from what
+   it *has* (the `BoardProfile` facts); text entry is the second kind, named in
+   the module's existing vocabulary for a closed set of board facts:
+
+   ```rust
+   /// How a board accepts text. A property of the fitted input hardware, so
+   /// it is never a runtime preference and never both at once.
+   pub enum TextEntry {
+       /// A physical keyboard is fitted. No on-screen keyboard is provided
+       /// or linked into this build.
+       PhysicalKeyboard,
+       /// No physical keyboard; the UI supplies an on-screen keyboard.
+       OnScreen,
+   }
+
+   pub struct BoardProfile {
+       // ...
+       pub text_entry: TextEntry,
+   }
+   ```
+
+   Both boards declare one: `T_DECK_PLUS_PROFILE` is
+   `TextEntry::PhysicalKeyboard`; `HELTEC_V4_R2_PROFILE` and
+   `HELTEC_V4_R8_PROFILE` are `TextEntry::OnScreen`. The module's conventions
+   apply to the new enum as they do to `MemoryVariant`, `PanelVariant` and
+   `FemKind`: an `ALL_TEXT_ENTRIES` const for exhaustive host tests, a stable
+   `key()` and a `Display` string for the diagnostics dump, and a closed
+   variant set. D1's capability-completeness check extends to it, so a table
+   and its declared input method cannot disagree on the host.
+
+   *Two implementation notes.* First, `BoardVariant::profile()` currently
+   delegates to `MemoryVariant::profile()`, so `BoardProfile` carries no panel
+   field: `TextEntry::OnScreen` is a property of the Heltec board (it has no
+   keyboard in any configuration) while the panel axis still decides whether
+   there is a UI to draw it into — the `Bare` panel has no Slint UI, so it has
+   no text-entry path to configure either way. Second, the diagnostics dump's
+   profile line gains `text_entry=…`. The `pinmap=` checksum that D3's parity
+   proof relies on is unaffected, because it hashes only the
+   `(gpio, role key, kind key)` triples; but the profile line's *text* changes,
+   so the field must land before the (b)/(c) dump comparison is recorded, or
+   that comparison must be scoped to the `pinmap=` line.
+
+2. **The compose screen's assumption becomes a per-board fact.**
+   `firmware/src/ui/screens/compose.rs:402` states, as a global fact,
+   "Physical keyboard is the only text-entry path (no on-screen keyboard)".
+   After D6 that is true only in a build whose profile declares
+   `PhysicalKeyboard`; the screen needs a text-entry surface that is present or
+   absent by capability, and the comment must be scoped to the capability
+   rather than left as a claim about the product. The selector is the one D1
+   already chose — a Cargo feature chooses the board and therefore its table —
+   so the gate is written against the capability and no driver grows a board
+   conditional (A4). Note that `firmware/src/ui_task.rs:345`'s "running
+   touch-only (no physical keyboard)" is a different thing: it is the T-Deck's
+   degraded path after a keyboard probe failure, not a board whose declared
+   text entry is `OnScreen`. D6 does not make that fallback a supported
+   configuration, and the two must not be conflated in code or in the UI.
+
+3. **The regression gate needs a board axis — and that is not free.** The
+   `ui_sim` rigs and the golden baselines encode T-Deck screens only:
+   `ui_sim/src/golden.rs`'s `RIGS` is a flat list of twelve rig names, and
+   `ui_sim/tests/golden/framebuffers.golden` holds twelve `size = 320x240`
+   expectations with no board key. Size cannot distinguish the boards, because
+   the Heltec TFT kit also renders at 320×240 logical after rotation, so the
+   key has to be the board. Testing the Heltec's on-screen keyboard without
+   hardware therefore means rendering that board's variant on the host:
+
+   - the simulator gains a board selection (rig → board + screen), and the
+     on-screen-keyboard screens need their own rigs;
+   - the golden baselines gain a per-board set, and `UPDATE_GOLDEN=1` becomes a
+     per-board write;
+   - the markup drift guard's finite per-rig substitution list grows, because
+     a Heltec compose variant's markup is not a literal copy of the T-Deck's
+     screen.
+
+   The cost is real: a second set of expectations has to be re-derived on
+   every intentional pixel change, and D4's committed-file format changes. The
+   cheap shape — baseline only the screens that actually differ, and state per
+   board what the gate covers — is still a cost, and the honest limit is
+   unchanged: rendering the variant proves pixels, not that touch input works
+   on the kit.
+
+4. **Open question — a board with no trackball must be fully usable by
+   touch.** This is larger than the keyboard, and D6 does not settle it. A
+   Heltec has a touchscreen and no trackball, so selection movement, scroll,
+   focus and every screen that assumes a trackball click need a touch
+   equivalent. Already touch-capable today: the PIN numpad
+   (`firmware/src/ui/screens/pin_entry.rs`) and Flickable-based scrolling where
+   it exists (`admin_menu.rs`, `compose.rs`, `contact_list.rs`,
+   `message_view.rs`). Needing verification: the trackball-driven selection and
+   focus in `contact_list.rs`, `message_view.rs`, `gps_status.rs` and
+   `admin_menu.rs` (the screens that reference the trackball today, plus
+   `ui/mod.rs`'s dispatch), the emoji picker grid, and the compose screen with
+   a keyboard occupying roughly half of its 240 px height. Until that audit
+   exists, "the Heltec UI works" is a claim about pixels, not about
+   reachability. Recorded as Open question 4 and R7.
+
+**What this does not change.** No T-Deck screen is re-laid-out, no runtime
+toggle appears, and no `sdkconfig` moves. `TextEntry` does not become a
+`BoardVariant` axis (D2): it does not vary independently of the board, and an
+axis would enumerate combinations that are not products. D3's slices are not
+re-planned here — the capability and the profile field travel with the leg that
+owns `BoardProfile`, and the on-screen keyboard with the second board's
+support, which must produce its own baselines before it may claim a working UI
+(in the same spirit as D4's prerequisite for the T-Deck).
+
 ## T-Deck parity argument
 
 The governing constraint is that the T-Deck must not regress. The argument has
@@ -572,6 +737,7 @@ bootloader, the flash offsets, the 320×240 logical layout, the T-Deck's
 | R4 | GPIO45 strap vs touch INT | boot ROM samples `VDD_SPI`; a wrong level at reset selects the wrong flash voltage | `StrapInput` kind with an input-only handle and a documented reset constraint | D1, D5 |
 | R5 | T-Deck regression in the move | the only shipped target | additive slices; dump diff; UI regression gate; revert-on-failure rule | D3, D4 |
 | R6 | The board table drifts from the schematic | a plausible table is indistinguishable from a correct one | table is reviewed as data; the dump is the on-device artefact; each claim cites its schematic/datasheet source in a comment | D1, D3 |
+| R7 | A touch-only board is unusable on any screen that assumes a trackball | the Heltec ships with no other pointing device, so an unreachable screen is a shipped dead end rather than a cosmetic gap | touch audit before the Heltec UI is claimed usable; the text-entry decision does not cover pointing | D6 |
 
 ## Consequences
 
@@ -609,6 +775,15 @@ bootloader, the flash offsets, the 320×240 logical layout, the T-Deck's
 - If the panel variant has to be runtime-selected (Open question 3), both
   panel-init paths compile into the image and the golden gate must cover
   both.
+- The regression gate stops being T-Deck-only (D6). The `ui_sim` rigs gain a
+  board selection and the golden baselines gain a per-board set, so every
+  intentional pixel change is re-derived per board and D4's committed-file
+  format changes. Rendering the Heltec variant proves its pixels, not that its
+  touch input works.
+- Text entry is no longer a global fact. Anything that assumes a keyboard is
+  present becomes conditional on `TextEntry::PhysicalKeyboard`, so one more
+  per-board distinction has to be honoured across UI code rather than stated
+  once in a comment.
 
 **What stays hard.**
 
@@ -624,6 +799,10 @@ bootloader, the flash offsets, the 320×240 logical layout, the T-Deck's
 - **T-Deck parity is only as strong as the gate.** D4's coverage gaps are
   inherent to a host-rig gate: four screens have no full-markup copy, runtime
   strings are not traced, and wiring is invisible to pixels.
+- **Touch-only usability.** D6 removes the on-screen keyboard question from the
+  T-Deck entirely, but it does not make a trackball-less board usable:
+  selection movement, focus and scroll still need a touch path that has not
+  been audited (Open question 4).
 
 ## Alternatives Considered
 
@@ -665,6 +844,18 @@ compile-time fact but not a *checked* one, so an untested combination can
 compile and flash. Features remain the selector in D1; what they select is a
 table with tests, not a scattering of conditionals.
 
+**A5 — One image carrying both text-entry methods, suppressed at runtime.**
+Rejected. The T-Deck's keyboard is better than anything the UI can draw on
+320×240 — it has its own backlight and modifier handling — so the toggle's only
+reachable effect on the T-Deck would be to turn a good keyboard into a
+worse on-screen one, while the dead path still ships in the binary. It also
+weakens the parity claim: "the T-Deck UI is unchanged" becomes a statement
+about a runtime branch rather than about the binary, and the golden gate would
+have to cover a state that no product uses. The test surface doubles with it —
+two boards × two input methods — and every combination that is not one of the
+two real products is dead configuration that must still be proved not to fire.
+A board capability cannot be misconfigured at runtime; a toggle can (D6).
+
 ## Open questions
 
 This ADR deliberately does not settle these; each is a hardware/product fact,
@@ -685,12 +876,26 @@ before the slice that depends on it ships.
   A manual picker keeps `BoardVariant` compile-time and small; auto-detection
   makes the panel variant a runtime value and compiles both init paths (see
   Consequences).
+- **Whether every screen is usable on a board with no trackball.** D6 settles
+  text entry; it does not settle pointing. A Heltec has touch and nothing
+  else, so selection movement, scroll, focus and every trackball click need a
+  touch equivalent. Known touch-capable: the PIN numpad
+  (`firmware/src/ui/screens/pin_entry.rs`) and the Flickable-based scrolling in
+  `admin_menu.rs`, `compose.rs`, `contact_list.rs` and `message_view.rs`.
+  Unverified: trackball-driven selection and focus in `contact_list.rs`,
+  `message_view.rs`, `gps_status.rs` and `admin_menu.rs`, the emoji picker
+  grid, and the compose screen with an on-screen keyboard on it. This is a
+  prerequisite for claiming the Heltec UI is usable, not a detail of the
+  keyboard.
 
 ## Out of scope
 
 - Any code, config or build-file change. This ADR is docs-only; D3's slices
   are separate changes.
 - A UI layout for the bare-OLED panel variant. Nothing here claims one exists.
+- The on-screen keyboard's layout and implementation. D6 records that the Heltec
+  gets one and that it is linked only into a build that declares it, not how it
+  is drawn.
 - Flasher behaviour, including the panel picker question above.
 - The FEM detection mechanism and part identification.
 - Building a HIL rig for either board. Its absence is recorded as a
@@ -714,6 +919,14 @@ before the slice that depends on it ships.
   same file's init history for colour order and inversion.
 - `firmware/src/ui/platform.rs:235-261` — GT911 native 240×320 → logical
   320×240 transform.
+- `firmware/src/ui/screens/compose.rs:402` — "Physical keyboard is the only
+  text-entry path (no on-screen keyboard)", the global assumption D6 makes
+  per-board.
+- `firmware/src/ui_task.rs:345` — the T-Deck's "running touch-only (no physical
+  keyboard)" probe-failure fallback, which D6 does not conflate with a board
+  whose declared text entry is `OnScreen`.
+- `firmware/src/ui/screens/pin_entry.rs` — the numpad, already driven by
+  touch.
 - `firmware/src/ui/touch.rs:5-10` — GT911 I²C pin header.
 - `firmware/src/battery.rs` — `DIVIDER_RATIO` and the ADC channel type.
 - `firmware/Cargo.toml:33-57` — `[[bin]] harness = false`; features
@@ -738,5 +951,11 @@ before the slice that depends on it ships.
   `ui_sim/tests/golden/framebuffers.golden` — the golden-framebuffer gate
   (D4); landed on branch `regression-gate` (commit `a4506a9`), not an ancestor
   of `main` in the tree this ADR was revised against.
+- `ui_sim/src/golden.rs` (`RIGS`, `GRID_COLS`/`GRID_ROWS`) and
+  `ui_sim/tests/golden/framebuffers.golden` — twelve `320x240` expectations,
+  none board-keyed (D6's board axis).
+- `firmware-core/src/board.rs:1205` — `BoardProfile`, the struct D6 adds
+  `text_entry` to; `T_DECK_PLUS_PROFILE` (1357) and `HELTEC_V4_R2_PROFILE`
+  (1368).
 - `xtask/src/screen_markup_drift.rs` — the markup drift guard (D4), same
   provenance.
