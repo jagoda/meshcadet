@@ -358,6 +358,17 @@ pub struct Chsc6xTouchDriver<'d> {
     _rst: PinDriver<'static, Output>,
     /// Bring-up log: print the first decoded frame (all 16 raw bytes) once.
     logged_first: bool,
+    /// Touch-calibration instrumentation (`diagnostics` only): running
+    /// min/max of every event's raw point since boot.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    diag_range: firmware_core::ui::chsc6x::Chsc6xRawRange,
+    /// `now_ms` of the press currently being held, for the long-press
+    /// summary. Cleared on release.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    diag_press_start_ms: Option<u64>,
+    /// The summary is printed at most once per press.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    diag_summary_logged: bool,
 }
 
 #[cfg(feature = "board-heltec-v4")]
@@ -405,6 +416,12 @@ impl<'d> Chsc6xTouchDriver<'d> {
             transform: firmware_core::ui::chsc6x::Chsc6xTransform::default(),
             _rst: rst,
             logged_first: false,
+            #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+            diag_range: firmware_core::ui::chsc6x::Chsc6xRawRange::new(),
+            #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+            diag_press_start_ms: None,
+            #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+            diag_summary_logged: false,
         })
     }
 
@@ -429,10 +446,10 @@ impl<'d> Chsc6xTouchDriver<'d> {
             Ok(report) => report,
             Err(error) => {
                 log::debug!("chsc6x decode: {error}");
-                return Ok(self
-                    .debouncer
-                    .poll_silence(now_ms)
-                    .map(|event| self.convert(event)));
+                let event = self.debouncer.poll_silence(now_ms);
+                #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+                self.log_touch_diagnostics(now_ms, event);
+                return Ok(event.map(|event| self.convert(event)));
             }
         };
 
@@ -453,7 +470,74 @@ impl<'d> Chsc6xTouchDriver<'d> {
             // after the documented silence window.
             self.debouncer.poll_silence(now_ms)
         });
+        #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+        self.log_touch_diagnostics(now_ms, event);
         Ok(event.map(|event| self.convert(event)))
+    }
+
+    /// Emit the touch-calibration diagnostic for one driver event, plus the
+    /// long-press summary when it is due.
+    ///
+    /// Called on every poll (not only when an event is produced) so a held
+    /// finger that neither moves nor releases still gets its summary at the
+    /// threshold. The range is accumulated from reported events only — the
+    /// same events the per-line `n=` counts — so the two fields agree.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    fn log_touch_diagnostics(
+        &mut self,
+        now_ms: u64,
+        event: Option<firmware_core::ui::chsc6x::Chsc6xEvent>,
+    ) {
+        use firmware_core::ui::chsc6x::{
+            format_calibration_summary, format_touch_event, long_press_summary_due,
+            CHSC6X_LONG_PRESS_SUMMARY_MS,
+        };
+
+        if let Some(event) = event {
+            self.diag_range.update(event.raw);
+            match event.kind {
+                TouchKind::Pressed => {
+                    self.diag_press_start_ms = Some(now_ms);
+                    self.diag_summary_logged = false;
+                }
+                TouchKind::Released => {
+                    self.diag_press_start_ms = None;
+                    self.diag_summary_logged = false;
+                }
+                TouchKind::Moved => {}
+            }
+            let line = format_touch_event(event.kind, event.raw, self.transform, &self.diag_range);
+            self.emit_touch_diagnostic_line(&line);
+        }
+
+        if let Some(start_ms) = self.diag_press_start_ms {
+            if !self.diag_summary_logged
+                && long_press_summary_due(start_ms, now_ms, CHSC6X_LONG_PRESS_SUMMARY_MS)
+            {
+                let line = format_calibration_summary(self.transform, &self.diag_range);
+                self.emit_touch_diagnostic_line(&line);
+                self.diag_summary_logged = true;
+            }
+        }
+    }
+
+    /// Write one pre-formatted line straight to the console, without the
+    /// ESP-IDF logger's timestamp/target header — the same contract as the
+    /// boot board dump (see `firmware/src/board_diag.rs`). Under the shared
+    /// serial-TX lock when that module exists (`hil` builds have no
+    /// `serial_console`, but they also have no frame-TX thread).
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    fn emit_touch_diagnostic_line(&self, line: &str) {
+        use std::io::Write as _;
+
+        #[cfg(not(feature = "hil"))]
+        let _tx = crate::serial_console::lock_tx();
+
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.write_all(b"\n");
+        let _ = stdout.flush();
     }
 
     fn convert(&self, event: firmware_core::ui::chsc6x::Chsc6xEvent) -> TouchEvent {

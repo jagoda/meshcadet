@@ -974,6 +974,203 @@ pub fn to_screen(raw: (u16, u16), native: (u16, u16), rotation: Chsc6xRotation) 
     Chsc6xTransform::new(rotation, native).to_screen(raw)
 }
 
+// ─── touch calibration diagnostic (`--features diagnostics` only) ──────────
+//
+// Instrumentation for the Heltec V4 touch-mapping bring-up. The impure half
+// (`firmware/src/ui/touch.rs`) owns the console and the driver state; these
+// pure pieces turn one driver event plus that state into the exact line the
+// owner reads, so the format is pinned by host tests instead of by whichever
+// build happened to be flashed.
+
+/// Prefix on every touch-calibration line, so one grep extracts the whole
+/// session. Deliberately no timestamp and no ESP-IDF logger prefix — the line
+/// is written straight to the console under the same serial-TX lock as the
+/// boot board dump, for the same diff/grep reasons documented there.
+#[cfg(feature = "diagnostics")]
+pub const TOUCH_LOG_PREFIX: &str = "touch: ";
+
+/// How long a press must be held before the calibration summary is printed,
+/// in milliseconds. Comfortably longer than a tap, short enough that the
+/// owner does not have to keep a finger on the panel.
+#[cfg(feature = "diagnostics")]
+pub const CHSC6X_LONG_PRESS_SUMMARY_MS: u64 = 1_500;
+
+#[cfg(feature = "diagnostics")]
+impl Chsc6xRotation {
+    /// Every case, in the order the `candidates=` field prints them.
+    pub const ALL: [Self; 4] = [Self::Deg0, Self::Deg90, Self::Deg180, Self::Deg270];
+
+    /// Stable log label. Matches the enum variant name exactly, so a pasted
+    /// line can be compared against the source constant without a lookup.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Deg0 => "Deg0",
+            Self::Deg90 => "Deg90",
+            Self::Deg180 => "Deg180",
+            Self::Deg270 => "Deg270",
+        }
+    }
+}
+
+/// Apply **all four** rotation cases to one raw point, in [`Chsc6xRotation::ALL`]
+/// order.
+///
+/// This is the decisive calibration field: a tap on a known physical corner
+/// identifies the correct case from a single event, with no second flash.
+#[cfg(feature = "diagnostics")]
+pub fn all_candidates(native: (u16, u16), raw: (u16, u16)) -> [(Chsc6xRotation, (i32, i32)); 4] {
+    Chsc6xRotation::ALL.map(|rotation| {
+        (
+            rotation,
+            Chsc6xTransform::new(rotation, native).to_screen(raw),
+        )
+    })
+}
+
+/// Running min/max of the raw controller coordinates seen since boot.
+///
+/// An empty accumulator uses `min = u16::MAX` / `max = 0`, so the first
+/// [`Chsc6xRawRange::update`] seeds both without a branch; [`reset`]
+/// ([`Chsc6xRawRange::reset`]) restores that empty state.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chsc6xRawRange {
+    pub min_x: u16,
+    pub max_x: u16,
+    pub min_y: u16,
+    pub max_y: u16,
+    /// Number of touch events folded in since the last reset.
+    pub events: u32,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Chsc6xRawRange {
+    /// An empty accumulator.
+    pub const fn new() -> Self {
+        Self {
+            min_x: u16::MAX,
+            max_x: 0,
+            min_y: u16::MAX,
+            max_y: 0,
+            events: 0,
+        }
+    }
+
+    /// `true` until the first event is folded in.
+    pub const fn is_empty(&self) -> bool {
+        self.events == 0
+    }
+
+    /// Drop every observation, returning to [`Chsc6xRawRange::new`] state.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Fold one event's raw point into the range. Counts saturate rather than
+    /// wrap, so a very long diagnostics session cannot report a small count.
+    pub fn update(&mut self, raw: (u16, u16)) {
+        self.min_x = self.min_x.min(raw.0);
+        self.max_x = self.max_x.max(raw.0);
+        self.min_y = self.min_y.min(raw.1);
+        self.max_y = self.max_y.max(raw.1);
+        self.events = self.events.saturating_add(1);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Default for Chsc6xRawRange {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `true` once `now_ms` is at least `threshold_ms` past `press_start_ms`.
+/// Saturating, so a backwards clock cannot trigger the summary.
+#[cfg(feature = "diagnostics")]
+pub const fn long_press_summary_due(press_start_ms: u64, now_ms: u64, threshold_ms: u64) -> bool {
+    now_ms.saturating_sub(press_start_ms) >= threshold_ms
+}
+
+#[cfg(feature = "diagnostics")]
+fn touch_kind_label(kind: TouchKind) -> &'static str {
+    match kind {
+        TouchKind::Pressed => "pressed",
+        TouchKind::Moved => "moved",
+        TouchKind::Released => "released",
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn push_range(out: &mut String, range: &Chsc6xRawRange) {
+    use std::fmt::Write as _;
+
+    if range.is_empty() {
+        write!(out, "range=raw_x=none raw_y=none n=0").expect("writing to String cannot fail");
+    } else {
+        write!(
+            out,
+            "range=raw_x={}..{} raw_y={}..{} n={}",
+            range.min_x, range.max_x, range.min_y, range.max_y, range.events,
+        )
+        .expect("writing to String cannot fail");
+    }
+}
+
+/// One line for one driver event: raw coordinates, the selected case, the
+/// transformed point, all four candidate transforms, and the running range.
+/// The returned string has no trailing newline and no embedded newline — the
+/// console half appends exactly one `\n`.
+#[cfg(feature = "diagnostics")]
+pub fn format_touch_event(
+    kind: TouchKind,
+    raw: (u16, u16),
+    transform: Chsc6xTransform,
+    range: &Chsc6xRawRange,
+) -> String {
+    use std::fmt::Write as _;
+
+    let (screen_x, screen_y) = transform.to_screen(raw);
+    let mut out = String::new();
+    write!(
+        out,
+        "{TOUCH_LOG_PREFIX}raw=({},{}) kind={} case={} screen=({},{}) candidates=",
+        raw.0,
+        raw.1,
+        touch_kind_label(kind),
+        transform.rotation.label(),
+        screen_x,
+        screen_y,
+    )
+    .expect("writing to String cannot fail");
+    for (index, (rotation, (x, y))) in all_candidates(transform.native, raw).iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        write!(out, "{}:({},{})", rotation.label(), x, y).expect("writing to String cannot fail");
+    }
+    out.push(' ');
+    push_range(&mut out, range);
+    out
+}
+
+/// The on-demand summary printed after a long press: the selected case, the
+/// accumulated raw range, and the event count, without the owner having to
+/// scroll back through the per-event lines.
+#[cfg(feature = "diagnostics")]
+pub fn format_calibration_summary(transform: Chsc6xTransform, range: &Chsc6xRawRange) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    write!(
+        out,
+        "{TOUCH_LOG_PREFIX}calibration summary case={} ",
+        transform.rotation.label(),
+    )
+    .expect("writing to String cannot fail");
+    push_range(&mut out, range);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,5 +2156,180 @@ mod tests {
             config.press_stable_ms + config.release_silence_ms,
             CHSC6X_MAX_POLL_GAP_MS
         );
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn all_candidates_covers_every_case_for_a_known_raw_point() {
+        // The point is deliberately not a corner shared by every case: only
+        // the correct rotation can make it land where the owner tapped.
+        let candidates = all_candidates(CHSC6X_NATIVE_EXTENT, (120, 160));
+        assert_eq!(
+            candidates,
+            [
+                (Chsc6xRotation::Deg0, (120, 160)),
+                (Chsc6xRotation::Deg90, (159, 120)),
+                (Chsc6xRotation::Deg180, (119, 159)),
+                (Chsc6xRotation::Deg270, (160, 119)),
+            ]
+        );
+        assert_eq!(
+            candidates.map(|(rotation, _)| rotation),
+            Chsc6xRotation::ALL,
+            "candidate order must match the printed order"
+        );
+
+        // A native corner, so the owner's first tap pins the case even if
+        // they only try one.
+        let corners = all_candidates(CHSC6X_NATIVE_EXTENT, (0, 0));
+        assert_eq!(
+            corners,
+            [
+                (Chsc6xRotation::Deg0, (0, 0)),
+                (Chsc6xRotation::Deg90, (319, 0)),
+                (Chsc6xRotation::Deg180, (239, 319)),
+                (Chsc6xRotation::Deg270, (0, 239)),
+            ]
+        );
+    }
+
+    #[test]
+    fn range_accumulates_monotonic_min_max_and_resets() {
+        let mut range = Chsc6xRawRange::new();
+        assert!(range.is_empty());
+        assert_eq!(
+            range,
+            Chsc6xRawRange {
+                min_x: u16::MAX,
+                max_x: 0,
+                min_y: u16::MAX,
+                max_y: 0,
+                events: 0,
+            }
+        );
+
+        range.update((120, 200));
+        assert_eq!(
+            (
+                range.min_x,
+                range.max_x,
+                range.min_y,
+                range.max_y,
+                range.events
+            ),
+            (120, 120, 200, 200, 1),
+            "the first point seeds both ends"
+        );
+
+        let observations = [(0u16, 319u16), (239, 0), (120, 160), (17, 250)];
+        let mut previous = range;
+        for raw in observations {
+            range.update(raw);
+            assert!(range.min_x <= previous.min_x, "min_x must never rise");
+            assert!(range.max_x >= previous.max_x, "max_x must never fall");
+            assert!(range.min_y <= previous.min_y, "min_y must never rise");
+            assert!(range.max_y >= previous.max_y, "max_y must never fall");
+            previous = range;
+        }
+        assert_eq!(
+            (range.min_x, range.max_x, range.min_y, range.max_y),
+            (0, 239, 0, 319)
+        );
+        assert_eq!(range.events, 5);
+
+        range.reset();
+        assert!(range.is_empty(), "reset drops the accumulated range");
+        range.update((42, 43));
+        assert_eq!(
+            (
+                range.min_x,
+                range.max_x,
+                range.min_y,
+                range.max_y,
+                range.events
+            ),
+            (42, 42, 43, 43, 1),
+            "the first point after a reset seeds both ends again"
+        );
+    }
+
+    #[test]
+    fn event_line_has_the_exact_shape_and_never_embeds_a_newline() {
+        let transform = Chsc6xTransform::default();
+        let mut range = Chsc6xRawRange::new();
+        range.update((0, 0));
+
+        let line = format_touch_event(TouchKind::Pressed, (0, 0), transform, &range);
+        assert_eq!(
+            line,
+            "touch: raw=(0,0) kind=pressed case=Deg270 screen=(0,239) \
+             candidates=Deg0:(0,0) Deg90:(319,0) Deg180:(239,319) Deg270:(0,239) \
+             range=raw_x=0..0 raw_y=0..0 n=1"
+        );
+        assert!(line.starts_with(TOUCH_LOG_PREFIX));
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(line.lines().count(), 1);
+
+        for kind in [TouchKind::Pressed, TouchKind::Moved, TouchKind::Released] {
+            let line = format_touch_event(kind, (239, 319), transform, &range);
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            assert!(
+                line.contains(
+                    "candidates=Deg0:(239,319) Deg90:(0,239) Deg180:(0,0) Deg270:(319,0)"
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_populated_range_and_summary_formatting() {
+        let transform = Chsc6xTransform::default();
+        let mut range = Chsc6xRawRange::new();
+        let empty = format_touch_event(TouchKind::Released, (1, 2), transform, &range);
+        assert!(
+            empty.ends_with("range=raw_x=none raw_y=none n=0"),
+            "{empty}"
+        );
+
+        range.update((0, 0));
+        range.update((239, 319));
+        range.update((120, 160));
+        let summary = format_calibration_summary(transform, &range);
+        assert_eq!(
+            summary,
+            "touch: calibration summary case=Deg270 range=raw_x=0..239 raw_y=0..319 n=3"
+        );
+        assert!(summary.starts_with(TOUCH_LOG_PREFIX));
+        assert!(!summary.contains('\n') && !summary.contains('\r'));
+
+        range.reset();
+        assert_eq!(
+            format_calibration_summary(transform, &range),
+            "touch: calibration summary case=Deg270 range=raw_x=none raw_y=none n=0"
+        );
+    }
+
+    #[test]
+    fn long_press_summary_is_due_at_the_threshold_and_not_before() {
+        assert!(!long_press_summary_due(
+            1_000,
+            2_499,
+            CHSC6X_LONG_PRESS_SUMMARY_MS
+        ));
+        assert!(long_press_summary_due(
+            1_000,
+            2_500,
+            CHSC6X_LONG_PRESS_SUMMARY_MS
+        ));
+        assert!(
+            !long_press_summary_due(1_000, 500, CHSC6X_LONG_PRESS_SUMMARY_MS),
+            "a backwards clock must not trigger the summary"
+        );
+        assert_eq!(CHSC6X_LONG_PRESS_SUMMARY_MS, 1_500);
     }
 }
