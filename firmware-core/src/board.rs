@@ -1900,6 +1900,9 @@ const HELTEC_V4_R2_TFT_KIT_CLAIMS: &[Claim] = &[
 /// as CTX and takes CPS from DIO2, so GPIO46 is not a FEM line. `Unknown`
 /// reserves both pins so a first-boot board cannot drive an uncertain FEM
 /// line.
+///
+/// See also [`HELTEC_V4_FEM_IDENTIFY_AUX_GPIO`] — GPIO46 is the companion line
+/// the FEM revision-identify sequence holds LOW on every revision.
 const HELTEC_V4_R2_FEM_CLAIMS: &[FemClaim] = &[
     FemClaim {
         claim: Claim {
@@ -1942,6 +1945,21 @@ const HELTEC_V4_R2_FEM_CLAIMS: &[FemClaim] = &[
         gate: FemGate::Only(FemKind::Unknown),
     },
 ];
+
+/// GPIO46 — the FEM revision-identify companion line.
+///
+/// The identify sequence drives this line LOW together with CSD (GPIO2)
+/// *before* the FEM LDO is enabled, then reads GPIO2 to tell GC1109 from
+/// KCT8103L. On a GC1109 revision this is exactly [`Role::FemCps`]; on a
+/// KCT8103L revision the tables mark it `BoardReserved(46)` (R2) or
+/// `StatusLed` (R8 Bare), because it is not a FEM line there — but holding it
+/// LOW is harmless on every revision, which is why the sequence (and any
+/// future production auto-detect) does it unconditionally.
+///
+/// Exported as a named constant rather than a literal in the probe so the
+/// number stays in lockstep with the tables; the test below pins that it is
+/// the same pin as the GC1109 `FemCps` row on every Heltec variant.
+pub const HELTEC_V4_FEM_IDENTIFY_AUX_GPIO: u8 = 46;
 
 pub const HELTEC_V4_R2_BARE_TABLE: BoardTable = BoardTable {
     board: BoardId::HeltecV4,
@@ -2857,6 +2875,37 @@ mod tests {
         assert_eq!(gpio46.roles, [Role::ButtonAux, Role::StatusLed]);
         assert!(gpio46.reason.contains("MeshCore"));
         assert!(gpio46.reason.contains("Meshtastic"));
+    }
+
+    #[test]
+    fn fem_identify_aux_pin_is_the_gc1109_cps_line() {
+        // One number, one meaning: the identify sequence's companion pin is
+        // the same physical line the GC1109 revision uses as FEM CPS.
+        assert_eq!(HELTEC_V4_FEM_IDENTIFY_AUX_GPIO, 46);
+        for variant in [
+            heltec(MemoryVariant::R2, PanelVariant::Bare),
+            heltec(MemoryVariant::R2, PanelVariant::TftKit),
+            heltec(MemoryVariant::R8, PanelVariant::Bare),
+            heltec(MemoryVariant::R8, PanelVariant::TftKit),
+        ] {
+            assert_eq!(
+                variant.gpio_for(Role::FemCps, FemKind::Gc1109),
+                Some(HELTEC_V4_FEM_IDENTIFY_AUX_GPIO),
+                "{variant}: FemCps must be the identify aux pin"
+            );
+            // ... and it is not a FEM control line on the other revisions, so
+            // the sequence must not depend on the FEM kind having been decided.
+            assert_eq!(variant.gpio_for(Role::FemCps, FemKind::Kct8103L), None);
+            assert_eq!(variant.gpio_for(Role::FemCps, FemKind::Unknown), None);
+            // GPIO5 (the line the probe must never touch) is CTX only on the
+            // KCT8103L revision and reserved elsewhere: nothing in the identify
+            // sequence may name it.
+            assert_eq!(variant.gpio_for(Role::FemCtx, FemKind::Gc1109), None);
+            assert_eq!(
+                variant.gpio_for(Role::BoardReserved(5), FemKind::Gc1109),
+                Some(5)
+            );
+        }
     }
 
     #[test]
