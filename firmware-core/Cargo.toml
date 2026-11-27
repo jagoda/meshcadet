@@ -15,6 +15,13 @@ default = []
 # (`firmware-core/diagnostics`) so a single `--features diagnostics` firmware
 # build enables both.
 diagnostics = []
+# `heltec-probe` hardware-identify build support: the pure verdict/formatting
+# half of `firmware/src/heltec_probe.rs`. Gated (not always compiled) so the
+# default firmware build's codegen graph is untouched — an always-compiled
+# module would change `firmware-core`'s CGU partitioning even with every item
+# unused. `firmware/Cargo.toml`'s `heltec-probe` feature forwards to this one.
+# Tests: `cargo test -p firmware-core --features heltec-probe`.
+heltec-probe = []
 
 [dependencies]
 protocol.workspace = true

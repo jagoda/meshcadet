@@ -57,6 +57,7 @@
 //! | [`inbound_replay`] | `firmware/src/main.rs`'s `handle_dm` gate + `inbound_replay_store.rs` (a small dedicated per-contact NVS store) |
 //! | [`battery`]       | `battery::BatteryDriver` (ADC1 sampling)                        |
 //! | [`board`]         | *(none yet — pure pin/profile data; firmware still owns all GPIO setup)* |
+//! | [`heltec_probe`]  | `firmware/src/heltec_probe.rs` (`--features heltec-probe` only): the GPIO/I2C/SPI2 hardware half of the one-flash board-identify probe |
 //! | [`runtime_settings_store`] | `runtime_settings_store::{load, save}` (`EspNvs`)     |
 //! | [`lock_store`]    | `lock_store::{load, save}` (`EspNvs`, `mc_lock` namespace)      |
 //! | [`ui::lock`]      | *(none yet — the Slint lock screen + `UiRuntime` wiring is a later campaign phase)* |
@@ -81,6 +82,9 @@ pub mod board_diag;
 pub mod config_store;
 pub mod dispatcher;
 pub mod gps;
+/// `heltec-probe` hardware-identify build: output formatting + verdicts.
+#[cfg(feature = "heltec-probe")]
+pub mod heltec_probe;
 pub mod inbound_dm;
 pub mod inbound_replay;
 pub mod lock_store;
