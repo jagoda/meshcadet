@@ -136,6 +136,17 @@ pub const TX_PATH: crate::radio::TxPath = crate::radio::TxPath::Fem {
 /// delay, calibration, DIO2 RF switch) is unchanged from the existing driver.
 pub const TCXO: firmware_core::board::TcxoVoltage = BOARD.profile().radio_tcxo;
 
+/// Which pipeline stage applies this board's raw→logical touch transform.
+///
+/// Read by `ui::platform::dispatch_touch`, which must apply the transform
+/// **exactly once**: [`BOARD`]'s own `touch_transform_stage` states whose job
+/// it is, so a board never gets two transforms (which compose into a net
+/// rotation — see `firmware_core::ui::chsc6x::TouchTransformStage`). Named
+/// here, next to [`TCXO`] and the other board-derived consts, so the dispatch
+/// call site has no `cfg` and no implicit default of its own.
+pub const TOUCH_TRANSFORM_STAGE: firmware_core::ui::chsc6x::TouchTransformStage =
+    BOARD.touch_transform_stage();
+
 /// The GPIO [`BOARD`]'s claim table assigns to `role`, as a compile-time
 /// constant.
 ///

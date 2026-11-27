@@ -44,6 +44,7 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{PhysicalPosition, PhysicalSize};
 
+use crate::board_pins::TOUCH_TRANSFORM_STAGE;
 use crate::ui::display::{BoardDisplay, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
 // Build-time generated combined bitmap font: ASCII + UI symbols + 40 curated emoji.
@@ -226,42 +227,53 @@ impl TDeckWindowAdapter {
         self.window.has_active_animations()
     }
 
-    /// Dispatch a touch event from the GT911 driver into the Slint window.
+    /// Dispatch a touch event from the board's touch driver into the Slint
+    /// window.
     ///
-    /// Applies the Deg90-CCW rotation transform so GT911 native portrait
-    /// coordinates map to Slint logical landscape coordinates:
+    /// The raw→logical mapping is applied by **exactly one** stage. Which one
+    /// is a board fact — [`crate::board_pins::TOUCH_TRANSFORM_STAGE`], derived
+    /// from `BOARD` and implemented (host-tested) by
+    /// [`firmware_core::ui::chsc6x::TouchTransformStage::to_logical`]:
     ///
-    /// ```text
-    /// GT911 native (portrait 240×320)  →  Slint logical (landscape 320×240)
-    ///   lx = raw_y                                   [portrait Y → landscape X]
-    ///   ly = (GT911_NATIVE_WIDTH − 1) − raw_x        [portrait X → landscape Y, reversed]
-    /// ```
+    /// - [`firmware_core::ui::chsc6x::TouchTransformStage::Platform`] (T-Deck
+    ///   Plus, GT911 — unchanged since the first UI commit): the GT911 reports
+    ///   native portrait coordinates, so this function applies the Deg90-CCW
+    ///   rotation and the Slint logical landscape coordinates come out as
+    ///
+    ///   ```text
+    ///   GT911 native (portrait 240×320)  →  Slint logical (landscape 320×240)
+    ///     lx = raw_y                                   [portrait Y → landscape X]
+    ///     ly = (240 − 1) − raw_x                       [portrait X → landscape Y, reversed]
+    ///   ```
+    ///
+    ///   Corner expectations (tap and verify with --features diagnostics):
+    ///     Landscape top-left    (lx=  0, ly=  0): GT911 raw ≈ (239,   0)
+    ///     Landscape top-right   (lx=319, ly=  0): GT911 raw ≈ (239, 319)
+    ///     Landscape bottom-left (lx=  0, ly=239): GT911 raw ≈ (  0,   0)
+    ///     Landscape bottom-right(lx=319, ly=239): GT911 raw ≈ (  0, 319)
+    ///
+    /// - [`firmware_core::ui::chsc6x::TouchTransformStage::Driver`] (Heltec V4
+    ///   TFT kit, CHSC6x): the driver already applied the board's
+    ///   `Chsc6xTransform`, so the point arrives in logical screen space and is
+    ///   only clamped to the logical frame here.
     ///
     /// Returns the logical `(x, y)` that was dispatched (useful for diagnostics).
     pub fn dispatch_touch(&self, ev: TouchEvent) -> (i32, i32) {
-        // ── Coordinate transform: GT911 portrait → Slint landscape ───────────
+        // BUG CLASS: applying the board transform in two places yields a net
+        // rotation; one stage only. Composing the driver stage and this stage
+        // (with `Deg270`) maps a raw (px, py) to (239 − px, 239 − py), which is
+        // also why taps landed 90° clockwise of the visual target on the Heltec
+        // while the T-Deck was correct. `TOUCH_TRANSFORM_STAGE` says which
+        // stage of THIS board owns the mapping — never both, and never a
+        // silent default guessed here.
         //
         // The ST7789V2 is configured `Rotation::Deg90` (mipidsi), yielding a
-        // 320 × 240 landscape logical surface from the native 240 × 320 portrait
-        // panel.  The GT911 reports touches in the native portrait space:
-        //   raw_x ∈ [0..239]  (portrait left→right)
-        //   raw_y ∈ [0..319]  (portrait top→bottom)
-        //
-        // For a 90° CCW rotation the transform is:
-        //   lx = raw_y                                [portrait-Y → landscape-X]
-        //   ly = (GT911_NATIVE_WIDTH − 1) − raw_x    [invert portrait-X → landscape-Y]
-        //
-        // Corner expectations (tap and verify with --features diagnostics):
-        //   Landscape top-left    (lx=  0, ly=  0): GT911 raw ≈ (239,   0)
-        //   Landscape top-right   (lx=319, ly=  0): GT911 raw ≈ (239, 319)
-        //   Landscape bottom-left (lx=  0, ly=239): GT911 raw ≈ (  0,   0)
-        //   Landscape bottom-right(lx=319, ly=239): GT911 raw ≈ (  0, 319)
-        //
-        // GT911 X-axis range in native portrait mode (panel width in portrait).
-        const GT911_NATIVE_WIDTH: u16 = 240;
-
-        let lx = ev.point.y as i32;
-        let ly = (GT911_NATIVE_WIDTH - 1).saturating_sub(ev.point.x) as i32;
+        // 320 × 240 landscape logical surface from the native 240 × 320
+        // portrait panel, which is the frame the point is clamped into.
+        let (lx, ly) = TOUCH_TRANSFORM_STAGE.to_logical(
+            (ev.point.x, ev.point.y),
+            (DISPLAY_WIDTH as u16, DISPLAY_HEIGHT as u16),
+        );
 
         let pos = PhysicalPosition::new(lx, ly);
         let slint_ev = match ev.kind {

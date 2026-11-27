@@ -71,6 +71,8 @@
 
 use std::fmt;
 
+use crate::ui::chsc6x::TouchTransformStage;
+
 /// Absolute ceiling of the SX1262 radio's own PA, before any external FEM.
 pub const RADIO_MAX_DBM: u8 = 22;
 
@@ -474,6 +476,32 @@ impl BoardVariant {
     /// Claims active for this variant and runtime-detected FEM kind.
     pub fn claims_for(self, fem: FemKind) -> impl Iterator<Item = &'static Claim> {
         self.table().claims_for(fem)
+    }
+
+    /// Which stage of the touch pipeline applies this board's raw→logical
+    /// coordinate transform — **the board fact that keeps the transform from
+    /// being applied twice**.
+    ///
+    /// The UI dispatch stage must transform a `TouchEvent` point at most once,
+    /// and this value says whose job it is (see [`TouchTransformStage`] for
+    /// the two stages, why both exist, and what composing them does):
+    ///
+    /// - [`TouchTransformStage::Platform`] — the T-Deck Plus. Its GT911
+    ///   reports native portrait coordinates, so `dispatch_touch` has always
+    ///   mapped them, on hardware-verified behaviour that is deliberately
+    ///   preserved unchanged.
+    /// - [`TouchTransformStage::Driver`] — the Heltec V4. Its CHSC6x driver
+    ///   applies [`crate::ui::chsc6x::Chsc6xTransform`] before the
+    ///   `TouchEvent` exists, so the dispatch stage must only clamp.
+    ///
+    /// The bare Heltec OLED variant has no touch controller at all; it answers
+    /// the Heltec family's value so the two Heltec rows cannot silently
+    /// diverge, and nothing reads it on that path.
+    pub const fn touch_transform_stage(self) -> TouchTransformStage {
+        match self {
+            Self::TDeckPlus => TouchTransformStage::Platform,
+            Self::HeltecV4 { .. } => TouchTransformStage::Driver,
+        }
     }
 
     /// Materialised active claim list for a runtime-detected FEM kind.
