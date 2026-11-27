@@ -60,10 +60,62 @@ use esp_idf_hal::{
     spi::{SpiDeviceDriver, SpiDriver},
 };
 
+use crate::board_pins::BOARD;
+use firmware_core::board::{
+    PanelBacklightMode, PanelColorOrder, PanelInversion, PanelProfile, PanelRotation,
+    HELTEC_V4_TFT_KIT_PANEL,
+};
+
+/// The panel facts for the selected board, read from `firmware_core::board`'s
+/// table rather than restated here. A bare-OLED panel has no ST7789 profile and
+/// cannot build this driver.
+pub const PANEL: &PanelProfile = match BOARD.panel_profile() {
+    Some(panel) => panel,
+    None => panic!("the selected board has no ST7789 panel profile"),
+};
+
 /// Display width in pixels (landscape, post-rotation logical frame).
-pub const DISPLAY_WIDTH:  u32 = 320;
+pub const DISPLAY_WIDTH: u32 = PANEL.logical_size().0 as u32;
 /// Display height in pixels (landscape, post-rotation logical frame).
-pub const DISPLAY_HEIGHT: u32 = 240;
+pub const DISPLAY_HEIGHT: u32 = PANEL.logical_size().1 as u32;
+/// Panel SPI clock, from the board profile (40 MHz on both shipped panels).
+pub const DISPLAY_BAUD_HZ: u32 = PANEL.spi_baud_hz;
+
+// The driver wrapper and the profile must agree about how the backlight is
+// driven; a mismatch is a build failure, not a panel that stays dark (or a
+// boost converter driven with DC).
+#[cfg(not(feature = "board-heltec-v4"))]
+const _: () = assert!(
+    matches!(PANEL.backlight, PanelBacklightMode::Pwm),
+    "TDeckDisplay requires a PWM backlight profile"
+);
+
+const fn mipidsi_rotation(rotation: PanelRotation) -> Rotation {
+    match rotation {
+        PanelRotation::Deg0 => Rotation::Deg0,
+        PanelRotation::Deg90 => Rotation::Deg90,
+        PanelRotation::Deg180 => Rotation::Deg180,
+        PanelRotation::Deg270 => Rotation::Deg270,
+    }
+}
+
+const fn mipidsi_orientation(rotation: PanelRotation) -> Orientation {
+    Orientation::new().rotate(mipidsi_rotation(rotation))
+}
+
+const fn mipidsi_color_order(order: PanelColorOrder) -> ColorOrder {
+    match order {
+        PanelColorOrder::Rgb => ColorOrder::Rgb,
+        PanelColorOrder::Bgr => ColorOrder::Bgr,
+    }
+}
+
+const fn mipidsi_inversion(inversion: PanelInversion) -> ColorInversion {
+    match inversion {
+        PanelInversion::Normal => ColorInversion::Normal,
+        PanelInversion::Inverted => ColorInversion::Inverted,
+    }
+}
 
 /// Alias for the concrete mipidsi display type on the T-Deck.
 ///
@@ -148,8 +200,14 @@ impl<'d> TDeckDisplay<'d> {
             // With (240, 320) the assertion passes and the Deg90 MADCTL flag below
             // produces the 320×240 landscape logical surface (options::display_size()
             // swaps width/height for vertical rotations).
-            .display_size(240, 320)
-            .orientation(Orientation::new().rotate(Rotation::Deg90))
+            .display_size(PANEL.native_width, PANEL.native_height)
+            .orientation(mipidsi_orientation(PANEL.rotation))
+            // Panel facts come from the board table. The T-Deck profile's
+            // values are the ones this driver shipped before the move
+            // (Rgb + Inverted + Deg90); the Heltec profile is Rgb + Normal +
+            // Deg90, measured on the owner's V4.3 panel (see that profile's
+            // doc).
+            .display_offset(PANEL.offset_x, PANEL.offset_y)
             // BUG FIX: the T-Deck
             // Plus ST7789V2 panel is wired RGB, not BGR — `ColorOrder::Rgb`
             // is the correct setting. An earlier fix set this to `ColorOrder::Bgr` to cure
@@ -177,7 +235,7 @@ impl<'d> TDeckDisplay<'d> {
             // RGB565 unpack in `ui/platform.rs::process_line`
             // (r=bits15-11, g=bits10-5, b=bits4-0 → `Rgb565::new(r,g,b)`) is
             // a standard, unswapped decode with no compensating swap.
-            .color_order(ColorOrder::Rgb)
+            .color_order(mipidsi_color_order(PANEL.color_order))
             // BUG FIX: the T-Deck
             // Plus 2.8" panel is an IPS ST7789V2 that requires the controller's
             // INVON (invert-mode-on) command to render true colors — without
@@ -191,7 +249,7 @@ impl<'d> TDeckDisplay<'d> {
             // retroactively explains the earlier "white-on-white splash logo"
             // defect: a black-on-black framebuffer was displayed light by the
             // inverted panel.
-            .invert_colors(ColorInversion::Inverted)
+            .invert_colors(mipidsi_inversion(PANEL.inversion))
             .reset_pin(rst)
             .init(&mut FreeRtos)
             .map_err(|e| anyhow::anyhow!("display init failed: {:?}", e))?;
@@ -407,3 +465,178 @@ impl<'d> TDeckDisplay<'d> {
             .map_err(|e| anyhow::anyhow!("flush_line_range failed: {:?}", e))
     }
 }
+
+// ── Heltec V4 TFT-kit display (slice d1) ────────────────────────────────────
+
+/// The Heltec kit's ST7789 on its own SPI3 bus (write-only, no MISO), with a
+/// **digital** backlight on GPIO21.
+///
+/// The panel facts (240x320 native, `Deg90`, `Rgb`, `Normal` inversion, 40 MHz)
+/// come from [`PANEL`] / [`HELTEC_V4_TFT_KIT_PANEL`], not from constants in this
+/// file. The inversion is the measured difference from the T-Deck: the probe
+/// filled red/green/blue/white and the panel showed cyan/magenta/yellow/black,
+/// an exact bitwise complement, so this panel needs `Normal` where the T-Deck
+/// needs `Inverted`.
+///
+/// The backlight is driven **digital on/off**. The probe only ever drove it
+/// static HIGH; PWM dimming is unproven on this panel, so `set_brightness`
+/// treats any non-zero percentage as on and zero as off. A later slice that
+/// proves PWM can add an LEDC path without changing the UI call sites.
+#[cfg(feature = "board-heltec-v4")]
+pub struct HeltecDisplay<'d> {
+    inner: TDeckDisplayInner<'d>,
+    backlight: PinDriver<'d, Output>,
+}
+
+const _: () = assert!(
+    matches!(
+        HELTEC_V4_TFT_KIT_PANEL.backlight,
+        PanelBacklightMode::Digital
+    ),
+    "HeltecDisplay requires a digital backlight profile"
+);
+
+#[cfg(feature = "board-heltec-v4")]
+impl<'d> HeltecDisplay<'d> {
+    /// Initialise the kit's ST7789 panel.
+    ///
+    /// `spi_device` is the SPI3 device (SCK 17 / MOSI 33 / CS 15, no MISO),
+    /// `dc` = GPIO16, `rst` = GPIO18, `backlight_pin` = GPIO21.
+    ///
+    /// The LEDC channel/timer arguments exist only so this constructor has the
+    /// same call shape as [`TDeckDisplay::new`] in `ui_task`; this panel does
+    /// not use PWM. They are dropped unused.
+    ///
+    /// Sequence: configure the backlight LOW, run the controller init, clear
+    /// GRAM to black, then drive the backlight HIGH. This mirrors the T-Deck
+    /// ordering (never illuminate stale GRAM), with a digital level instead of
+    /// a duty cycle.
+    pub fn new<C: LedcChannel + 'd>(
+        spi_device: SpiDeviceDriver<'d, &'d SpiDriver<'d>>,
+        dc: PinDriver<'d, Output>,
+        rst: PinDriver<'d, Output>,
+        _backlight_channel: C,
+        _backlight_timer: LedcTimerDriver<'d, C::SpeedMode>,
+        backlight_pin: impl OutputPin + 'd,
+    ) -> anyhow::Result<Self> {
+        let mut backlight = PinDriver::output(backlight_pin)
+            .map_err(|e| anyhow::anyhow!("backlight output init failed: {:?}", e))?;
+        backlight
+            .set_low()
+            .map_err(|e| anyhow::anyhow!("backlight low failed: {:?}", e))?;
+
+        let di = display_interface_spi::SPIInterface::new(spi_device, dc);
+        let mut display = Builder::new(ST7789, di)
+            .display_size(PANEL.native_width, PANEL.native_height)
+            .orientation(mipidsi_orientation(PANEL.rotation))
+            .display_offset(PANEL.offset_x, PANEL.offset_y)
+            .color_order(mipidsi_color_order(PANEL.color_order))
+            // MEASURED, not chosen: this panel is the opposite polarity from
+            // the T-Deck (probe phases rendered as an exact bitwise
+            // complement). `Normal` sends INVOFF; `Inverted` would complement
+            // the already-complemented panel and show wrong colours.
+            .invert_colors(mipidsi_inversion(PANEL.inversion))
+            .reset_pin(rst)
+            .init(&mut FreeRtos)
+            .map_err(|e| anyhow::anyhow!("display init failed: {:?}", e))?;
+
+        display
+            .clear(Rgb565::BLACK)
+            .map_err(|e| anyhow::anyhow!("display clear failed: {:?}", e))?;
+
+        backlight
+            .set_high()
+            .map_err(|e| anyhow::anyhow!("backlight high failed: {:?}", e))?;
+
+        Ok(Self {
+            inner: display,
+            backlight,
+        })
+    }
+
+    /// Maximum brightness percentage accepted by [`Self::set_brightness`].
+    pub const BRIGHTNESS_MAX_PCT: u8 = 100;
+
+    /// Digital backlight level: `0` = off, any non-zero value = on.
+    ///
+    /// PWM dimming is **untested** on this panel (the probe only proved a
+    /// static HIGH lights it), so this deliberately does not synthesise a
+    /// duty cycle. The percentage argument is kept so the UI's brightness
+    /// setting has one call shape across boards.
+    pub fn set_brightness(&mut self, percent: u8) -> anyhow::Result<()> {
+        if percent.min(Self::BRIGHTNESS_MAX_PCT) == 0 {
+            self.backlight
+                .set_low()
+                .map_err(|e| anyhow::anyhow!("backlight low failed: {:?}", e))
+        } else {
+            self.backlight
+                .set_high()
+                .map_err(|e| anyhow::anyhow!("backlight high failed: {:?}", e))
+        }
+    }
+
+    /// Turn the digital backlight on (full) or off.
+    pub fn set_backlight(&mut self, on: bool) -> anyhow::Result<()> {
+        self.set_brightness(if on { Self::BRIGHTNESS_MAX_PCT } else { 0 })
+    }
+
+    /// Put the ST7789 into DISPOFF + SLPIN. Same controller sequence as
+    /// [`TDeckDisplay::sleep`]; the caller owns the backlight ordering.
+    pub fn sleep(&mut self) -> anyhow::Result<()> {
+        // SAFETY: DISPOFF is sent before SLPIN, while the DBI interface is
+        // still awake (same ordering argument as the T-Deck driver).
+        unsafe {
+            self.inner
+                .dcs()
+                .write_command(dcs::SetDisplayOff)
+                .map_err(|e| anyhow::anyhow!("ST7789 DISPOFF failed: {:?}", e))?;
+        }
+        self.inner
+            .sleep(&mut FreeRtos)
+            .map_err(|e| anyhow::anyhow!("ST7789 SLPIN failed: {:?}", e))
+    }
+
+    /// Reverse [`Self::sleep`]: SLPOUT then DISPON.
+    pub fn wake(&mut self) -> anyhow::Result<()> {
+        self.inner
+            .wake(&mut FreeRtos)
+            .map_err(|e| anyhow::anyhow!("ST7789 SLPOUT failed: {:?}", e))?;
+        // SAFETY: DISPON is sent after SLPOUT's 120 ms settling delay has
+        // elapsed (`Display::wake` blocks for it above).
+        unsafe {
+            self.inner
+                .dcs()
+                .write_command(dcs::SetDisplayOn)
+                .map_err(|e| anyhow::anyhow!("ST7789 DISPON failed: {:?}", e))
+        }
+    }
+
+    /// Flush a partial horizontal strip to the panel. Byte-identical in
+    /// behaviour to [`TDeckDisplay::flush_line_range`].
+    pub fn flush_line_range(
+        &mut self,
+        line_y: u16,
+        x_start: u16,
+        pixels: impl ExactSizeIterator<Item = Rgb565>,
+    ) -> anyhow::Result<()> {
+        use embedded_graphics::primitives::Rectangle;
+
+        let len = pixels.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let area = Rectangle::new(
+            Point::new(x_start as i32, line_y as i32),
+            Size::new(len as u32, 1),
+        );
+        self.inner
+            .fill_contiguous(&area, pixels)
+            .map_err(|e| anyhow::anyhow!("flush_line_range failed: {:?}", e))
+    }
+}
+
+/// The display type selected by the single board feature.
+#[cfg(feature = "board-heltec-v4")]
+pub type BoardDisplay<'d> = HeltecDisplay<'d>;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub type BoardDisplay<'d> = TDeckDisplay<'d>;

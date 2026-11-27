@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# sdkconfig overlay for the `board-heltec-v4` firmware target (R2, 2 MB quad
+# PSRAM).
+#
+# THIS FILE IS NOT APPLIED BY DEFAULT. It is passed as a second
+# `sdkconfig.defaults` file to esp-idf-sys by `scripts/build-heltec-v4.sh`:
+#
+#   ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.heltec-v4.defaults"
+#
+# esp-idf-sys resolves a `;`-separated list in order, later files winning, so
+# this overlay replaces exactly the PSRAM bus mode from the T-Deck production
+# defaults. Everything else (16 MB flash, USB-Serial-JTAG console, custom
+# partition table, task stacks, watchdogs, reproducible build) still comes from
+# `sdkconfig.defaults`.
+#
+# Why this is required
+# --------------------
+# The owner's probe measured this unit as an ESP32-S3 with an R2 memory part:
+# `Found 2MB PSRAM device`. An R2 is QUAD PSRAM; the repo default is the
+# T-Deck's `CONFIG_SPIRAM_MODE_OCT=y`. Compiling the octal mode into an R2 image
+# does not merely under-report memory — it drives GPIO33-37 as an octal bus,
+# which are the panel's MOSI (GPIO33) and other peripherals on this board. The
+# firmware also asserts the initialised PSRAM size against the board profile at
+# boot (`board_pins::psram_matches_profile`), and refuses to run the UI on a
+# mismatch.
+#
+# Kconfig treats the `SPIRAM_MODE_*` choices as one radio group, so the octal
+# symbol is explicitly unset rather than merely overridden.
+CONFIG_SPIRAM_MODE_QUAD=y
+# CONFIG_SPIRAM_MODE_OCT is not set

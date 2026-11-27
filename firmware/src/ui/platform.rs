@@ -44,7 +44,7 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{PhysicalPosition, PhysicalSize};
 
-use crate::ui::display::{TDeckDisplay, DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use crate::ui::display::{BoardDisplay, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
 // Build-time generated combined bitmap font: ASCII + UI symbols + 40 curated emoji.
 // `gen_emoji_font.c` (compiled in build.rs) rasterises DejaVu Sans (Latin) and
@@ -181,7 +181,7 @@ impl TDeckWindowAdapter {
     /// degrade-not-panic shape every other hardware/resource path in this
     /// module already follows (display/touch/keyboard probe failures all
     /// log-and-continue rather than panic).
-    pub fn render_if_needed(&self, display: &mut TDeckDisplay<'_>) -> anyhow::Result<()> {
+    pub fn render_if_needed(&self, display: &mut BoardDisplay<'_>) -> anyhow::Result<()> {
         if i_slint_core::window::WindowInner::from_pub(self.window.window())
             .try_component()
             .is_none()
@@ -299,7 +299,7 @@ impl TDeckWindowAdapter {
 
 /// Adapter that feeds Slint's `render_by_line` output into the T-Deck display.
 struct TDeckLineRenderer<'a, 'd> {
-    display: &'a mut TDeckDisplay<'d>,
+    display: &'a mut BoardDisplay<'d>,
 }
 
 impl<'a, 'd> LineBufferProvider for TDeckLineRenderer<'a, 'd> {

@@ -55,7 +55,7 @@
 //!   until C2's drop-and-count policy kicks in, and no command is ever
 //!   produced. This is the direct descendant of the pre-split
 //!   `(Err(e), _) | (_, Err(e)) => { ...; None }` match arms.
-//! - Display bring-up (`TDeckDisplay::new`), the GT911 touch probe
+//! - Display bring-up (`BoardDisplay::new`), the GT911 touch probe
 //!   (`TouchDriver::new`), and `UiRuntime::new()` itself run INSIDE the
 //!   spawned thread and can still fail there (real hardware can be present
 //!   at the I2C/SPI-registration level yet fail to answer its own bring-up
@@ -102,7 +102,7 @@ use esp_idf_hal::spi::{SpiDeviceDriver, SpiDriver};
 use esp_idf_hal::sys::EspError;
 use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
 
-use crate::ui::display::TDeckDisplay;
+use crate::ui::display::BoardDisplay;
 use crate::ui::keyboard::KeyboardDriver;
 use crate::ui::touch::TouchDriver;
 use crate::ui::trackball::TrackballDriver;
@@ -133,7 +133,15 @@ use crate::ui::{BuzzerDriver, UiCommand, UiEvent, UiRuntime};
 /// down. This constant stays the single source of truth for the awake
 /// value; `next_tick_period_ms` takes it as a parameter rather than
 /// duplicating it in `firmware_core::ui::idle_tick`.
+#[cfg(not(feature = "board-heltec-v4"))]
 const UI_TICK_MS: u64 = 16;
+/// Heltec V4: the CHSC6x has no ready/clear handshake and upstream polls it
+/// every 8 ms, so the awake UI tick is 8 ms too — `UiRuntime::step()` is where
+/// `Chsc6xTouchDriver::poll_event` runs. The render path still applies
+/// `UiRuntime::RENDER_MIN_INTERVAL_MS` (16 ms), so this doubles input sampling
+/// without doubling SPI frame flushes.
+#[cfg(feature = "board-heltec-v4")]
+const UI_TICK_MS: u64 = 8;
 
 /// D3: dispatcher → UI event queue capacity. Steady-state production is
 /// ≲2 events per dispatcher iteration; this is a safety valve, not a design
@@ -320,7 +328,7 @@ fn ui_task_main<C>(
     // software-serialised (one transaction at a time), same as pre-split.
     let i2c_bus: crate::ui::touch::I2cBus<'static> = Rc::new(RefCell::new(i2c1));
 
-    let display = match TDeckDisplay::new(lcd_spi, dc, rst, backlight_channel, backlight_timer, backlight_pin) {
+    let display = match BoardDisplay::new(lcd_spi, dc, rst, backlight_channel, backlight_timer, backlight_pin) {
         Ok(d) => d,
         Err(e) => {
             log::error!("display init failed: {:?} — running headless", e);
@@ -338,6 +346,10 @@ fn ui_task_main<C>(
 
     // Probe the physical QWERTY keyboard co-processor (0x55) on the same
     // bus. Absence is non-fatal: the UI degrades to touch-only.
+    //
+    // The Heltec V4 touch kit has no keyboard co-processor, so that build
+    // reports `None` directly instead of probing an address that cannot answer.
+    #[cfg(not(feature = "board-heltec-v4"))]
     let keyboard = match KeyboardDriver::new(i2c_bus.clone()) {
         Ok(kb) => Some(kb),
         Err(e) => {
@@ -348,13 +360,21 @@ fn ui_task_main<C>(
             None
         }
     };
+    #[cfg(feature = "board-heltec-v4")]
+    let keyboard: Option<KeyboardDriver<'static>> = None;
 
     let mut ui = match UiRuntime::new(
         display, touch, keyboard, buzzer, trackball, provisioned, pubkey_hex, self_name, cmd_tx,
     ) {
         Ok(runtime) => {
+            #[cfg(not(feature = "board-heltec-v4"))]
             log::info!(
                 "touch UI runtime initialised — {}×240 ST7789 + GT911",
+                crate::ui::display::DISPLAY_WIDTH,
+            );
+            #[cfg(feature = "board-heltec-v4")]
+            log::info!(
+                "touch UI runtime initialised — {}×240 ST7789 (SPI3, ColorInversion::Normal) + CHSC6x",
                 crate::ui::display::DISPLAY_WIDTH,
             );
             runtime

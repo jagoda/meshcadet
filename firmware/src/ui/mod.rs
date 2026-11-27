@@ -97,7 +97,7 @@ pub mod theme;
 
 use notification::{NotifDispatcher, NotifEvent, ToneBurst};
 
-use display::TDeckDisplay;
+use display::BoardDisplay;
 use touch::TouchDriver;
 use keyboard::KeyboardDriver;
 use platform::TDeckWindowAdapter;
@@ -743,7 +743,7 @@ impl ActiveScreen {
 /// Owns the display, touch driver, Slint window adapter, active screen
 /// component, and notification dispatcher.
 pub struct UiRuntime<'d> {
-    display: TDeckDisplay<'d>,
+    display: BoardDisplay<'d>,
     touch: TouchDriver<'d>,
     /// Physical QWERTY keyboard co-processor driver.  `None` when the
     /// co-processor did not ACK at boot (UI degrades to touch-only).
@@ -1046,7 +1046,7 @@ pub struct UiRuntime<'d> {
     /// over the keyboard backlight state.
     kb_backlight_on: bool,
     /// Last backlight brightness percentage actually written to the LEDC
-    /// channel via `TDeckDisplay::set_brightness` — the arbiter
+    /// channel via `BoardDisplay::set_brightness` — the arbiter
     /// `sync_backlight_brightness` compares `RuntimeSettings.
     /// backlight_brightness` against this and writes only on a change,
     /// same write-only-on-change discipline as `kb_backlight_on` above.
@@ -1338,7 +1338,7 @@ impl<'d> UiRuntime<'d> {
     /// `pubkey_hex`: this device's public key in hex (shown on unprovisioned screen).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        display: TDeckDisplay<'d>,
+        display: BoardDisplay<'d>,
         touch: TouchDriver<'d>,
         mut keyboard: Option<KeyboardDriver<'d>>,
         buzzer: Option<BuzzerDriver<'d>>,
@@ -1450,7 +1450,7 @@ impl<'d> UiRuntime<'d> {
         // Keyboard backlight follows the display backlight 1:1, including at
         // boot. The display
         // already boots with its own backlight on full duty
-        // (`TDeckDisplay::new`) and `screen_asleep` starts `false` below, so
+        // (`BoardDisplay::new`) and `screen_asleep` starts `false` below, so
         // light the keyboard here too — otherwise it would stay dark until
         // the first sleep→wake cycle. `None` on touch-only boards.
         if let Some(kb) = keyboard.as_mut() {
@@ -1517,7 +1517,7 @@ impl<'d> UiRuntime<'d> {
             // so the arbiter's first `step()` call is a no-op rather than a
             // redundant re-write of the same state.
             kb_backlight_on: true,
-            // Matches the boot-time `TDeckDisplay::new` write (full duty),
+            // Matches the boot-time `BoardDisplay::new` write (full duty),
             // so the arbiter's first `step()` call only writes a non-default
             // NVS-loaded value instead of redundantly re-writing 100 — same
             // convention as `kb_backlight_on` just above.
@@ -2772,7 +2772,7 @@ impl<'d> UiRuntime<'d> {
         // meshcadet-power-optimization Phase 5: `render_gate` skips this
         // WHOLE section — not merely the throttle above it — while
         // `screen_asleep`. The ST7789 is fully powered down (`SLPIN` +
-        // `DISPOFF`, `TDeckDisplay::sleep`) for that entire window, so a
+        // `DISPOFF`, `BoardDisplay::sleep`) for that entire window, so a
         // flush has nowhere observable to land; it would be pure wasted
         // SPI-bus/CPU time on a panel nobody can see. `wake_screen`'s
         // forced full repaint (`window.request_redraw()`, gated by
@@ -3945,7 +3945,7 @@ impl<'d> UiRuntime<'d> {
     /// on the sleep→wake transition itself: `wake_screen` only flipped
     /// `screen_asleep` and stopped the blink loop — it never re-synced the
     /// two Slint models with `self`'s state. On a backlight-only sleep (see
-    /// `TDeckDisplay::set_backlight`'s doc) that gap is normally invisible,
+    /// `BoardDisplay::set_backlight`'s doc) that gap is normally invisible,
     /// since the live-update paths above already keep the on-screen model
     /// current while the panel is dark. Calling this once, unconditionally,
     /// from `wake_screen` removes any dependency on that being true — the
@@ -4382,7 +4382,7 @@ impl<'d> UiRuntime<'d> {
     ///
     /// Applies the CONFIGURED brightness (`RuntimeSettings.
     /// backlight_brightness`, meshcadet-power-optimization Phase 4), not a
-    /// hardcoded full duty — `TDeckDisplay::set_backlight`'s caller-facing
+    /// hardcoded full duty — `BoardDisplay::set_backlight`'s caller-facing
     /// on/off contract is preserved everywhere else, but the screen's own
     /// wake transition is the one call site that must honor the user's
     /// brightness setting, and unconditionally re-asserts it here (rather
@@ -4393,7 +4393,7 @@ impl<'d> UiRuntime<'d> {
     /// warning, and `sync_backlight_brightness` (later this same `step()`)
     /// needs the flag clear to arbitrate the real configured brightness.
     ///
-    /// meshcadet-power-optimization Phase 5: `TDeckDisplay::wake` (`SLPOUT` +
+    /// meshcadet-power-optimization Phase 5: `BoardDisplay::wake` (`SLPOUT` +
     /// the controller's documented 120ms settling delay, then `DISPON`) runs
     /// FIRST, before the backlight comes back on, so nothing is ever
     /// visibly lit before the controller itself is actually awake.
@@ -4426,7 +4426,7 @@ impl<'d> UiRuntime<'d> {
     /// sleep, and mark the screen asleep.
     ///
     /// **CORRECTED (meshcadet-power-optimization Phase 5):** sleep depth is
-    /// no longer backlight-only. `TDeckDisplay::sleep` issues `DISPOFF` then
+    /// no longer backlight-only. `BoardDisplay::sleep` issues `DISPOFF` then
     /// `SLPIN` — the ST7789's own analog/digital circuitry powers down, not
     /// just the LEDC backlight PWM. The panel's GRAM contents are therefore
     /// no longer guaranteed correct the instant the backlight comes back on:

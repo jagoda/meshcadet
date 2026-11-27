@@ -70,6 +70,9 @@ use esp_idf_hal::{
     spi::{SpiDeviceDriver, SpiDriver},
     task::notification::Notification,
 };
+use firmware_core::board::TcxoVoltage;
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::board::{checked_radio_dbm, FemKind, FemMode, RadioClampError};
 use firmware_core::radio_wait::{Dio1Wait, Dio1WaitKind, Dio1WaitOutcome};
 
 // ── Pin assignments ───────────────────────────────────────────────────────────
@@ -141,6 +144,10 @@ pub const SYNC_WORD_LO: u8 = 0x24;
 /// PA config for +22 dBm on SX1262 HP PA path.
 pub const PA_DUTY_CYCLE: u8 = 0x04;
 pub const PA_HP_MAX: u8 = 0x07;
+/// SX1262 TX power programmed at init, in dBm. `TX_POWER` below is the same
+/// level as the register code (0x16 = 22).
+#[cfg(feature = "board-heltec-v4")]
+pub const TX_POWER_DBM: u8 = 22;
 /// TX power: +22 dBm (SX1262 raw value = 0x16).
 pub const TX_POWER: u8 = 0x16;
 /// Ramp time: 200 µs (code 0x04).
@@ -209,7 +216,18 @@ const STDBY_XOSC: u8 = 0x01;
 /// SetDIO3AsTcxoCtrl tcxoVoltage code (DS Table 13-35): 0x00 = 1.6 V.
 /// The T-Deck Plus SX1262 reference is a DIO3-powered TCXO; the LilyGo UnitTest
 /// relies on RadioLib `begin()`'s default `tcxoVoltage` of 1.6 V.
-const TCXO_CTRL_1_6V: u8 = 0x00;
+pub const TCXO_CTRL_1_6V: u8 = 0x00;
+/// SetDIO3AsTcxoCtrl code 0x02 = 1.8 V. The Heltec V4 (V4.3) TCXO is 1.8 V
+/// (owner-measured, and corroborated by upstream Heltec/ESPHome board notes).
+pub const TCXO_CTRL_1_8V: u8 = 0x02;
+
+/// Map the board's declared TCXO supply to the radio's control byte.
+pub const fn tcxo_ctrl_byte(voltage: TcxoVoltage) -> u8 {
+    match voltage {
+        TcxoVoltage::V1_6 => TCXO_CTRL_1_6V,
+        TcxoVoltage::V1_8 => TCXO_CTRL_1_8V,
+    }
+}
 
 /// TCXO startup timeout in 15.625 µs steps. 5000 µs / 15.625 µs = 320 = 0x000140,
 /// matching RadioLib SX126x::setTCXO's default 5000 µs delay.
@@ -528,6 +546,25 @@ fn tx_timeout_steps(airtime_ms: u32) -> u32 {
 
 // ── Radio struct ──────────────────────────────────────────────────────────────
 
+/// What the radio is allowed to do on TX for this build.
+///
+/// This is deliberately a two-variant permission, not a runtime board lookup:
+/// the damaging decision (whether an external FEM PA path may be keyed) is a
+/// compile-time board fact. The T-Deck has no FEM, so `Direct` preserves its
+/// existing behaviour byte-for-byte. The Heltec build carries the FEM kind and
+/// mode into [`checked_radio_dbm`], which refuses TX entirely while the mode is
+/// [`FemMode::Disabled`] — see `Radio::transmit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxPath {
+    /// No external FEM: the SX1262's own PA is the whole TX path.
+    Direct,
+    /// External FEM fitted; every TX must pass the board model's clamp.
+    /// Heltec builds only — the T-Deck has no FEM, so the default build does
+    /// not even carry the variant.
+    #[cfg(feature = "board-heltec-v4")]
+    Fem { kind: FemKind, mode: FemMode },
+}
+
 /// SX1262 radio driver.
 pub struct Radio<'d> {
     spi: SpiDeviceDriver<'d, &'d SpiDriver<'d>>,
@@ -539,8 +576,13 @@ pub struct Radio<'d> {
     /// every read site is `#[cfg]`-gated the same way, so this field does not
     /// exist at all in a non-diagnostics build (no idle GPIO claimed in
     /// production).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
     probe: PinDriver<'d, Output>,
+    /// TX permission for this board build — checked before any TX SPI
+    /// transaction. See [`TxPath`].
+    tx_path: TxPath,
+    /// SX1262 reference-oscillator supply from the board profile.
+    tcxo_voltage: TcxoVoltage,
     /// `true` while the radio is armed in continuous RX (SetRx 0xFFFFFF).
     /// `transmit` and `channel_activity_detection` clear it because they take
     /// the radio out of RX; `ensure_continuous_rx` re-arms only when it is clear,
@@ -565,7 +607,9 @@ impl<'d> Radio<'d> {
         rst: PinDriver<'d, Output>,
         busy: PinDriver<'d, Input>,
         dio1: PinDriver<'d, Input>,
-        #[cfg(feature = "diagnostics")] probe: PinDriver<'d, Output>,
+        tx_path: TxPath,
+        tcxo_voltage: TcxoVoltage,
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))] probe: PinDriver<'d, Output>,
         apb_lock: crate::pm::ApbFreqMaxLock,
     ) -> Result<Self, RadioError> {
         let dio1 = GpioDio1Wait::new(dio1)?;
@@ -574,7 +618,9 @@ impl<'d> Radio<'d> {
             rst,
             busy,
             dio1,
-            #[cfg(feature = "diagnostics")]
+            tx_path,
+            tcxo_voltage,
+            #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
             probe,
             in_continuous_rx: false,
             apb_lock,
@@ -600,6 +646,17 @@ impl<'d> Radio<'d> {
     /// radio is actively returned to standby before [`RadioError::TxTimeout`]
     /// is returned — see `abort_tx`.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<u32, RadioError> {
+        // TX permission is checked BEFORE any SPI transaction (and therefore
+        // before SetTx / PA keying). `FemMode::Disabled` refuses even 0 dBm;
+        // an unknown FEM resolves to Disabled inside `checked_radio_dbm`. The
+        // T-Deck's `Direct` path is unchanged.
+        match self.tx_path {
+            TxPath::Direct => {}
+            #[cfg(feature = "board-heltec-v4")]
+            TxPath::Fem { kind, mode } => {
+                checked_radio_dbm(TX_POWER_DBM, kind, mode).map_err(RadioError::TxRefused)?;
+            }
+        }
         let n = frame.len().min(255) as u8;
         let airtime = crate::dispatcher::lora_airtime_ms(n as usize);
 
@@ -853,7 +910,7 @@ impl<'d> Radio<'d> {
         //    timeout in 15.625 µs steps (DS Table 13-35).
         self.write_cmd(&[
             CMD_SET_DIO3_AS_TCXO_CTRL,
-            TCXO_CTRL_1_6V,
+            tcxo_ctrl_byte(self.tcxo_voltage),
             ((TCXO_TIMEOUT_STEPS >> 16) & 0xFF) as u8,
             ((TCXO_TIMEOUT_STEPS >> 8) & 0xFF) as u8,
             (TCXO_TIMEOUT_STEPS & 0xFF) as u8,
@@ -1039,7 +1096,7 @@ impl<'d> Radio<'d> {
         // the transaction returns; a probe-pin error is swallowed (`let _ =`)
         // so a diagnostics-only instrumentation fault can never fail a real SPI
         // transfer. Cost argued in `docs/perf/ui-perf-baseline.md` §9.1 (D9).
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_high();
         // `ESP_PM_APB_FREQ_MAX` bracket (meshcadet-power-optimization
         // Phase 7, `crate::pm`) — SPI2's clock is APB-derived (constraint
@@ -1048,21 +1105,21 @@ impl<'d> Radio<'d> {
         self.apb_lock.acquire();
         let result = self.spi.write(&buf[..n]).map_err(|_| RadioError::Spi);
         self.apb_lock.release();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_low();
         result
     }
 
     fn spi_transfer(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
         // Same D9/D11 probe bracket as `write_cmd` — see that fn's comment.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_high();
         // Same `ESP_PM_APB_FREQ_MAX` bracket as `write_cmd` — see that fn's
         // comment.
         self.apb_lock.acquire();
         let result = self.spi.transfer_in_place(buf).map_err(|_| RadioError::Spi);
         self.apb_lock.release();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_low();
         result
     }
@@ -1118,11 +1175,19 @@ pub enum RadioError {
     TxTimeout,
     CadTimeout,
     CrcError,
+    /// TX refused by the board model before any SPI transaction — the FEM is
+    /// disabled, unknown, or the requested power exceeds its clamp.
+    #[cfg(feature = "board-heltec-v4")]
+    TxRefused(RadioClampError),
 }
 
 impl core::fmt::Display for RadioError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?}", self)
+        match self {
+            #[cfg(feature = "board-heltec-v4")]
+            Self::TxRefused(error) => write!(f, "TX refused: {error}"),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 

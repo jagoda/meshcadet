@@ -70,6 +70,13 @@ diagnostics = ["firmware-core/diagnostics"]
 # warning saying the PSRAM result is then meaningless:
 #   firmware/scripts/build-heltec-probe.sh
 heltec-probe = ["firmware-core/heltec-probe"]
+# ── Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit board target (ADR-0016 slice d) ─
+# Non-default: the T-Deck Plus remains the default target. This feature only
+# changes the single `board_pins::BOARD` selection (plus the measured FEM/panel
+# facts that go with it); it does NOT enable TX, calibration or any slice (d3)
+# power path. Build with the quad-PSRAM sdkconfig overlay:
+#   firmware/scripts/build-heltec-v4.sh
+board-heltec-v4 = []
 
 [dependencies]
 # Shared wire protocol (no_std-compatible; also builds on the esp target)
