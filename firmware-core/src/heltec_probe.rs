@@ -434,7 +434,7 @@ pub fn format_fem_unread(reason: &str) -> String {
     push_line(
         &mut out,
         &format!(
-            "fem note=\"GPIO2 read failed: {}\"; treat as Unknown",
+            "fem note=\"GPIO2 read failed: {} — treat as Unknown\"",
             one_line(reason)
         ),
     );
