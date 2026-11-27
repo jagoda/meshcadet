@@ -76,6 +76,16 @@
 //! selection is a **hardware-verified constant**, never derived) and
 //! [`Chsc6xTransform`] for the mapping itself.
 //!
+//! ### The transform runs in exactly ONE stage
+//!
+//! [`Chsc6xTransform`] maps raw coordinates to logical ones in *this* driver,
+//! which is why the UI's dispatch stage must not map them again. Whether the
+//! driver or the dispatch stage owns the mapping is a **board fact** —
+//! [`TouchTransformStage`] names the two possible owners and
+//! `BoardVariant::touch_transform_stage` picks one per board. Applying it at
+//! both stages is not a no-op: the mappings compose into a net rotation (see
+//! that enum's doc).
+//!
 //! ## Bring-up diagnostic and acceptance criterion
 //!
 //! Log one [`Chsc6xReport`] per poll (its [`fmt::Display`] prints the point
@@ -974,6 +984,130 @@ pub fn to_screen(raw: (u16, u16), native: (u16, u16), rotation: Chsc6xRotation) 
     Chsc6xTransform::new(rotation, native).to_screen(raw)
 }
 
+// ─── dispatch-stage policy: the transform runs exactly ONCE ────────────────
+
+/// The T-Deck Plus GT911's native (portrait) extent — `raw_x ∈ [0, 239]`,
+/// `raw_y ∈ [0, 319]`.
+///
+/// Deliberately its own constant rather than a reuse of
+/// [`CHSC6X_NATIVE_EXTENT`]: the two panels are different controllers on
+/// different boards that happen to share a portrait extent today, and the
+/// platform-stage formula must not silently follow the CHSC6x panel if that
+/// panel is ever re-measured. Pinned equal by
+/// `gt911_and_chsc6x_native_extents_agree_today`.
+pub const GT911_NATIVE_EXTENT: (u16, u16) = (240, 320);
+
+/// **Which stage of the touch pipeline applies the board's raw→logical
+/// coordinate transform.**
+///
+/// There are two stages that could, and exactly one of them must:
+///
+/// | Stage | What the point is when it reaches the stage | Who transforms |
+/// |-------|--------------------------------------------|----------------|
+/// | [`TouchTransformStage::Driver`] | the controller's raw frame | the touch driver, before the `TouchEvent` exists |
+/// | [`TouchTransformStage::Platform`] | the `TouchEvent` point, still raw native portrait | the UI dispatch stage (`firmware/src/ui/platform.rs::dispatch_touch`) |
+///
+/// # Why this is a named board fact and not a `cfg` at the call site
+///
+/// The split is historical as well as architectural, and both halves are
+/// deliberate:
+///
+/// - The **T-Deck Plus**'s GT911 reports native portrait coordinates, so its
+///   UI dispatch stage has applied the transform since the first UI commit,
+///   verified on hardware. That path is preserved byte for byte (see
+///   [`TouchTransformStage::to_logical`]'s `Platform` arm); unifying it with
+///   the driver stage would change a hardware-verified path to fix a bug it
+///   does not have.
+/// - The **Heltec V4 TFT kit**'s CHSC6x driver applies the board's
+///   [`Chsc6xTransform`] itself (`firmware/src/ui/touch.rs`), so its
+///   `TouchEvent` already carries logical screen coordinates and the dispatch
+///   stage must only clamp.
+///
+/// A new board has to state which stage transforms, and has to state it once:
+/// [`BoardVariant::touch_transform_stage`](crate::board::BoardVariant::touch_transform_stage)
+/// is the only place that binds this enum to a board.
+///
+/// # Applying it at both stages is a BUG (this is what happened on the Heltec)
+///
+/// Composing the two stages is not a no-op and not a transpose: with
+/// [`CHSC6X_UI_ROTATION`] (`Deg270`) selected, a raw point `(px, py)` that the
+/// driver has already mapped to `(py, 239 − px)` is mapped *again* into
+/// `(239 − px, 239 − py)` — a net rotation of the frame, which also collapses
+/// the X axis to `0..=239` on a 320-pixel-wide surface. On hardware that looks
+/// like "taps land 90° clockwise of the visual target".
+/// `heltec_path_is_identity_not_the_composed_double_transform` is the
+/// regression test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchTransformStage {
+    /// The driver already applied the board's transform; the dispatch stage
+    /// passes the point through, clamped to the logical frame.
+    Driver,
+    /// The driver reports raw native portrait coordinates; the dispatch stage
+    /// applies the board's transform (the legacy T-Deck GT911 path).
+    Platform,
+}
+
+impl TouchTransformStage {
+    /// Map one `TouchEvent` point — as the driver handed it over — to the
+    /// logical coordinate the UI dispatches.
+    ///
+    /// `point` is raw native portrait `(x, y)` for [`Self::Platform`] and
+    /// already-logical `(x, y)` for [`Self::Driver`]; `logical` is the UI's
+    /// logical frame extent (`(320, 240)` on both shipped panels).
+    ///
+    /// # `Platform` — the T-Deck's GT911 mapping, unchanged
+    ///
+    /// ```text
+    ///   lx = py                          [portrait Y → landscape X]
+    ///   ly = (GT911_NATIVE_EXTENT.0 − 1) − px   [portrait X → landscape Y, reversed]
+    /// ```
+    ///
+    /// This is the expression `dispatch_touch` has always used (a `Deg90`
+    /// display rotation over a native portrait panel), extracted verbatim, not
+    /// re-derived. It is the same mapping as [`Chsc6xRotation::Deg270`]'s
+    /// formula, but it is deliberately *not* delegated to
+    /// [`Chsc6xTransform::to_screen`]: that also clamps, and this arm must
+    /// stay byte-identical to the pre-extraction code, which passed an
+    /// out-of-frame `lx` through unchanged (`ly` is bounded by
+    /// `saturating_sub` either way).
+    ///
+    /// # `Driver` — pass through, clamped
+    ///
+    /// The driver's transform already produced logical coordinates, so this
+    /// arm is the identity for in-frame points and pins an out-of-frame one to
+    /// the nearest edge. It clamps rather than wraps: a wrapped coordinate is
+    /// a *plausible* one (a tap on the opposite edge), and a glitched 12-bit
+    /// sample must never reach the UI as a valid-looking tap — see
+    /// [`Chsc6xTransform::to_screen`]'s "Edge clamp" section.
+    pub const fn to_logical(self, point: (u16, u16), logical: (u16, u16)) -> (i32, i32) {
+        match self {
+            Self::Driver => (
+                clamp_axis(point.0, logical.0),
+                clamp_axis(point.1, logical.1),
+            ),
+            Self::Platform => (
+                point.1 as i32,
+                (GT911_NATIVE_EXTENT.0.saturating_sub(1)).saturating_sub(point.0) as i32,
+            ),
+        }
+    }
+}
+
+/// `value` clamped to `0..=extent − 1` as an `i32` (a `u16` is never
+/// negative, so only the upper bound is needed).
+///
+/// Hand-rolled rather than `i32::clamp` because that is not `const`, and this
+/// is the exact bound [`TouchTransformStage::to_logical`] needs.
+const fn clamp_axis(value: u16, extent: u16) -> i32 {
+    let max = extent.saturating_sub(1) as i32;
+    let value = value as i32;
+    if value > max {
+        max
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,6 +1842,268 @@ mod tests {
                 let _ = t.to_screen((u16::MAX, u16::MAX));
                 let _ = t.from_screen((0, 0));
                 let _ = t.from_screen((i32::MAX, i32::MIN));
+            }
+        }
+    }
+
+    // ── dispatch-stage policy: the transform runs exactly once ──────────
+
+    #[test]
+    fn gt911_and_chsc6x_native_extents_agree_today() {
+        // Two independent constants on purpose (see `GT911_NATIVE_EXTENT`);
+        // they agree today, and that agreement is a fact worth asserting so a
+        // re-measurement of one panel is a visible test change, not a silent
+        // cross-panel assumption.
+        assert_eq!(GT911_NATIVE_EXTENT, CHSC6X_NATIVE_EXTENT);
+    }
+
+    #[test]
+    fn platform_stage_matches_the_documented_t_deck_corners() {
+        // The 4-corner expectations from `dispatch_touch`'s doc comment,
+        // verbatim: landscape corner ← GT911 raw native portrait point.
+        let stage = TouchTransformStage::Platform;
+        for (raw, logical, corner) in [
+            ((239u16, 0u16), (0i32, 0i32), "landscape top-left"),
+            ((239, 319), (319, 0), "landscape top-right"),
+            ((0, 0), (0, 239), "landscape bottom-left"),
+            ((0, 319), (319, 239), "landscape bottom-right"),
+        ] {
+            assert_eq!(
+                stage.to_logical(raw, UI_SCREEN_EXTENT),
+                logical,
+                "{} ← raw {:?}",
+                corner,
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn platform_stage_is_byte_identical_to_the_pre_extraction_dispatch_expression() {
+        // The exact two lines `firmware/src/ui/platform.rs::dispatch_touch`
+        // computed before the mapping moved here. Anything other than `==`
+        // means the T-Deck's hardware-verified tap mapping changed.
+        const GT911_NATIVE_WIDTH: u16 = 240; // the const that old code declared
+        let legacy = |raw: (u16, u16)| {
+            let lx = raw.1 as i32;
+            let ly = (GT911_NATIVE_WIDTH - 1).saturating_sub(raw.0) as i32;
+            (lx, ly)
+        };
+        let stage = TouchTransformStage::Platform;
+        for raw in [
+            (0u16, 0u16),
+            (239, 0),
+            (0, 319),
+            (239, 319),
+            (1, 2),
+            (238, 318),
+            (120, 160),
+            // Out-of-frame raw values: the legacy code did NOT clamp `lx`,
+            // and this arm must not start doing so.
+            (240, 0),
+            (0, 320),
+            (4000, 4000),
+            (u16::MAX, u16::MAX),
+        ] {
+            assert_eq!(
+                stage.to_logical(raw, UI_SCREEN_EXTENT),
+                legacy(raw),
+                "raw {:?}",
+                raw
+            );
+        }
+
+        // Exhaustive over the whole native portrait grid: every point the
+        // GT911 can actually report maps exactly as the pre-extraction code
+        // did, not just the sampled ones above.
+        for x in 0..GT911_NATIVE_EXTENT.0 {
+            for y in 0..GT911_NATIVE_EXTENT.1 {
+                assert_eq!(
+                    stage.to_logical((x, y), UI_SCREEN_EXTENT),
+                    legacy((x, y)),
+                    "raw ({}, {})",
+                    x,
+                    y
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn platform_stage_agrees_with_the_deg270_chsc6x_formula_inside_the_frame() {
+        // Both shipped panels are native portrait 240×320 under a 320×240
+        // logical frame, and the T-Deck's mapping is the Deg270 formula —
+        // which is why `CHSC6X_UI_ROTATION` was chosen to match it
+        // (`deg90_display_selects_the_deg270_formula`). They differ ONLY
+        // outside the frame: `to_screen` clamps, the platform arm keeps the
+        // legacy pass-through (pinned by the test above).
+        let t = Chsc6xTransform::default();
+        for raw in [
+            (0u16, 0u16),
+            (239, 0),
+            (0, 319),
+            (239, 319),
+            (17, 250),
+            (120, 160),
+        ] {
+            assert_eq!(
+                TouchTransformStage::Platform.to_logical(raw, UI_SCREEN_EXTENT),
+                t.to_screen(raw),
+                "raw {:?}",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn driver_stage_is_the_identity_for_points_already_in_screen_space() {
+        let stage = TouchTransformStage::Driver;
+        for point in [
+            (0u16, 0u16),
+            (319, 239),
+            (0, 239),
+            (319, 0),
+            (120, 160),
+            (160, 119),
+        ] {
+            assert_eq!(
+                stage.to_logical(point, UI_SCREEN_EXTENT),
+                (point.0 as i32, point.1 as i32),
+                "point {:?} must pass through unchanged",
+                point
+            );
+        }
+    }
+
+    #[test]
+    fn driver_stage_clamps_out_of_range_points_instead_of_wrapping() {
+        let stage = TouchTransformStage::Driver;
+        for (point, expected) in [
+            ((0u16, 0u16), (0, 0)),
+            ((319, 239), (319, 239)),
+            ((320, 0), (319, 0)),
+            ((0, 240), (0, 239)),
+            ((320, 240), (319, 239)),
+            ((4095, 4095), (319, 239)),
+            ((u16::MAX, u16::MAX), (319, 239)),
+        ] {
+            assert_eq!(
+                stage.to_logical(point, UI_SCREEN_EXTENT),
+                expected,
+                "point {:?}",
+                point
+            );
+        }
+        // A wrap would land on the opposite edge and look like a real tap
+        // there — the failure mode clamping exists to prevent.
+        for point in [(320u16, 0u16), (0, 240), (u16::MAX, u16::MAX)] {
+            assert_ne!(
+                stage.to_logical(point, UI_SCREEN_EXTENT),
+                (0, 0),
+                "point {:?} must clamp, not wrap",
+                point
+            );
+        }
+    }
+
+    #[test]
+    fn heltec_path_is_identity_not_the_composed_double_transform() {
+        // THE REGRESSION TEST for the double transform. On the Heltec the
+        // `TouchEvent` point is already `Chsc6xTransform` output, so the
+        // dispatch stage must pass it through. Running the platform stage on
+        // top of it — what the bug did — composes the two mappings into
+        // `(239 − px, 239 − py)`, a net rotation of the frame (and an X-range
+        // collapse to 0..=239 on a 320-px surface).
+        let driver = Chsc6xTransform::default(); // = CHSC6X_UI_ROTATION (Deg270)
+        let stage = TouchTransformStage::Driver;
+        for raw in [
+            (0u16, 0u16),
+            (239, 0),
+            (0, 319),
+            (239, 319),
+            (120, 160),
+            (37, 254),
+        ] {
+            let transformed = driver.to_screen(raw);
+            let point = (transformed.0 as u16, transformed.1 as u16);
+
+            let dispatched = stage.to_logical(point, UI_SCREEN_EXTENT);
+            assert_eq!(
+                dispatched, transformed,
+                "raw {:?}: the driver's logical {:?} must reach Slint unchanged",
+                raw, transformed
+            );
+
+            let doubled = TouchTransformStage::Platform.to_logical(point, UI_SCREEN_EXTENT);
+            assert_ne!(
+                doubled, dispatched,
+                "raw {:?}: the composed double transform must never be the Heltec path",
+                raw
+            );
+
+            // ... and the composition really is the documented net rotation,
+            // so a future re-introduction of a second transform fails here
+            // with the bug's own signature rather than a bare inequality.
+            assert_eq!(
+                doubled,
+                (
+                    GT911_NATIVE_EXTENT
+                        .0
+                        .saturating_sub(1)
+                        .saturating_sub(raw.0) as i32,
+                    GT911_NATIVE_EXTENT
+                        .0
+                        .saturating_sub(1)
+                        .saturating_sub(raw.1) as i32,
+                ),
+                "raw {:?}: double transform must be (239 − px, 239 − py)",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn the_board_selects_the_stage_and_never_both() {
+        use crate::board::{BoardId, BoardVariant, MemoryVariant, PanelVariant};
+
+        // Every reachable board variant answers, and the answer follows the
+        // board id: a board states ONE stage, there is no "both" value.
+        for &variant in crate::board::ALL_BOARD_VARIANTS {
+            let stage = variant.touch_transform_stage();
+            match variant.board_id() {
+                BoardId::TDeckPlus => assert_eq!(stage, TouchTransformStage::Platform),
+                BoardId::HeltecV4 => assert_eq!(stage, TouchTransformStage::Driver),
+            }
+        }
+
+        // The T-Deck's answer is the GT911 transform its dispatch stage has
+        // always applied; the measured Heltec R2 TFT kit's is the CHSC6x
+        // driver's already-applied transform.
+        assert_eq!(
+            BoardVariant::TDeckPlus.touch_transform_stage(),
+            TouchTransformStage::Platform
+        );
+        assert_eq!(
+            BoardVariant::HeltecV4 {
+                memory: MemoryVariant::R2,
+                panel: PanelVariant::TftKit,
+            }
+            .touch_transform_stage(),
+            TouchTransformStage::Driver
+        );
+    }
+
+    #[test]
+    fn each_stage_is_a_total_function_on_its_whole_input_domain() {
+        // Neither stage may panic on any input — including a degenerate
+        // logical extent — whichever one a board selects. (The platform
+        // arm's pass-through of an out-of-frame `lx` is pinned separately, on
+        // purpose; it is not a clamp.)
+        for stage in [TouchTransformStage::Driver, TouchTransformStage::Platform] {
+            for logical in [UI_SCREEN_EXTENT, (1, 1), (0, 0)] {
+                for point in [(0u16, 0u16), (239, 319), (319, 239), (u16::MAX, u16::MAX)] {
+                    let _ = stage.to_logical(point, logical);
+                }
             }
         }
     }
