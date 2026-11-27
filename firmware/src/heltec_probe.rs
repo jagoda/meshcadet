@@ -43,6 +43,19 @@
 //! The run ends with `probe: done` and then idles forever — it never reboots,
 //! so the log stays on the owner's terminal.
 //!
+//! # Rotation stage (`probe: rotation ...`)
+//!
+//! After the colour phases, the panel stage draws an asymmetric reference
+//! frame (corner labels `TL`/`TR`/`BL`/`BR` plus a top-left→bottom-right
+//! diagonal), records `size()`/`orientation()`, switches to portrait (`Deg0`),
+//! records the immediately-post-switch facts (which prove `mipidsi` 0.8 leaves
+//! them stale), repaints through `Display::set_pixels` (not `fill_contiguous`,
+//! which clips to the stale bounding box), probes that clipping trap, then
+//! switches back to landscape (`Deg90`) and holds each orientation for 3 s.
+//! The point is a bench observation of what the ST7789 physically does during
+//! the MADCTL change — tear, roll, brief inversion or a rotated old frame —
+//! which neither the driver source nor a host test can answer.
+//!
 //! All pin numbers come from [`firmware_core::board`]'s Heltec V4 claim tables
 //! (R2 TFT kit for the panel/touch wiring, R2 Bare for the OLED pins), never
 //! from literals — the one exception, the FEM identify companion line, is the
@@ -59,6 +72,11 @@ use esp_idf_hal::spi::config::{Config as SpiDeviceConfig, DriverConfig as SpiBus
 use esp_idf_hal::spi::{SpiDeviceDriver, SpiDriver, SPI3};
 use esp_idf_hal::units::FromValueType;
 
+use embedded_graphics::image::GetPixel;
+use embedded_graphics::mono_font::MonoFont;
+use embedded_graphics::mono_font::ascii::FONT_10X20;
+use embedded_graphics::mono_font::mapping::GlyphMapping;
+use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
@@ -74,8 +92,11 @@ use firmware_core::board::{
 use firmware_core::heltec_probe::{
     format_chip, format_done, format_failure, format_fem, format_fem_unread, format_gpio45,
     format_header, format_i2c_scan, format_note, format_panel_drawn, format_panel_gate,
-    format_panel_wiring, format_psram, format_vext, panel_gate, ChipFacts, PanelGate,
-    PROBE_PANEL_COLOR_ORDER, PROBE_PANEL_INVERSION,
+    format_panel_wiring, format_psram, format_rotation_done, format_rotation_hold,
+    format_rotation_post_switch, format_rotation_pre_switch, format_rotation_repaint,
+    format_rotation_reference, format_rotation_set_orientation, format_rotation_summary,
+    format_rotation_trap, format_vext, panel_gate, ChipFacts, PanelGate, RotationFacts,
+    RotationSummary, RotationTrap, PROBE_PANEL_COLOR_ORDER, PROBE_PANEL_INVERSION,
 };
 
 /// The wiring this build targets: R2 memory part + TFT/touch kit. The FEM
@@ -118,6 +139,32 @@ const I2C_PROBE_TIMEOUT_TICKS: u32 = 50;
 /// Panel geometry after the `Deg90` rotation (native framebuffer is 240x320).
 const PANEL_WIDTH: i32 = 320;
 const PANEL_HEIGHT: i32 = 240;
+
+/// The reference-frame font: `embedded-graphics` 0.8's built-in 10x20 ASCII
+/// mono font. The probe has no font of its own, and this is the largest built-in
+/// glyph set that fits `TL`/`TR`/`BL`/`BR` legibly in both orientations. It is
+/// part of the already-linked `embedded-graphics` crate (no new dependency,
+/// no feature flag).
+const ROTATION_FONT: &str = "FONT_10X20";
+
+/// Portrait target for the rotation stage.
+///
+/// `Deg0` is the ST7789's native 240x320 scan order and the only non-mirrored
+/// portrait mapping, so a corner label at logical top-left must appear at
+/// physical top-left with no mental mirroring. `Deg180` would also be 240x320
+/// but flips both axes, which would make a wrong `display_offset` and an
+/// upside-down image look alike.
+const PORTRAIT_ROTATION: Rotation = Rotation::Deg0;
+
+/// Landscape target the panel is initialised with (and restored to at the end).
+const LANDSCAPE_ROTATION: Rotation = Rotation::Deg90;
+
+/// How long each orientation is held so the switch's visual transient can be
+/// judged against a known interval.
+const ROTATION_HOLD_MS: u32 = 3000;
+
+/// Border thickness of the rotation reference frame, in pixels.
+const ROTATION_BORDER: i32 = 3;
 
 /// Every pin the Vext rail feeds (panel + touch). Configured as floating
 /// inputs before Vext is enabled so no pin fights a load that is about to
@@ -292,6 +339,7 @@ pub fn run() -> ! {
     emit(&format_panel_wiring(VARIANT, fem.verdict().fem_kind()));
 
     let mut backlight = None;
+    let mut panel = None;
     if gate == PanelGate::Run {
         let outcome = panel_test(
             spi3,
@@ -304,9 +352,17 @@ pub fn run() -> ! {
         );
         backlight = outcome.backlight;
         match outcome.result {
-            Ok(()) => emit(&format_panel_drawn(
-                "red,green,blue,white full-screen, black border + contrasting diagonal",
-            )),
+            Ok(mut display) => {
+                emit(&format_panel_drawn(
+                    "red,green,blue,white full-screen, black border + contrasting diagonal",
+                ));
+                // The rotation stage owns the panel from here: it leaves the
+                // last landscape frame in GRAM and the display alive for idle.
+                if stage(&mut failures, "panel rotation", || rotation_stage(&mut display)).is_some()
+                {
+                    panel = Some(display);
+                }
+            }
             Err(detail) => {
                 emit(&format_failure("panel", &detail));
                 failures += 1;
@@ -321,7 +377,7 @@ pub fn run() -> ! {
 
     // ── 8. Done: hold the last frame and the safe FEM state, never reboot ───
     emit(&format_done(failures));
-    idle((fem, vext, backlight));
+    idle((fem, vext, backlight, panel));
 }
 
 /// Idle forever without touching the console (no serial flooding).
@@ -610,8 +666,10 @@ fn read_gpio(gpio: u8) -> Result<bool, String> {
 /// Result of [`panel_test`]. The backlight driver is handed back even when
 /// bring-up fails, so a failed init still leaves the panel lit (the owner can
 /// then tell "powered but blank" from "dead") while the log carries the reason.
+/// On success the live display is handed back too: the rotation stage and the
+/// final idle both need it.
 struct PanelOutcome {
-    result: Result<(), String>,
+    result: Result<PanelDisplay, String>,
     backlight: Option<PinDriver<'static, Output>>,
 }
 
@@ -650,8 +708,8 @@ fn panel_test(
 
     let result = bring_up_panel(spi3, sck, mosi, cs, dc, rst);
     match result {
-        Ok(()) => PanelOutcome {
-            result: Ok(()),
+        Ok(display) => PanelOutcome {
+            result: Ok(display),
             backlight: Some(backlight),
         },
         Err(detail) => PanelOutcome {
@@ -670,7 +728,7 @@ fn bring_up_panel(
     cs: u8,
     dc: u8,
     rst: u8,
-) -> Result<(), String> {
+) -> Result<PanelDisplay, String> {
     let bus = SpiDriver::new(
         spi3,
         any_pin(sck),
@@ -725,8 +783,8 @@ fn bring_up_panel(
     }
 
     // Leave the last phase (white + red accent) in GRAM; the caller keeps the
-    // backlight HIGH and never sends another frame.
-    Ok(())
+    // backlight HIGH and hands the display to the rotation stage.
+    Ok(display)
 }
 
 /// Draw one colour phase: solid fill, 4 px border, and the TL→BR diagonal.
@@ -753,4 +811,289 @@ fn draw_phase(display: &mut PanelDisplay, fill: Rgb565, accent: Rgb565) -> Resul
     .map_err(|err| format!("diagonal: {err:?}"))?;
 
     Ok(())
+}
+
+// ── Rotation stage ──────────────────────────────────────────────────────────
+
+/// Rotate the live panel through portrait and back, logging what `mipidsi`
+/// reports and what each SPI-facing step costs.
+///
+/// The reference frame and every repaint go through [`PanelDisplay::set_pixels`]
+/// rather than `fill_contiguous`: after `set_orientation` the latter clips to
+/// the stale `bounding_box()` from before the switch. A full portrait frame
+/// (240x320) then loses every row below y=239 because the stale box is still
+/// 320x240; the reverse direction loses the right 80 columns instead.
+///
+/// `Err` only means a driver call failed. The caller prints it as a stage
+/// failure and keeps the display alive on whatever frame it holds.
+fn rotation_stage(display: &mut PanelDisplay) -> Result<(), String> {
+    let landscape = rotation_facts(display);
+
+    // Reference frame: four uniquely labelled corners plus a TL→BR diagonal.
+    // Drawn before any orientation change, so it is the known-good image the
+    // switch's transient is judged against.
+    repaint(display, landscape.width, landscape.height)?;
+    emit(&format_rotation_reference(
+        &landscape,
+        ROTATION_FONT,
+        "set_pixels",
+    ));
+    emit(&format_rotation_pre_switch(&landscape));
+
+    // Portrait target: Deg0 is the native 240x320 scan, no mirroring.
+    let portrait = RotationFacts {
+        width: 240,
+        height: 320,
+        rotation_deg: PORTRAIT_ROTATION.degree() as u16,
+        mirrored: false,
+    };
+
+    // The measured call itself. On the wire this is one MADCTL command; any
+    // milliseconds here are SPI/FreeRTOS overhead, not a mode-set wait.
+    let started = now_us();
+    display
+        .set_orientation(Orientation::new().rotate(PORTRAIT_ROTATION))
+        .map_err(|err| format!("set_orientation Deg0: {err:?}"))?;
+    let switch_us = elapsed_us(started);
+    emit(&format_rotation_set_orientation(
+        portrait.rotation_deg,
+        portrait.width,
+        portrait.height,
+        switch_us,
+    ));
+
+    // Log the post-switch facts immediately: mipidsi 0.8 leaves them at the
+    // builder's landscape values, so `matches_target=no` is the stale proof.
+    let stale = rotation_facts(display);
+    emit(&format_rotation_post_switch(&stale, &portrait));
+    emit(&format_note(
+        "rotation",
+        "mipidsi 0.8 set_orientation sends MADCTL but never updates \
+         ModelOptions::orientation, so size()/orientation()/bounding_box() stay at the \
+         builder's Deg90 values; set_pixels bypasses that stale clip",
+    ));
+
+    // Full portrait repaint through set_pixels.
+    let portrait_us = repaint(display, portrait.width, portrait.height)?;
+    emit(&format_rotation_repaint(&portrait, ms(portrait_us)));
+
+    // The trap: this line is inside the real 240x320 portrait panel but below
+    // the stale 320x240 bound, so fill_contiguous intersects it to nothing.
+    let would_clip = probe_trap(
+        display,
+        "landscape_to_portrait",
+        Rectangle::new(Point::new(0, 240), Size::new(240, 1)),
+    )?;
+
+    FreeRtos::delay_ms(ROTATION_HOLD_MS);
+    emit(&format_rotation_hold(&portrait, ROTATION_HOLD_MS));
+
+    // Back to the initial landscape orientation, same sequence in reverse.
+    let started = now_us();
+    display
+        .set_orientation(Orientation::new().rotate(LANDSCAPE_ROTATION))
+        .map_err(|err| format!("set_orientation Deg90: {err:?}"))?;
+    let switch_back_us = elapsed_us(started);
+    emit(&format_rotation_set_orientation(
+        landscape.rotation_deg,
+        landscape.width,
+        landscape.height,
+        switch_back_us,
+    ));
+
+    let reported_back = rotation_facts(display);
+    emit(&format_rotation_post_switch(&reported_back, &landscape));
+    emit(&format_note(
+        "rotation",
+        "this post-switch match is coincidental: ModelOptions still hold the builder's \
+         Deg90 value because set_orientation never updates them, so the stale box equals \
+         the real landscape surface again; it was only wrong while the panel was portrait",
+    ));
+
+    let landscape_us = repaint(display, landscape.width, landscape.height)?;
+    emit(&format_rotation_repaint(&landscape, ms(landscape_us)));
+
+    FreeRtos::delay_ms(ROTATION_HOLD_MS);
+    emit(&format_rotation_hold(&landscape, ROTATION_HOLD_MS));
+
+    emit(&format_rotation_summary(&RotationSummary {
+        set_orientation_us: switch_us,
+        repaint_landscape_ms: ms(landscape_us),
+        repaint_portrait_ms: ms(portrait_us),
+        stale,
+        fill_contiguous_would_clip: would_clip,
+    }));
+    emit(&format_rotation_done());
+    Ok(())
+}
+
+/// `size()` + `orientation()` exactly as `mipidsi` reports them.
+fn rotation_facts(display: &PanelDisplay) -> RotationFacts {
+    let size = display.size();
+    let orientation = display.orientation();
+    RotationFacts {
+        width: size.width,
+        height: size.height,
+        rotation_deg: orientation.rotation.degree() as u16,
+        mirrored: orientation.mirrored,
+    }
+}
+
+/// Try one `fill_contiguous` area that is valid on the real panel but outside
+/// the stale bound, log whether the driver's own clipping rule would drop it,
+/// and return that verdict.
+///
+/// `fill_contiguous` returns `Ok(())` whether or not it sent anything, so the
+/// answer has to be computed against `bounding_box()`; the call itself is made
+/// anyway so the code path being described is the code path that ran.
+fn probe_trap(
+    display: &mut PanelDisplay,
+    direction: &'static str,
+    area: Rectangle,
+) -> Result<bool, String> {
+    let stale = display.bounding_box();
+    let would_clip = area.intersection(&stale).bottom_right().is_none();
+    let pixels = (area.size.width * area.size.height) as usize;
+    display
+        .fill_contiguous(&area, core::iter::repeat(Rgb565::MAGENTA).take(pixels))
+        .map_err(|err| format!("fill_contiguous trap ({direction}): {err:?}"))?;
+    emit(&format_rotation_trap(&RotationTrap {
+        direction,
+        area: rect_tuple(&area),
+        stale_bound: rect_tuple(&stale),
+        would_clip,
+    }));
+    Ok(would_clip)
+}
+
+fn rect_tuple(rect: &Rectangle) -> (i32, i32, u32, u32) {
+    (
+        rect.top_left.x,
+        rect.top_left.y,
+        rect.size.width,
+        rect.size.height,
+    )
+}
+
+/// Send the whole frame through `set_pixels` and return the elapsed microseconds.
+fn repaint(display: &mut PanelDisplay, width: u32, height: u32) -> Result<u64, String> {
+    let started = now_us();
+    display
+        .set_pixels(
+            0,
+            0,
+            width.saturating_sub(1) as u16,
+            height.saturating_sub(1) as u16,
+            frame_pixels(width as i32, height as i32),
+        )
+        .map_err(|err| format!("set_pixels repaint {width}x{height}: {err:?}"))?;
+    Ok(elapsed_us(started))
+}
+
+fn now_us() -> i64 {
+    // SAFETY: `esp_timer_get_time` only reads the 64-bit microsecond counter.
+    unsafe { esp_idf_svc::sys::esp_timer_get_time() }
+}
+
+fn elapsed_us(start: i64) -> u64 {
+    (now_us() - start).max(0) as u64
+}
+
+fn ms(us: u64) -> u64 {
+    us / 1000
+}
+
+/// The rotation reference frame as a row-major RGB565 stream.
+///
+/// Rendering it per pixel (instead of through `DrawTarget`) is deliberate:
+/// `set_pixels` is the only path that keeps working after `set_orientation`
+/// leaves the bounding box stale, and using it for the pre-switch reference too
+/// means the same renderer is exercised in both orientations.
+fn frame_pixels(width: i32, height: i32) -> impl Iterator<Item = Rgb565> {
+    (0..(width as u32 * height as u32)).map(move |index| {
+        let x = (index % width as u32) as i32;
+        let y = (index / width as u32) as i32;
+        frame_pixel(width, height, x, y)
+    })
+}
+
+/// One pixel of the reference frame: white border, green corner labels,
+/// red TL→BR diagonal, black background.
+fn frame_pixel(width: i32, height: i32, x: i32, y: i32) -> Rgb565 {
+    if x < ROTATION_BORDER
+        || y < ROTATION_BORDER
+        || x >= width - ROTATION_BORDER
+        || y >= height - ROTATION_BORDER
+    {
+        return Rgb565::WHITE;
+    }
+
+    for (label, origin_x, origin_y) in corner_labels(width, height) {
+        if label_pixel(label, origin_x, origin_y, x, y) {
+            return Rgb565::GREEN;
+        }
+    }
+
+    // Distance from the (0,0)→(w-1,h-1) line, scaled by its length: the
+    // integer `lhs` is zero on the line and grows by ~w per pixel away from it,
+    // so `2*(w+h)` is a ~3 px band on both panel geometries.
+    let lhs = (y as i64) * ((width - 1) as i64) - (x as i64) * ((height - 1) as i64);
+    if lhs.abs() <= 2 * ((width - 1) as i64 + (height - 1) as i64) {
+        return Rgb565::RED;
+    }
+
+    Rgb565::BLACK
+}
+
+/// Label text and top-left origin for a frame of `width` x `height`.
+fn corner_labels(width: i32, height: i32) -> [(&'static str, i32, i32); 4] {
+    let inset = ROTATION_BORDER + 3;
+    let label_width = (FONT_10X20.character_size.width * 2) as i32;
+    let label_height = FONT_10X20.character_size.height as i32;
+    [
+        ("TL", inset, inset),
+        ("TR", width - inset - label_width, inset),
+        ("BL", inset, height - inset - label_height),
+        ("BR", width - inset - label_width, height - inset - label_height),
+    ]
+}
+
+/// `true` when the pixel belongs to the glyph of `label` drawn at the origin.
+fn label_pixel(label: &str, origin_x: i32, origin_y: i32, x: i32, y: i32) -> bool {
+    let cell_width = FONT_10X20.character_size.width as i32;
+    let cell_height = FONT_10X20.character_size.height as i32;
+    let local_x = x - origin_x;
+    let local_y = y - origin_y;
+    if local_x < 0 || local_y < 0 || local_y >= cell_height {
+        return false;
+    }
+    let Some(character) = label.chars().nth((local_x / cell_width) as usize) else {
+        return false;
+    };
+    glyph_on(
+        &FONT_10X20,
+        character,
+        (local_x % cell_width) as u32,
+        local_y as u32,
+    )
+}
+
+/// Sample one pixel of `font`'s glyph for `character`.
+///
+/// `MonoFont::glyph` is crate-private in `embedded-graphics` 0.8, but the font
+/// image and glyph mapping are public, so the same lookup is reproduced here:
+/// glyph index → atlas cell → pixel.
+fn glyph_on(font: &MonoFont<'_>, character: char, x: u32, y: u32) -> bool {
+    let cell_width = font.character_size.width;
+    if cell_width == 0 {
+        return false;
+    }
+    let columns = font.image.size().width / cell_width;
+    if columns == 0 {
+        return false;
+    }
+    let glyph = font.glyph_mapping.index(character) as u32;
+    let glyph_x = (glyph % columns) * cell_width + x;
+    let glyph_y = (glyph / columns) * font.character_size.height + y;
+    font.image.pixel(Point::new(glyph_x as i32, glyph_y as i32)) == Some(BinaryColor::On)
 }

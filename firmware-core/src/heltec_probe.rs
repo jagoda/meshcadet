@@ -798,6 +798,237 @@ pub fn format_panel_drawn(pattern: &str) -> String {
     out
 }
 
+// ── Rotation probe ──────────────────────────────────────────────────────────
+//
+// The rotation stage answers a question the driver source cannot: what the
+// ST7789 panel physically does while MADCTL changes mid-scan, and whether the
+// `mipidsi` 0.8 stale-orientation trap can be seen on real hardware. It also
+// prints the numbers that prove the staleness, so the owner's serial capture is
+// evidence rather than an impression.
+
+/// The facts `mipidsi` reports for the panel at one instant.
+///
+/// Deliberately a plain data type: `firmware-core` must not depend on
+/// `mipidsi`, and the firmware side derives this from `size()` /
+/// `orientation()` verbatim. After `Display::set_orientation` those two calls
+/// keep returning the *builder's* orientation, so a post-switch value equal to
+/// the pre-switch value is the defect being measured, not a bug in this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotationFacts {
+    /// `OriginDimensions::size().width`.
+    pub width: u32,
+    /// `OriginDimensions::size().height`.
+    pub height: u32,
+    /// `Orientation::rotation.degree()` (0/90/180/270).
+    pub rotation_deg: u16,
+    /// `Orientation::mirrored`.
+    pub mirrored: bool,
+}
+
+impl RotationFacts {
+    fn describe(&self) -> String {
+        format!(
+            "size={}x{} orientation=Deg{} mirrored={}",
+            self.width,
+            self.height,
+            self.rotation_deg,
+            yes_no(self.mirrored)
+        )
+    }
+}
+
+/// The `probe: rotation reference ...` line: the asymmetric frame is on the
+/// panel before any orientation change.
+///
+/// `font` and `method` are passed in so the log states what actually drew it
+/// (the firmware renders `FONT_10X20` through `set_pixels`).
+pub fn format_rotation_reference(facts: &RotationFacts, font: &str, method: &str) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation reference {} corner_labels=TL,TR,BL,BR diagonal=TL-BR font={} \
+             method={}",
+            facts.describe(),
+            one_line(font),
+            one_line(method)
+        ),
+    );
+    out
+}
+
+/// The pre-switch facts, before the first `set_orientation` call.
+pub fn format_rotation_pre_switch(facts: &RotationFacts) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!("rotation pre_switch {}", facts.describe()),
+    );
+    out
+}
+
+/// The measured wall time of one `set_orientation` call (which is a single
+/// MADCTL write on the wire).
+pub fn format_rotation_set_orientation(
+    target_deg: u16,
+    target_width: u32,
+    target_height: u32,
+    duration_us: u64,
+) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation set_orientation target=Deg{target_deg} \
+             expected_size={target_width}x{target_height} duration_us={duration_us}"
+        ),
+    );
+    out
+}
+
+/// The immediately-post-switch facts, compared against the orientation that
+/// was just requested.
+///
+/// `matches_target=no` is the observable stale-state proof: `mipidsi` 0.8's
+/// `set_orientation` updates the driver's MADCTL copy and sends the command but
+/// never updates `ModelOptions::orientation`, so `size()`, `orientation()` and
+/// `bounding_box()` keep describing the old surface.
+pub fn format_rotation_post_switch(actual: &RotationFacts, expected: &RotationFacts) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation post_switch {} expected={}x{}/Deg{} matches_target={}",
+            actual.describe(),
+            expected.width,
+            expected.height,
+            expected.rotation_deg,
+            yes_no(*actual == *expected)
+        ),
+    );
+    out
+}
+
+/// One full repaint sent through `Display::set_pixels` (not
+/// `fill_contiguous`) in the new orientation.
+pub fn format_rotation_repaint(facts: &RotationFacts, duration_ms: u64) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation repaint orientation=Deg{} size={}x{} method=set_pixels \
+             duration_ms={duration_ms}",
+            facts.rotation_deg, facts.width, facts.height
+        ),
+    );
+    out
+}
+
+/// One probe of the clipping trap: an area that is inside the *real* panel but
+/// outside the stale `bounding_box()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotationTrap {
+    /// Which switch this probe followed (`landscape_to_portrait` /
+    /// `portrait_to_landscape`).
+    pub direction: &'static str,
+    /// Requested fill area as `(x, y, width, height)`.
+    pub area: (i32, i32, u32, u32),
+    /// What `display.bounding_box()` reported at that instant.
+    pub stale_bound: (i32, i32, u32, u32),
+    /// Whether the requested area's intersection with the stale bound is empty.
+    pub would_clip: bool,
+}
+
+impl RotationTrap {
+    /// The production flush path routes every line through `fill_contiguous`,
+    /// so an empty intersection means production would silently drop that
+    /// line and every later one outside the stale box.
+    pub const fn production_flush_safe(&self) -> bool {
+        !self.would_clip
+    }
+}
+
+fn rect_tuple(rect: (i32, i32, u32, u32)) -> String {
+    format!("{},{} {}x{}", rect.0, rect.1, rect.2, rect.3)
+}
+
+/// The clipping-trap fact, including the explicit production-path verdict.
+pub fn format_rotation_trap(trap: &RotationTrap) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation trap direction={} area={} stale_bound={} would_clip={} \
+             production_flush_safe={}",
+            one_line(trap.direction),
+            rect_tuple(trap.area),
+            rect_tuple(trap.stale_bound),
+            yes_no(trap.would_clip),
+            yes_no(trap.production_flush_safe())
+        ),
+    );
+    out
+}
+
+/// A deliberate hold at one orientation, so the owner can judge the switch's
+/// visual transient against a known interval.
+pub fn format_rotation_hold(facts: &RotationFacts, duration_ms: u32) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation hold orientation=Deg{} duration_ms={duration_ms}",
+            facts.rotation_deg
+        ),
+    );
+    out
+}
+
+/// The timings the owner pastes into a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotationSummary {
+    /// Wall time of the landscape→portrait `set_orientation` call.
+    pub set_orientation_us: u64,
+    /// Full landscape repaint through `set_pixels`, after switching back.
+    pub repaint_landscape_ms: u64,
+    /// Full portrait repaint through `set_pixels`.
+    pub repaint_portrait_ms: u64,
+    /// The stale size/orientation reported after the portrait switch.
+    pub stale: RotationFacts,
+    /// Whether the trap probe was clipped by the stale bounding box.
+    pub fill_contiguous_would_clip: bool,
+}
+
+/// The one-line, greppable rotation summary.
+pub fn format_rotation_summary(summary: &RotationSummary) -> String {
+    let mut out = String::new();
+    push_line(
+        &mut out,
+        &format!(
+            "rotation set_orientation_us={} repaint_landscape_ms={} \
+             repaint_portrait_ms={} stale_size={}x{} stale_orientation=Deg{} \
+             fill_contiguous_would_clip={} production_flush_safe={}",
+            summary.set_orientation_us,
+            summary.repaint_landscape_ms,
+            summary.repaint_portrait_ms,
+            summary.stale.width,
+            summary.stale.height,
+            summary.stale.rotation_deg,
+            yes_no(summary.fill_contiguous_would_clip),
+            yes_no(!summary.fill_contiguous_would_clip)
+        ),
+    );
+    out
+}
+
+/// The end of the rotation stage. The panel keeps the landscape frame and the
+/// probe idles; `probe: done` follows from the main stage list.
+pub fn format_rotation_done() -> String {
+    let mut out = String::new();
+    push_line(&mut out, "rotation done");
+    out
+}
+
 // ── Failures / framing ──────────────────────────────────────────────────────
 
 /// A stage failure. The probe never aborts on one: every later stage's result
@@ -1367,5 +1598,154 @@ mod tests {
         assert_eq!(lines(&drawn).len(), 1);
         assert!(drawn.contains("red,green,blue,white"));
         assert!(drawn.contains("flooding=no"));
+    }
+
+    fn landscape() -> RotationFacts {
+        RotationFacts {
+            width: 320,
+            height: 240,
+            rotation_deg: 90,
+            mirrored: false,
+        }
+    }
+
+    fn portrait() -> RotationFacts {
+        RotationFacts {
+            width: 240,
+            height: 320,
+            rotation_deg: 0,
+            mirrored: false,
+        }
+    }
+
+    #[test]
+    fn rotation_reference_and_pre_switch_name_the_drawn_frame() {
+        let reference = format_rotation_reference(&landscape(), "FONT_10X20", "set_pixels");
+        assert_contract(&reference);
+        for expected in [
+            "size=320x240",
+            "orientation=Deg90",
+            "corner_labels=TL,TR,BL,BR",
+            "diagonal=TL-BR",
+            "font=FONT_10X20",
+            "method=set_pixels",
+        ] {
+            assert!(
+                reference.contains(expected),
+                "{expected:?} missing from {reference:?}"
+            );
+        }
+
+        let pre = format_rotation_pre_switch(&landscape());
+        assert_contract(&pre);
+        assert_eq!(
+            lines(&pre),
+            vec!["probe: rotation pre_switch size=320x240 orientation=Deg90 mirrored=no"]
+        );
+    }
+
+    #[test]
+    fn rotation_post_switch_marks_the_stale_facts() {
+        // What mipidsi 0.8 actually reports after `set_orientation(Deg0)`:
+        // the builder's Deg90 facts, unchanged.
+        let post = format_rotation_post_switch(&landscape(), &portrait());
+        assert_contract(&post);
+        assert_eq!(
+            lines(&post),
+            vec![
+                "probe: rotation post_switch size=320x240 orientation=Deg90 mirrored=no \
+                 expected=240x320/Deg0 matches_target=no"
+            ]
+        );
+
+        // A driver that updated its options would report the target. The
+        // formatter must distinguish the two, or the probe cannot prove
+        // anything on hardware.
+        let matching = format_rotation_post_switch(&portrait(), &portrait());
+        assert!(matching.contains("matches_target=yes"));
+    }
+
+    #[test]
+    fn rotation_set_orientation_and_repaint_report_units() {
+        let switch = format_rotation_set_orientation(0, 240, 320, 87);
+        assert_contract(&switch);
+        assert_eq!(
+            lines(&switch),
+            vec![
+                "probe: rotation set_orientation target=Deg0 expected_size=240x320 \
+                 duration_us=87"
+            ]
+        );
+
+        let repaint = format_rotation_repaint(&portrait(), 31);
+        assert_contract(&repaint);
+        assert_eq!(
+            lines(&repaint),
+            vec![
+                "probe: rotation repaint orientation=Deg0 size=240x320 method=set_pixels \
+                 duration_ms=31"
+            ]
+        );
+    }
+
+    #[test]
+    fn rotation_trap_states_the_production_flush_verdict() {
+        let clipped = RotationTrap {
+            direction: "landscape_to_portrait",
+            area: (0, 240, 240, 1),
+            stale_bound: (0, 0, 320, 240),
+            would_clip: true,
+        };
+        let line = format_rotation_trap(&clipped);
+        assert_contract(&line);
+        assert_eq!(
+            lines(&line),
+            vec![
+                "probe: rotation trap direction=landscape_to_portrait area=0,240 240x1 \
+                 stale_bound=0,0 320x240 would_clip=yes production_flush_safe=no"
+            ]
+        );
+        assert!(!clipped.production_flush_safe());
+
+        let inside = RotationTrap {
+            direction: "portrait_to_landscape",
+            area: (0, 0, 320, 240),
+            stale_bound: (0, 0, 320, 240),
+            would_clip: false,
+        };
+        let line = format_rotation_trap(&inside);
+        assert!(line.contains("would_clip=no"));
+        assert!(line.contains("production_flush_safe=yes"));
+    }
+
+    #[test]
+    fn rotation_hold_and_summary_are_greppable() {
+        let hold = format_rotation_hold(&portrait(), 3000);
+        assert_contract(&hold);
+        assert_eq!(
+            lines(&hold),
+            vec!["probe: rotation hold orientation=Deg0 duration_ms=3000"]
+        );
+
+        let summary = format_rotation_summary(&RotationSummary {
+            set_orientation_us: 87,
+            repaint_landscape_ms: 31,
+            repaint_portrait_ms: 34,
+            stale: landscape(),
+            fill_contiguous_would_clip: true,
+        });
+        assert_contract(&summary);
+        assert_eq!(
+            lines(&summary),
+            vec![
+                "probe: rotation set_orientation_us=87 repaint_landscape_ms=31 \
+                 repaint_portrait_ms=34 stale_size=320x240 stale_orientation=Deg90 \
+                 fill_contiguous_would_clip=yes production_flush_safe=no"
+            ]
+        );
+
+        let done = format_rotation_done();
+        assert_contract(&done);
+        assert_eq!(lines(&done), vec!["probe: rotation done"]);
     }
 }
