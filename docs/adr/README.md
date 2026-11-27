@@ -18,6 +18,7 @@
 | [0014](0014-power-policy.md) | Power Policy: Invariants, Estimate Labelling, and the Light-Sleep/RX-Integrity Contract | Accepted (2026-08-23) |
 | [0015](0015-region-scoping.md) | Region Scoping: Outbound-Only Transport-Code Scope, Provisioner/CLI-Only Config | Accepted (2026-10-22) |
 | [0016](0016-board-abstraction.md) | Board Abstraction and Second-Board Support: Compile-Time Board Tables, Orthogonal Variants, and a T-Deck Parity Gate | Proposed (2026-11-26) |
+| [0017](0017-power-off-and-deep-sleep.md) | Power-Off and Low-Power State: A Hardware Latch on One Board, Software Deep Sleep on the Other | Proposed (2026-11-27) |
 
 ADR-0001 is the project's founding charter: the design decisions made before
 any code was written. Subsequent ADRs (UI toolkit choice, provisioning wire

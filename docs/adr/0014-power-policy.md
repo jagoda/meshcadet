@@ -199,6 +199,22 @@ clause below rather than inherit an implicit one from here.
    structural exclusion tied to this board's pin assignment, not an
    implementation gap a future campaign could close — see D5.
 
+   **Scoped by ADR-0017 (2026-11-27).** This clause's premise is the *board*:
+   GPIO45 is outside the RTC-GPIO range on *this* board, which is why the
+   exclusion is "tied to this board's pin assignment". ADR-0017 records a
+   second board — the Heltec WiFi LoRa 32 V4, whose radio DIO1 is GPIO14 and
+   therefore *is* RTC-capable — where that premise does not hold, so the
+   clause's first sentence does not apply there and deep sleep is that board's
+   software "off" state (ADR-0017 D1/D2). The clause's second half is
+   unaffected and stays true on every board, including that one: deep sleep
+   still destroys volatile SPI2/UART state and is still incompatible with
+   P4's continuous-RX invariant, which ADR-0017 treats as a constraint on
+   *how* the state may be used (user-invoked only, never by a timer), not as a
+   prohibition. Read this clause, D5 row 2 and the "Implementing deep sleep in
+   any form" bullet in §Out of scope as scoped to a board whose DIO1 cannot be
+   an `EXT0`/`EXT1` wake source. The T-Deck's own deep-sleep question is left
+   open, not answered, by that scoping (ADR-0017, open question 1).
+
 **Expected incremental win over DFS alone: order 5–15 mA `[ESTIMATE —
 datasheet-order, not measured: light sleep additionally stops core
 execution and gates peripheral clocks entirely, dropping the SoC's own idle
