@@ -154,6 +154,21 @@ MERGED_BIN="/build/dist/meshcadet-${VERSION}-merged.bin"
   --flash_mode "$flash_mode" --flash_freq "$flash_freq" --flash_size "$flash_size" \
   -o "$APP_BIN" "$ELF"
 
+# ── Image identity gate ────────────────────────────────────────────────────
+#
+# esp_app_desc.version is a STATIC per-board slug (CONFIG_APP_PROJECT_VER_FROM_CONFIG
+# in firmware/sdkconfig.defaults), not a git-describe-derived release version.
+# Refuse to publish an image whose descriptor does not carry the T-Deck slug:
+# both supported boards are ESP32-S3 with the same USB VID/PID, so this field
+# is the only pre-flash way to tell their images apart. Uses the host-native
+# xtask crate from /build (not firmware/, whose .cargo/config.toml would
+# force the Xtensa target onto this host binary).
+(
+  cd /build
+  cargo run --locked -p xtask --bin xtask -- verify-app-desc \
+    --bin "$APP_BIN" --expect tdeck-plus
+)
+
 # Offsets are firmware/partitions.csv's fixed, documented layout (see that
 # file + firmware/scripts/flash-with-partition-table.sh, which flashes the
 # same three components separately for local `cargo run` dev flashing): the

@@ -107,6 +107,16 @@
 //!   baseline, failing loudly past a drift threshold (see
 //!   `xtask::partition_budget`'s doc). Run with:
 //!   `cargo run -p xtask --bin xtask -- verify-partition-budget`.
+//!
+//! One command reads a BUILT artifact rather than checked-in source, so it
+//! also has to be named explicitly (there is no binary to scan during a plain
+//! `cargo test`):
+//!
+//! - **verify-app-desc** — reads the `esp_app_desc_t` embedded in a built app
+//!   or merged `.bin` and fails unless its static `version` field is the
+//!   expected per-board slug (see `xtask::app_desc`'s doc; wired into CI's
+//!   firmware job and `firmware/release-container/build.sh`). Run with:
+//!   `cargo run -p xtask --bin xtask -- verify-app-desc --bin <path> --expect <slug>`.
 
 use std::process::ExitCode;
 
@@ -152,6 +162,54 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("xtask regen-wire-vectors: FAILED — {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // `verify-app-desc` cannot join the static battery below: it needs a
+    // built app/merged image, which no `cargo test` produces. Dispatch it
+    // alone so the required `--bin`/`--expect` arguments get a usage error
+    // instead of a page of source-scan output.
+    if let Some(pos) = args.iter().position(|a| a == "verify-app-desc") {
+        let mut bin = None;
+        let mut expect = None;
+        let mut rest = args[pos + 1..].iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--bin" => bin = rest.next().cloned(),
+                "--expect" => expect = rest.next().cloned(),
+                other => {
+                    eprintln!("xtask verify-app-desc: unexpected argument {other:?}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let (Some(bin), Some(expect)) = (bin, expect) else {
+            eprintln!(
+                "usage: cargo run -p xtask --bin xtask -- verify-app-desc \
+                 --bin <app-or-merged.bin> --expect <board-slug>"
+            );
+            return ExitCode::FAILURE;
+        };
+        let bytes = match std::fs::read(&bin) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("xtask verify-app-desc: FAILED — could not read {bin}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match xtask::app_desc::verify(&bytes, &expect) {
+            Ok((offset, desc)) => {
+                println!(
+                    "xtask verify-app-desc: OK — {bin}: esp_app_desc.version = {:?} \
+                     (project {:?}, descriptor at {offset:#x})",
+                    desc.version, desc.project_name
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xtask verify-app-desc: FAILED — {bin}: {e}");
                 ExitCode::FAILURE
             }
         };

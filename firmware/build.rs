@@ -49,11 +49,11 @@ fn is_up_to_date(output: &Path, inputs: &[&Path]) -> bool {
 ///
 /// `main.rs` logs this at boot as the authoritative "which build am I running"
 /// signal. It is deliberately firmware-owned and NOT the esp-idf `esp_app_desc`
-/// "App version" tag: the latter is generated inside esp-idf-sys's CMake/ninja
-/// build, which is not re-invoked on an incremental `cargo run`, so it freezes
-/// at the last full esp-idf build's `git describe` while the Rust app relinks
-/// fresh. Because this build
-/// script no longer emits per-file `rerun-if-changed` (see `main()`), Cargo
+/// "App version" tag: that tag is now a STATIC per-board slug
+/// (`CONFIG_APP_PROJECT_VER_FROM_CONFIG`, see firmware/sdkconfig.defaults),
+/// deliberately useless for telling two builds of the same board apart. Because
+/// this build script no longer emits per-file `rerun-if-changed` (see `main()`),
+/// Cargo
 /// re-runs it whenever any package file changes, so this value tracks the
 /// actual flashed app on every incremental build — including uncommitted edits,
 /// which surface as the `-dirty` suffix.
