@@ -116,6 +116,139 @@ pub enum PanelVariant {
 /// Every Heltec panel variant.
 pub const ALL_PANEL_VARIANTS: &[PanelVariant] = &[PanelVariant::Bare, PanelVariant::TftKit];
 
+// ── Panel facts ──────────────────────────────────────────────────────────────
+//
+// ADR-0016 D2: panel geometry, rotation, colour order, inversion and backlight
+// drive are per-panel facts, not T-Deck facts that a second panel inherits. The
+// values below are the ones the driver in `firmware/src/ui/display.rs` applies
+// to `mipidsi`; keeping them here means a panel change is a table change, not an
+// edit to a driver that also serves another board.
+
+/// Rotation applied to the controller's native framebuffer to get the logical
+/// (UI) frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelRotation {
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl PanelRotation {
+    /// `true` when the rotation swaps width and height (the landscape cases),
+    /// i.e. when the logical frame is `(native_height, native_width)`.
+    pub const fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
+/// RGB channel order sent to the controller's MADCTL register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelColorOrder {
+    Rgb,
+    Bgr,
+}
+
+/// Whether the panel needs the controller's INVON command to display true
+/// colours.
+///
+/// This is a **measured** per-panel fact, not a preference. The T-Deck's IPS
+/// ST7789V2 requires `Inverted`; the Heltec V4 TFT kit is the opposite and
+/// requires `Normal`. See [`HELTEC_V4_TFT_KIT_PANEL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelInversion {
+    Normal,
+    Inverted,
+}
+
+/// How the panel backlight is driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelBacklightMode {
+    /// LEDC PWM duty cycle. A static GPIO level does not turn the T-Deck's
+    /// boost-converter backlight on.
+    Pwm,
+    /// Plain GPIO on/off. PWM dimming is not proven on this panel, so the
+    /// Heltec build must not pretend it can dim.
+    Digital,
+}
+
+/// Per-panel facts consumed by the display driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PanelProfile {
+    /// Controller-native framebuffer width, before [`Self::rotation`].
+    pub native_width: u16,
+    /// Controller-native framebuffer height, before [`Self::rotation`].
+    pub native_height: u16,
+    pub rotation: PanelRotation,
+    pub color_order: PanelColorOrder,
+    pub inversion: PanelInversion,
+    /// Controller column offset (`mipidsi::Builder::display_offset`).
+    pub offset_x: u16,
+    /// Controller row offset (`mipidsi::Builder::display_offset`).
+    pub offset_y: u16,
+    /// Panel SPI clock, in Hz.
+    pub spi_baud_hz: u32,
+    pub backlight: PanelBacklightMode,
+}
+
+impl PanelProfile {
+    /// Logical (post-rotation) framebuffer size.
+    pub const fn logical_size(&self) -> (u16, u16) {
+        if self.rotation.swaps_axes() {
+            (self.native_height, self.native_width)
+        } else {
+            (self.native_width, self.native_height)
+        }
+    }
+}
+
+/// T-Deck Plus 2.8" ST7789V2. These are the values `firmware/src/ui/display.rs`
+/// shipped before ADR-0016 slice (d); moving them here is a pure move.
+pub const T_DECK_PLUS_PANEL: PanelProfile = PanelProfile {
+    native_width: 240,
+    native_height: 320,
+    rotation: PanelRotation::Deg90,
+    color_order: PanelColorOrder::Rgb,
+    inversion: PanelInversion::Inverted,
+    offset_x: 0,
+    offset_y: 0,
+    spi_baud_hz: 40_000_000,
+    backlight: PanelBacklightMode::Pwm,
+};
+
+/// Heltec V4 TFT kit: ST7789 240x320 native, rotated to the same 320x240
+/// logical frame as the T-Deck.
+///
+/// **Measured on the owner's V4.3 board (2026-11-26), not copied from the
+/// T-Deck:**
+/// - `ColorInversion::Normal` is required. The probe filled the panel with
+///   red/green/blue/white and the panel showed cyan/magenta/yellow/black — an
+///   exact bitwise complement on all four phases, i.e. the opposite polarity
+///   from the T-Deck. (`Inverted` would double-complement this panel back to
+///   the wrong colours.)
+/// - `ColorOrder::Rgb` is correct. A red/blue channel swap would have shown
+///   red as blue, not as cyan; the complement relationship above is inversion,
+///   not channel order, so Rgb is kept.
+/// - `Rotation::Deg90` is the rotation the probe used to draw a 320x240
+///   landscape frame. Touch orientation is NOT yet verified (slice d1 leaves
+///   the firmware-core CHSC6x rotation constant untouched).
+/// - Offset 0,0: the probe drew full-screen phases with no offset window and
+///   saw no edge band on this panel. Not independently measured beyond that.
+/// - 40 MHz SPI3, write-only (no MISO).
+/// - Digital backlight on GPIO21. The probe only ever drove it static HIGH;
+///   PWM dimming is untested on this panel, so the profile says Digital.
+pub const HELTEC_V4_TFT_KIT_PANEL: PanelProfile = PanelProfile {
+    native_width: 240,
+    native_height: 320,
+    rotation: PanelRotation::Deg90,
+    color_order: PanelColorOrder::Rgb,
+    inversion: PanelInversion::Normal,
+    offset_x: 0,
+    offset_y: 0,
+    spi_baud_hz: 40_000_000,
+    backlight: PanelBacklightMode::Digital,
+};
+
 /// A concrete pin-table variant: board + memory configuration + panel kit.
 /// FEM revision is *not* part of this key; it is a runtime-detected value that
 /// selects the applicable rows inside each table.
@@ -241,6 +374,22 @@ impl BoardVariant {
         match self {
             Self::TDeckPlus => None,
             Self::HeltecV4 { panel, .. } => Some(panel),
+        }
+    }
+
+    /// The display-panel facts for this variant, or `None` when the panel is
+    /// not the 320x240 ST7789 UI target (the bare Heltec OLED).
+    pub const fn panel_profile(self) -> Option<&'static PanelProfile> {
+        match self {
+            Self::TDeckPlus => Some(&T_DECK_PLUS_PANEL),
+            Self::HeltecV4 {
+                panel: PanelVariant::TftKit,
+                ..
+            } => Some(&HELTEC_V4_TFT_KIT_PANEL),
+            Self::HeltecV4 {
+                panel: PanelVariant::Bare,
+                ..
+            } => None,
         }
     }
 
@@ -1200,6 +1349,19 @@ pub struct PsramProfile {
     pub mode: PsramMode,
 }
 
+/// SX1262 TCXO supply voltage for this board.
+///
+/// The radio's `SetDIO3AsTcxoCtrl` command needs the actual reference-oscillator
+/// supply, not a driver-wide default: the T-Deck Plus TCXO is 1.6 V, while the
+/// owner measured the Heltec V4 (V4.3) TCXO at 1.8 V. A wrong value can leave
+/// `BUSY` asserted during XOSC startup, so radio init fails before RX is ever
+/// possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TcxoVoltage {
+    V1_6,
+    V1_8,
+}
+
 /// Non-pin facts for one board/memory configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardProfile {
@@ -1212,6 +1374,8 @@ pub struct BoardProfile {
     /// part and whether that path is enabled are runtime decisions
     /// ([`FemKind`] + [`FemMode`]).
     pub fem_pa_path_capable: bool,
+    /// SX1262 reference-oscillator supply, in the board's fitted circuit.
+    pub radio_tcxo: TcxoVoltage,
 }
 
 impl BoardProfile {
@@ -1363,6 +1527,7 @@ pub const T_DECK_PLUS_PROFILE: BoardProfile = BoardProfile {
         mode: PsramMode::Octal,
     }),
     fem_pa_path_capable: false,
+    radio_tcxo: TcxoVoltage::V1_6,
 };
 
 pub const HELTEC_V4_R2_PROFILE: BoardProfile = BoardProfile {
@@ -1374,6 +1539,7 @@ pub const HELTEC_V4_R2_PROFILE: BoardProfile = BoardProfile {
         mode: PsramMode::Quad,
     }),
     fem_pa_path_capable: true,
+    radio_tcxo: TcxoVoltage::V1_8,
 };
 
 pub const HELTEC_V4_R8_PROFILE: BoardProfile = BoardProfile {
@@ -1385,6 +1551,7 @@ pub const HELTEC_V4_R8_PROFILE: BoardProfile = BoardProfile {
         mode: PsramMode::Octal,
     }),
     fem_pa_path_capable: true,
+    radio_tcxo: TcxoVoltage::V1_8,
 };
 
 // ── T-Deck Plus ──────────────────────────────────────────────────────────────
@@ -3025,6 +3192,46 @@ mod tests {
     }
 
     #[test]
+    fn panel_profiles_pin_the_measured_and_inherited_values() {
+        // T-Deck: the exact values `firmware/src/ui/display.rs` shipped before
+        // this profile existed. A change here is a panel change, not a refactor.
+        let tdeck = BoardVariant::TDeckPlus.panel_profile().unwrap();
+        assert_eq!((tdeck.native_width, tdeck.native_height), (240, 320));
+        assert_eq!(tdeck.logical_size(), (320, 240));
+        assert_eq!(tdeck.rotation, PanelRotation::Deg90);
+        assert_eq!(tdeck.color_order, PanelColorOrder::Rgb);
+        assert_eq!(tdeck.inversion, PanelInversion::Inverted);
+        assert_eq!((tdeck.offset_x, tdeck.offset_y), (0, 0));
+        assert_eq!(tdeck.spi_baud_hz, 40_000_000);
+        assert_eq!(tdeck.backlight, PanelBacklightMode::Pwm);
+
+        // Heltec V4 TFT kit: measured on the owner's V4.3 board. Inversion is
+        // the OPPOSITE of the T-Deck (probe red/green/blue/white rendered
+        // cyan/magenta/yellow/black); colour order stays Rgb because a channel
+        // swap would map red to blue, not to cyan.
+        for memory in ALL_MEMORY_VARIANTS {
+            let kit = heltec(*memory, PanelVariant::TftKit)
+                .panel_profile()
+                .expect("TFT kit has a panel profile");
+            assert_eq!((kit.native_width, kit.native_height), (240, 320));
+            assert_eq!(kit.logical_size(), (320, 240));
+            assert_eq!(kit.rotation, PanelRotation::Deg90);
+            assert_eq!(kit.color_order, PanelColorOrder::Rgb);
+            assert_eq!(kit.inversion, PanelInversion::Normal);
+            assert_eq!((kit.offset_x, kit.offset_y), (0, 0));
+            assert_eq!(kit.spi_baud_hz, 40_000_000);
+            assert_eq!(kit.backlight, PanelBacklightMode::Digital);
+            assert_ne!(kit.inversion, tdeck.inversion);
+        }
+
+        // The bare OLED is not the ST7789 UI panel.
+        assert_eq!(
+            heltec(MemoryVariant::R2, PanelVariant::Bare).panel_profile(),
+            None
+        );
+    }
+
+    #[test]
     fn board_profiles_match_the_verified_memory_facts() {
         let tdeck = BoardVariant::TDeckPlus.profile();
         assert_eq!(tdeck.board, BoardId::TDeckPlus);
@@ -3038,6 +3245,7 @@ mod tests {
             })
         );
         assert!(!tdeck.has_fem_pa_path());
+        assert_eq!(tdeck.radio_tcxo, TcxoVoltage::V1_6);
 
         let r2 = MemoryVariant::R2.profile();
         assert_eq!(r2.board, BoardId::HeltecV4);
@@ -3051,6 +3259,7 @@ mod tests {
             })
         );
         assert!(r2.has_fem_pa_path());
+        assert_eq!(r2.radio_tcxo, TcxoVoltage::V1_8);
 
         let r8 = MemoryVariant::R8.profile();
         assert_eq!(r8.board, BoardId::HeltecV4);
@@ -3064,6 +3273,7 @@ mod tests {
             })
         );
         assert!(r8.has_fem_pa_path());
+        assert_eq!(r8.radio_tcxo, TcxoVoltage::V1_8);
 
         for &board in ALL_BOARD_IDS {
             for &variant in board.variants() {

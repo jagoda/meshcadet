@@ -46,9 +46,15 @@
 //! firmware binds to the same GPIO.
 
 use esp_idf_hal::adc::{ADCCH3, ADCU1};
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::delay::FreeRtos;
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::gpio::InputOutput;
 use esp_idf_hal::gpio::{ADCPin, AnyIOPin, Input, Output, Pin, PinDriver, PinId, Pull};
 use esp_idf_hal::sys::EspError;
 use firmware_core::board::{BoardVariant, FemKind, Role};
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::board::{FemMode, MemoryVariant, PanelVariant};
 
 // ── Board selection ──────────────────────────────────────────────────────────
 
@@ -67,16 +73,68 @@ use firmware_core::board::{BoardVariant, FemKind, Role};
 /// `#[cfg(test)]` test cannot: this crate's `[[bin]]` sets `harness = false`,
 /// so its own tests type-check at most and never execute — see the ADR's D3
 /// note and `firmware/src/ui/mod.rs`'s "Tests" section.
+///
+/// Slice (d) turns this into a Cargo feature selector. The feature chooses a
+/// *table*, not a driver branch: `BOARD` is the single value every pin lookup
+/// and every board-profile lookup resolves through, and the default build's
+/// value is still exactly `TDeckPlus`.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub const BOARD: BoardVariant = BoardVariant::TDeckPlus;
+
+/// Heltec WiFi LoRa 32 V4 with the memory part and panel kit **measured by
+/// the owner's probe**:
+/// - memory R2: `Found 2MB PSRAM device` (quad);
+/// - panel TFT kit: ST7789 + CHSC6x, no bare OLED at 0x3C/0x3D on 17/18.
+///
+/// The FEM part (KCT8103L, V4.3) is a runtime fact in the board model; this
+/// slice uses the measured value to resolve the CTX (GPIO5) role, and the
+/// radio is held in [`crate::radio::TxPath::Fem`] with `FemMode::Disabled` so
+/// no code path can key the PA. See that type and [`TX_PATH`].
+#[cfg(feature = "board-heltec-v4")]
+pub const BOARD: BoardVariant = BoardVariant::HeltecV4 {
+    memory: MemoryVariant::R2,
+    panel: PanelVariant::TftKit,
+};
 
 /// Runtime-detected FEM part for [`BOARD`].
 ///
 /// The T-Deck Plus has no external front end, so every FEM-gated claim is
-/// inactive and `Role` lookups are FEM-independent. Slice (d) replaces this
-/// with the detected [`FemKind`] once a board that has one is selected; keeping
-/// it a named constant (rather than inlining `FemKind::Unknown` at the call
-/// site) is what keeps that a one-line change.
+/// inactive and `Role` lookups are FEM-independent. The Heltec build uses the
+/// owner's **measured** part: GPIO2 reads HIGH against an internal pull-down
+/// (strongly driven), which the probe's verdict maps to KCT8103L / V4.3. This
+/// is a build-time stand-in for the probe's runtime reading — the value only
+/// selects pin roles here, never enables a PA path.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub const FEM: FemKind = FemKind::Unknown;
+#[cfg(feature = "board-heltec-v4")]
+pub const FEM: FemKind = FemKind::Kct8103L;
+
+/// The radio's TX-path permission for this build.
+///
+/// The T-Deck has no FEM: its SX1262 PA is the whole transmit path, so
+/// [`crate::radio::TxPath::Direct`] preserves the existing behaviour exactly.
+///
+/// The Heltec V4 has a KCT8103L FEM with **no TX bypass** — every TX is a
+/// PA-path TX and needs the full sequencing/gain clamp that slice (d3) owns.
+/// This slice therefore hands the radio `FemMode::Disabled`, which makes
+/// `Radio::transmit` refuse before it touches the SPI bus (see
+/// `Radio::transmit`'s first statement). The compile-time assertion at the
+/// bottom of this file pins that this exact combination is refused.
+#[cfg(not(feature = "board-heltec-v4"))]
+pub const TX_PATH: crate::radio::TxPath = crate::radio::TxPath::Direct;
+#[cfg(feature = "board-heltec-v4")]
+pub const TX_PATH: crate::radio::TxPath = crate::radio::TxPath::Fem {
+    kind: FEM,
+    mode: FemMode::Disabled,
+};
+
+/// SX1262 TCXO supply from the selected board's profile.
+///
+/// The T-Deck Plus reference is 1.6 V; the owner measured the Heltec V4 (V4.3)
+/// at 1.8 V. This is passed into `Radio::init`, which programs
+/// `SetDIO3AsTcxoCtrl` with it — the rest of the radio bring-up (TCXO startup
+/// delay, calibration, DIO2 RF switch) is unchanged from the existing driver.
+pub const TCXO: firmware_core::board::TcxoVoltage = BOARD.profile().radio_tcxo;
 
 /// The GPIO [`BOARD`]'s claim table assigns to `role`, as a compile-time
 /// constant.
@@ -103,6 +161,7 @@ const fn role_gpio(role: Role) -> Option<u8> {
 /// Source of the two compile-time guarantees at the bottom of this file:
 /// **completeness** (each of these is claimed) and **distinctness** (no two of
 /// them share a GPIO). Add a role here when a driver starts binding it.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub const BOUND_ROLES: &[Role] = &[
     // Board bring-up (main.rs step 4).
     Role::BoardPowerOn,
@@ -138,6 +197,49 @@ pub const BOUND_ROLES: &[Role] = &[
     Role::GnssRx,
     // Battery ADC divider.
     Role::BatteryAdc,
+];
+
+/// Roles the Heltec V4 slice (d1) build binds.
+///
+/// Deliberately **not** included: `TouchInt` (GPIO45 is an ESP32-S3 boot strap
+/// and is actively driven by the touch controller — this build never configures
+/// it as an output; the CHSC6x polls, so the line is not needed at all),
+/// `BoardPowerOn` (no such T-Deck rail on this board), keyboard/trackball/
+/// buzzer/battery roles (those peripherals are absent or out of scope on this
+/// slice), and the FEM identify companion GPIO46 (on a KCT8103L V4.3 board it
+/// is not a FEM line; this build holds the FEM off with CSD/CTX/LDO only).
+#[cfg(feature = "board-heltec-v4")]
+pub const BOUND_ROLES: &[Role] = &[
+    // Radio SPI2 (dedicated bus; the LCD is on SPI3).
+    Role::RadioSck,
+    Role::RadioMosi,
+    Role::RadioMiso,
+    Role::RadioCs,
+    Role::RadioRst,
+    Role::RadioBusy,
+    Role::RadioDio1,
+    // FEM hold: CSD/CTX driven LOW before the LDO is driven LOW.
+    Role::FemCsd,
+    Role::FemCtx,
+    Role::FemLdo,
+    // Vext, active LOW.
+    Role::VextEn,
+    // Display SPI3, write-only (no MISO) + digital backlight.
+    Role::LcdSck,
+    Role::LcdMosi,
+    Role::LcdCs,
+    Role::LcdDc,
+    Role::LcdRst,
+    Role::LcdBacklight,
+    // CHSC6x touch on I2C0 (the probe-proven controller). TouchRst is driven
+    // low->high by the driver init.
+    Role::TouchSda,
+    Role::TouchScl,
+    Role::TouchRst,
+    // GNSS UART1 (the R2 TFT-kit table claims these; no GPS-specific bring-up
+    // is added in this slice, the existing driver simply has pins to bind).
+    Role::GnssTx,
+    Role::GnssRx,
 ];
 
 // ── Binding ──────────────────────────────────────────────────────────────────
@@ -276,15 +378,152 @@ fn any_pin(gpio: u8) -> AnyIOPin<'static> {
 ///
 /// Propagates `gpio_config` failures, exactly as the literal call this
 /// replaces did.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
 pub fn spi_probe() -> Result<PinDriver<'static, Output>, EspError> {
     PinDriver::output(any_pin(SPI_PROBE_GPIO))
 }
 
 /// See [`spi_probe`]: the one pin the board table reserves and the firmware
 /// still binds.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
 const SPI_PROBE_GPIO: u8 = 39;
+
+// ── Heltec V4 board bring-up (slice d1) ─────────────────────────────────────
+
+/// Every pin the Heltec Vext rail feeds (panel + touch). Configured as
+/// floating inputs **before** the rail is enabled so no pin fights a load that
+/// is about to power up. This is the probe's proven list and order
+/// (`firmware/src/heltec_probe.rs::VEXT_LOADS`), copied rather than
+/// re-derived; `TouchInt` is on the list only so GPIO45 is left a floating
+/// input, never an output.
+#[cfg(feature = "board-heltec-v4")]
+const VEXT_LOADS: [Role; 10] = [
+    Role::LcdSck,
+    Role::LcdMosi,
+    Role::LcdCs,
+    Role::LcdDc,
+    Role::LcdRst,
+    Role::LcdBacklight,
+    Role::TouchSda,
+    Role::TouchScl,
+    Role::TouchRst,
+    // GPIO45 is an ESP32-S3 boot strap and the touch controller drives it.
+    // Configuring it as a floating input and then dropping the driver leaves
+    // the pad alone; it is never an output on this board.
+    Role::TouchInt,
+];
+
+/// How long the Vext rail is allowed to settle after it is enabled. Same 5 ms
+/// as the probe (`VEXT_SETTLE_MS`), which measured this path on the owner's
+/// board.
+#[cfg(feature = "board-heltec-v4")]
+const VEXT_SETTLE_MS: u32 = 5;
+
+/// Drivers that must stay alive for the whole run so the FEM stays disabled
+/// and the Vext rail stays enabled.
+#[cfg(feature = "board-heltec-v4")]
+pub struct HeltecHold {
+    /// GPIO2 — FEM CSD, held LOW.
+    _fem_csd: PinDriver<'static, Output>,
+    /// GPIO5 — FEM CTX, held LOW (V4.3 KCT8103L). No PA path is enabled.
+    _fem_ctx: PinDriver<'static, Output>,
+    /// GPIO7 — FEM LDO/VFEM, held LOW (FEM unpowered).
+    _fem_ldo: PinDriver<'static, Output>,
+    /// GPIO36 — Vext, active LOW, held LOW (external rail enabled).
+    _vext: PinDriver<'static, InputOutput>,
+}
+
+/// Hold the FEM disabled, quiesce every Vext load pin, then enable Vext.
+///
+/// This is the probe's proven order, not a reinvention:
+/// 1. FEM control lines CSD (GPIO2) and CTX (GPIO5) driven LOW first;
+/// 2. FEM LDO/VFEM (GPIO7) driven LOW — the PA path never powers up;
+/// 3. every Vext load pin becomes a floating input;
+/// 4. only then Vext (GPIO36, **active LOW**) is driven LOW and given 5 ms to
+///    settle.
+///
+/// GPIO46 is deliberately not touched: on this measured KCT8103L V4.3 board it
+/// is not a FEM line (the probe drives it only for its revision-identify
+/// sequence), so this build leaves the board-reserved pin alone.
+#[cfg(feature = "board-heltec-v4")]
+pub fn heltec_early_init() -> Result<HeltecHold, EspError> {
+    // 1. FEM control lines first, while the FEM is still unpowered.
+    let mut fem_csd = PinDriver::output(any_pin(gpio(Role::FemCsd)))?;
+    fem_csd.set_low()?;
+    let mut fem_ctx = PinDriver::output(any_pin(gpio(Role::FemCtx)))?;
+    fem_ctx.set_low()?;
+
+    // 2. FEM LDO/VFEM LOW — the FEM (and its PA) stays unpowered.
+    let mut fem_ldo = PinDriver::output(any_pin(gpio(Role::FemLdo)))?;
+    fem_ldo.set_low()?;
+
+    // 3. Quiesce every load BEFORE the rail comes up.
+    for role in VEXT_LOADS {
+        let pin = PinDriver::input(any_pin(gpio(role)), Pull::Floating)?;
+        drop(pin); // leaves the pad a floating input
+    }
+
+    // 4. Enable Vext last. INPUT_OUTPUT so the same driver both drives the
+    //    active-LOW enable and reads the pad back.
+    let mut vext = PinDriver::input_output(any_pin(gpio(Role::VextEn)), Pull::Floating)?;
+    vext.set_low()?;
+    FreeRtos::delay_ms(VEXT_SETTLE_MS);
+    let readback = vext.is_high();
+
+    log::info!(
+        "board: Heltec V4 {} {} — FEM {:?} held OFF (CSD/CTX/LDO low), \
+         Vext enabled (gpio{}=LOW readback={})",
+        BOARD.memory().map(|m| m.to_string()).unwrap_or_default(),
+        BOARD.panel().map(|p| p.to_string()).unwrap_or_default(),
+        FEM,
+        gpio(Role::VextEn),
+        if readback { "HIGH" } else { "LOW" },
+    );
+
+    Ok(HeltecHold {
+        _fem_csd: fem_csd,
+        _fem_ctx: fem_ctx,
+        _fem_ldo: fem_ldo,
+        _vext: vext,
+    })
+}
+
+/// Compare the build's declared PSRAM profile with what ESP-IDF actually
+/// initialised.
+///
+/// The profile is the board table's declaration (`BoardProfile.psram`), so a
+/// wrong `sdkconfig` overlay or the wrong memory part flashed is caught here,
+/// before any driver is configured. Returns `Err` with the actual reading; the
+/// caller logs it and refuses to continue.
+#[cfg(feature = "board-heltec-v4")]
+pub fn psram_matches_profile() -> Result<(u32, u32), String> {
+    let declared = BOARD
+        .profile()
+        .psram
+        .as_ref()
+        .map(|psram| u32::from(psram.size_mb) * 1024 * 1024)
+        .ok_or_else(|| "board profile declares no PSRAM".to_string())?;
+
+    // SAFETY: plain IDF state queries; `esp_psram_get_size` returns 0 when
+    // PSRAM was not initialised.
+    let initialised = unsafe { esp_idf_svc::sys::esp_psram_is_initialized() };
+    let actual = unsafe { esp_idf_svc::sys::esp_psram_get_size() } as u32;
+
+    if !initialised || actual != declared {
+        return Err(format!(
+            "declared {} MB PSRAM ({}) but ESP-IDF initialised {} ({} bytes)",
+            declared / (1024 * 1024),
+            BOARD
+                .profile()
+                .psram
+                .map(|p| format!("{:?}", p.mode))
+                .unwrap_or_else(|| "none".to_string()),
+            if initialised { "yes" } else { "no" },
+            actual,
+        ));
+    }
+    Ok((declared, actual))
+}
 
 // ── Compile-time checks ──────────────────────────────────────────────────────
 
@@ -297,9 +536,37 @@ const SPI_PROBE_GPIO: u8 = 39;
 /// step: the translation itself is `AnyIOPin::steal`, and this block is what
 /// makes the role set it is applied to a checked whole.
 const _: () = {
+    #[cfg(not(feature = "board-heltec-v4"))]
     match BOARD {
         BoardVariant::TDeckPlus => {}
         _ => panic!("the default board target must remain the T-Deck Plus"),
+    }
+
+    #[cfg(feature = "board-heltec-v4")]
+    match BOARD {
+        BoardVariant::HeltecV4 {
+            memory: MemoryVariant::R2,
+            panel: PanelVariant::TftKit,
+        } => {}
+        _ => panic!("the board-heltec-v4 feature must select the measured V4 R2 TFT kit"),
+    }
+
+    // TX must be impossible on the Heltec build: the exact FEM/mode pair the
+    // radio actually receives (`TX_PATH`) has to refuse a 22 dBm request. This
+    // is deliberately derived from `TX_PATH`, not from a hard-coded
+    // `FemMode::Disabled`: an edit that switches the board to an enabling mode
+    // fails the build here, not on a bench with a PA attached.
+    #[cfg(feature = "board-heltec-v4")]
+    match TX_PATH {
+        crate::radio::TxPath::Fem { kind, mode } => {
+            match firmware_core::board::checked_radio_dbm(crate::radio::TX_POWER_DBM, kind, mode) {
+                Err(_) => {}
+                Ok(_) => panic!("the Heltec V4 TX path must refuse TX in this slice"),
+            }
+        }
+        crate::radio::TxPath::Direct => {
+            panic!("the Heltec V4 must route TX through the FEM permission check")
+        }
     }
 
     let mut i = 0;

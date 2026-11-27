@@ -26,14 +26,14 @@ echo "=== firmware cross-compile check: target=$TARGET ==="
 echo ""
 
 # Default (production) — no features active.
-echo "--- [1/5] default (production): cargo build --target $TARGET"
+echo "--- [1/6] default (production): cargo build --target $TARGET"
 cargo build --target "$TARGET"
 echo "    PASS"
 echo ""
 
 # diagnostics — on-device instrumentation (byte counters, hex dumps, touch/GPS
 # debug overlays); compiled out of production, composes with any build role.
-echo "--- [2/5] diagnostics: cargo build --target $TARGET --features diagnostics"
+echo "--- [2/6] diagnostics: cargo build --target $TARGET --features diagnostics"
 cargo build --target "$TARGET" --features diagnostics
 echo "    PASS"
 echo ""
@@ -42,16 +42,16 @@ echo ""
 # If hil_keys.rs is absent, this step is skipped with a warning rather than
 # failing the gate (the file is gitignored and only present on a real HIL rig).
 if [ -f "src/hil_keys.rs" ]; then
-    echo "--- [3/5] hil: cargo build --target $TARGET --features hil"
+    echo "--- [3/6] hil: cargo build --target $TARGET --features hil"
     cargo build --target "$TARGET" --features hil
     echo "    PASS"
     echo ""
-    echo "--- [4/5] hil+diagnostics: cargo build --target $TARGET --features hil,diagnostics"
+    echo "--- [4/6] hil+diagnostics: cargo build --target $TARGET --features hil,diagnostics"
     cargo build --target "$TARGET" --features hil,diagnostics
     echo "    PASS"
 else
-    echo "--- [3/5] hil: SKIPPED (src/hil_keys.rs not present — copy from hil_keys.example.rs)"
-    echo "--- [4/5] hil+diagnostics: SKIPPED (same reason)"
+    echo "--- [3/6] hil: SKIPPED (src/hil_keys.rs not present — copy from hil_keys.example.rs)"
+    echo "--- [4/6] hil+diagnostics: SKIPPED (same reason)"
 fi
 echo ""
 
@@ -62,8 +62,19 @@ echo ""
 # as an environment variable by scripts/build-heltec-probe.sh (deliberately not
 # set here, so this gate stays a no-op for every other configuration's
 # sdkconfig and does not force ESP-IDF C rebuilds for the whole script).
-echo "--- [5/5] heltec-probe: cargo build --target $TARGET --features heltec-probe"
+echo "--- [5/6] heltec-probe: cargo build --target $TARGET --features heltec-probe"
 cargo build --target "$TARGET" --features heltec-probe
+echo "    PASS"
+echo ""
+
+# board-heltec-v4 — the second production board (Heltec V4 R2 + TFT/touch kit).
+# COMPILE gate only: this step deliberately does not set the quad-PSRAM sdkconfig
+# overlay (that would force an ESP-IDF C rebuild for the rest of the script and
+# change every other configuration's sdkconfig). The runtime PSRAM assertion in
+# the firmware, and `scripts/build-heltec-v4.sh`, are what make the overlay a
+# required part of an actual device build.
+echo "--- [6/6] board-heltec-v4: cargo build --target $TARGET --features board-heltec-v4"
+cargo build --target "$TARGET" --features board-heltec-v4
 echo "    PASS"
 echo ""
 echo "=== firmware cross-compile check: ALL PASS ==="
