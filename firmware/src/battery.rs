@@ -34,7 +34,7 @@ use esp_idf_hal::adc::attenuation::DB_12;
 use esp_idf_hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
 use esp_idf_hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
 use esp_idf_hal::adc::{ADCCH3, ADCU1, ADC1};
-use esp_idf_hal::gpio::Gpio4;
+use esp_idf_hal::gpio::ADCPin;
 use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
 
 pub use firmware_core::battery::*;
@@ -184,7 +184,13 @@ pub struct BatteryDriver<'d> {
 }
 
 impl<'d> BatteryDriver<'d> {
-    /// Construct the battery driver from the ADC1 peripheral and GPIO4.
+    /// Construct the battery driver from the ADC1 peripheral and the board's
+    /// battery-divider pin (`Role::BatteryAdc`, bound by `crate::board_pins`).
+    ///
+    /// The pin is taken as `impl ADCPin<AdcChannel = ADCCH3<ADCU1>>` rather
+    /// than as the concrete `GpioNN` type, so the divider's GPIO number stays a
+    /// board-table fact instead of a second copy here. `ADC1_CH3` remains this
+    /// module's statement of which ADC channel that divider is wired to.
     ///
     /// Takes one initial sample immediately so `status()` returns real data
     /// from the first call rather than [`BatteryStatus::unknown`]. A failed
@@ -212,7 +218,7 @@ impl<'d> BatteryDriver<'d> {
     /// a second attempt with the pin type available at this call site.
     pub fn new(
         adc1: ADC1<'d>,
-        pin: Gpio4<'d>,
+        pin: impl ADCPin<AdcChannel = ADCCH3<ADCU1>> + 'd,
         now_ms: u64,
         nvs_partition: EspNvsPartition<NvsDefault>,
     ) -> anyhow::Result<Self> {

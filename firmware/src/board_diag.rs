@@ -21,26 +21,26 @@
 //!
 //! # Current board selection
 //!
-//! The firmware crate has no board-selection seam yet: every build currently
-//! targets the T-Deck Plus. [`COMPILED_BOARD`] is the single line the
-//! board-seam task replaces with its selected [`BoardVariant`]; the formatter
-//! itself is variant-generic and host-tested across all five table variants
-//! and all three FEM states. Likewise [`COMPILED_FEM`] is `None` because the
-//! T-Deck has no external FEM, and [`REQUESTED_TX_DBM`] is `None` because
-//! there is no FEM PA path to check on this board.
+//! [`COMPILED_BOARD`] is `crate::board_pins::BOARD` — the firmware's single board
+//! selection point (ADR-0016 D3 slice (c)). This module deliberately owns no
+//! copy of it: the dump must be derived from the same table the drivers bind,
+//! or it proves nothing. The formatter itself is variant-generic and host-tested
+//! across all five table variants and all three FEM states. Likewise
+//! [`COMPILED_FEM`] is `None` because the T-Deck has no external FEM, and
+//! [`REQUESTED_TX_DBM`] is `None` because there is no FEM PA path to check on
+//! this board.
 
 use std::io::Write as _;
 use std::sync::Once;
 
-use firmware_core::board::BoardVariant;
 use firmware_core::board_diag::{format_boot_diagnostic, FemState};
 
 /// The board variant this firmware build targets.
 ///
-/// See the module doc: today's only supported build is the T-Deck Plus. The
-/// upcoming board-seam task owns replacing this constant with the selected
-/// board; nothing else in this file needs to change.
-const COMPILED_BOARD: BoardVariant = BoardVariant::TDeckPlus;
+/// Not a selection point of its own: it aliases the one in
+/// [`crate::board_pins`]. Slice (d) changes that constant, and this dump follows
+/// automatically.
+const COMPILED_BOARD: firmware_core::board::BoardVariant = crate::board_pins::BOARD;
 
 /// Runtime-detected FEM part + requested mode.
 ///

@@ -3,11 +3,16 @@
 //!
 //! # Hardware
 //!
-//! The GT911 is a 5-point capacitive touch IC connected via I2C1:
-//! - SDA = GPIO18
-//! - SCL = GPIO8
-//! - INT = GPIO16 (open-drain output from GT911; polled via I2C status register,
-//!   not ISR-driven)
+//! The GT911 is a 5-point capacitive touch IC connected via I2C1. The wiring is
+//! a board fact and lives in `firmware_core::board`'s T-Deck Plus claim table;
+//! `crate::board_pins` binds it. This module receives only the constructed bus
+//! driver, never a pin number (ADR-0016 D3 slice (c)):
+//! - SDA = `Role::TouchSda`
+//! - SCL = `Role::TouchScl`
+//! - INT = `Role::TouchInt` (open-drain output from GT911; polled via I2C status
+//!   register, not ISR-driven). On this board the table records the same pin as
+//!   both `Role::LcdRst` and `Role::TouchInt` — a *known conflict*: LCD reset
+//!   owns it, so the GT911 INT line is not usable here.
 //! - No RST pin is wired to the GT911 on the T-Deck Plus.
 //!
 //! # Address-select
@@ -55,7 +60,7 @@ use esp_idf_hal::i2c::I2cDriver;
 /// Shared handle to the single I2C1 bus driver.
 ///
 /// The GT911 touch controller (`0x5D`) and the T-Deck Plus keyboard
-/// co-processor (`0x55`) both live on I2C1 (SDA=GPIO18 / SCL=GPIO8).  Because
+/// co-processor (`0x55`) both live on I2C1 (`Role::TouchSda` / `Role::TouchScl`).  Because
 /// the UI runs as a single cooperative task, the bus is software-serialised:
 /// each driver borrows the `RefCell` for the duration of one transaction and
 /// releases it, so the borrows never overlap.  This `Rc<RefCell<…>>` lets both

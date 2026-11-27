@@ -42,15 +42,20 @@
 //!
 //! # T-Deck Plus SX1262 pin mapping
 //! Verified against LilyGo `examples/UnitTest/utilities.h` (Xinyuan-LilyGO/T-Deck).
-//! ```
+//!
+//! The list below is *documentation*: the numbers are **not** duplicated in this
+//! module any more. Each line's single source of truth is the T-Deck Plus claim
+//! table in `firmware_core::board` (`T_DECK_PLUS_CLAIMS`), bound to hardware by
+//! `crate::board_pins` — see ADR-0016 D3 slice (c).
+//! ```text
 //! BOARD_POWERON → GPIO 10   (master peripheral rail; drive HIGH before SPI)
-//! SPI SCK   → GPIO 40       (BOARD_SPI_SCK)
-//! SPI MISO  → GPIO 38       (BOARD_SPI_MISO)
-//! SPI MOSI  → GPIO 41       (BOARD_SPI_MOSI)
-//! SPI CS    → GPIO 9        (RADIO_CS_PIN)
-//! RESET     → GPIO 17       (RADIO_RST_PIN)
-//! BUSY      → GPIO 13       (RADIO_BUSY_PIN)
-//! DIO1/IRQ  → GPIO 45       (RADIO_DIO1_PIN)
+//! SPI SCK   → GPIO 40       (BOARD_SPI_SCK,   Role::RadioSck,  shared with LCD)
+//! SPI MISO  → GPIO 38       (BOARD_SPI_MISO,  Role::RadioMiso, shared with LCD)
+//! SPI MOSI  → GPIO 41       (BOARD_SPI_MOSI,  Role::RadioMosi, shared with LCD)
+//! SPI CS    → GPIO 9        (RADIO_CS_PIN,    Role::RadioCs)
+//! RESET     → GPIO 17       (RADIO_RST_PIN,   Role::RadioRst)
+//! BUSY      → GPIO 13       (RADIO_BUSY_PIN,  Role::RadioBusy)
+//! DIO1/IRQ  → GPIO 45       (RADIO_DIO1_PIN,  Role::RadioDio1 — an S3 boot strap)
 //! ```
 //! The SX1262 reference clock is a TCXO powered from DIO3 — the LilyGo UnitTest
 //! brings the radio up via RadioLib `begin()`, whose default `tcxoVoltage` is
@@ -69,58 +74,13 @@ use firmware_core::radio_wait::{Dio1Wait, Dio1WaitKind, Dio1WaitOutcome};
 
 // ── Pin assignments ───────────────────────────────────────────────────────────
 
-// All pins per LilyGo examples/UnitTest/utilities.h (Xinyuan-LilyGO/T-Deck).
-/// Master peripheral power-enable (BOARD_POWERON) — must be HIGH before SPI.
-#[allow(dead_code)]
-pub const PIN_POWERON: i32 = 10;
-#[allow(dead_code)]
-pub const PIN_SCK: i32 = 40; // BOARD_SPI_SCK
-#[allow(dead_code)]
-pub const PIN_MISO: i32 = 38; // BOARD_SPI_MISO
-#[allow(dead_code)]
-pub const PIN_MOSI: i32 = 41; // BOARD_SPI_MOSI
-#[allow(dead_code)]
-pub const PIN_CS: i32 = 9; // RADIO_CS_PIN
-#[allow(dead_code)]
-pub const PIN_RST: i32 = 17; // RADIO_RST_PIN
-#[allow(dead_code)]
-pub const PIN_BUSY: i32 = 13; // RADIO_BUSY_PIN
-#[allow(dead_code)]
-pub const PIN_DIO1: i32 = 45; // RADIO_DIO1_PIN
-
-/// SPI2 bus-hold GPIO-toggle probe (D9/D11, `docs/perf/collection-kit.md`
-/// Part F). Compiled in only with `--features diagnostics` — see
-/// [`Radio::spi_transfer`]/[`Radio::write_cmd`]'s bracketing and
-/// `docs/perf/ui-perf-baseline.md` §9.1.
-///
-/// **Chosen pin: GPIO 39 (`BOARD_SDCARD_CS` per LilyGo `utilities.h`).**
-/// Rationale, in order:
-/// - **Genuinely free.** MeshCadet has no SD-card driver anywhere in this
-///   workspace (`grep -ri sdcard\|sd_card firmware/src` — no hits); this is
-///   the only pin on the whole board whose *sole* documented function this
-///   firmware does not use for anything, so claiming it perturbs no other
-///   peripheral.
-/// - **Not a strapping pin** (ESP32-S3 strapping is GPIO0/3/45/46 only) and
-///   not one of the fixed USB-D+/D- pins (GPIO19/20, already committed to
-///   `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`) — safe to drive from first boot.
-///   It sits in the same GPIO39-42 JTAG-alternate-function group as
-///   `PIN_SCK`/`PIN_MOSI`/`PIN_POWERON`'s backlight pin (GPIO40-42), all
-///   already repurposed as plain GPIO in this exact firmware — GPIO39
-///   following the same precedent is nothing new for this board.
-/// - **Physically reachable.** It breaks out to the microSD card slot's CS
-///   pad — a standard-pitch solder point on the card slot, not a fine-pitch
-///   IC leg — easy to land a scope hook or probe clip on without disturbing
-///   any active signal.
-/// - **Caveat, stated once here so it travels with the constant:** GPIO39
-///   physically shares SPI2's SCK/MOSI/MISO lines with the LCD and radio
-///   (only CS is dedicated per device). With no microSD card inserted (the
-///   normal state — this firmware never talks to one) the pad is otherwise
-///   unconnected and toggling it is side-effect-free. **Remove any microSD
-///   card before running the Part F probe** — a card left in the slot could
-///   otherwise be woken by the shared clock and drive MISO while the radio
-///   is also on the bus.
-#[allow(dead_code)]
-pub const PIN_SPI_PROBE: i32 = 39; // BOARD_SDCARD_CS, repurposed — see doc above
+// This driver holds no pin numbers and no pin constants. The SX1262's wiring is
+// a board fact, so it lives in `firmware_core::board`'s T-Deck Plus claim table
+// (`Role::RadioSck`/`RadioMosi`/`RadioMiso`/`RadioCs`/`RadioRst`/`RadioBusy`/
+// `RadioDio1`, sourced from LilyGo `examples/UnitTest/utilities.h`) and is bound
+// to hardware by `crate::board_pins`. `Radio::init` receives the RST/BUSY/DIO1
+// pin drivers and the SPI device as arguments, exactly as before; what changed
+// (ADR-0016 D3 slice (c)) is that this module no longer restates the numbers.
 
 // ── Preset constants ──────────────────────────────────────────────────────────
 
@@ -574,10 +534,11 @@ pub struct Radio<'d> {
     rst: PinDriver<'d, Output>,
     busy: PinDriver<'d, Input>,
     dio1: GpioDio1Wait<'d>,
-    /// SPI2 bus-hold probe (D9/D11) — see [`PIN_SPI_PROBE`]'s doc for the
-    /// pin choice and rationale. `--features diagnostics` only; every read
-    /// site is `#[cfg]`-gated the same way, so this field does not exist at
-    /// all in a non-diagnostics build (no idle GPIO claimed in production).
+    /// SPI2 bus-hold probe (D9/D11) — see [`crate::board_pins::spi_probe`]'s
+    /// doc for the pin choice and rationale. `--features diagnostics` only;
+    /// every read site is `#[cfg]`-gated the same way, so this field does not
+    /// exist at all in a non-diagnostics build (no idle GPIO claimed in
+    /// production).
     #[cfg(feature = "diagnostics")]
     probe: PinDriver<'d, Output>,
     /// `true` while the radio is armed in continuous RX (SetRx 0xFFFFFF).
@@ -1073,10 +1034,10 @@ impl<'d> Radio<'d> {
         let mut buf = [0u8; 16];
         let n = data.len().min(16);
         buf[..n].copy_from_slice(&data[..n]);
-        // D9/D11 probe bracket — see `PIN_SPI_PROBE`'s doc. High immediately
-        // before the SPI acquire/wait point, low immediately after the
-        // transaction returns; a probe-pin error is swallowed (`let _ =`) so
-        // a diagnostics-only instrumentation fault can never fail a real SPI
+        // D9/D11 probe bracket — see `crate::board_pins::spi_probe`'s doc. High
+        // immediately before the SPI acquire/wait point, low immediately after
+        // the transaction returns; a probe-pin error is swallowed (`let _ =`)
+        // so a diagnostics-only instrumentation fault can never fail a real SPI
         // transfer. Cost argued in `docs/perf/ui-perf-baseline.md` §9.1 (D9).
         #[cfg(feature = "diagnostics")]
         let _ = self.probe.set_high();

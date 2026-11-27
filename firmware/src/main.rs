@@ -90,7 +90,7 @@ use esp_idf_svc::{
     log::EspLogger,
 };
 use esp_idf_hal::{
-    gpio::{AnyIOPin, PinDriver, Pull},
+    gpio::{AnyIOPin, Pull},
     peripherals::Peripherals,
     spi::{SpiDeviceDriver, SpiDriver, SpiDriverConfig, config::Config as SpiConfig},
     uart::{UartDriver, config::Config as UartConfig},
@@ -132,6 +132,10 @@ use esp_idf_hal::i2c::{I2cDriver, config::Config as I2cConfig};
 use esp_idf_hal::ledc::{LedcTimerDriver, config::TimerConfig as LedcTimerConfig};
 
 mod battery;
+// THE board selection point + the one place `firmware_core::board`'s claim
+// table becomes real `esp-idf-hal` pins (ADR-0016 D3 slice (c)). Every GPIO in
+// this file is named by `Role`, never by number — see that module's doc.
+mod board_pins;
 mod dispatcher;
 mod gps;
 mod gps_baud_store;
@@ -282,6 +286,7 @@ static ROOM_CLOCK_SOURCE: std::sync::Mutex<room_session::ClockSource> =
     std::sync::Mutex::new(room_session::ClockSource::None);
 
 use battery::BatteryDriver;
+use firmware_core::board::Role;
 use firmware_core::region_scope::RegionScope;
 use firmware_core::ui::battery_indicator::level_to_indicator_level;
 use dispatcher::{
@@ -755,6 +760,12 @@ fn run() -> anyhow::Result<()> {
     pm::configure_dynamic_frequency_scaling();
 
     let peripherals = Peripherals::take()?;
+    // The pin tokens are intentionally dropped unused: every driver below is
+    // created from the board table's GPIO number via `board_pins`, not from a
+    // `peripherals.pins.gpioNN` token. Dropping them first makes "no token is
+    // used after this line" explicit to a reader, and it is half of the safety
+    // argument for `AnyIOPin::steal` in that module (`board_pins::any_pin`).
+    let _ = peripherals.pins;
     let _sysloop = EspSystemEventLoop::take()?;
 
     // 2. Load identity
@@ -793,16 +804,17 @@ fn run() -> anyhow::Result<()> {
     let mut contact_display_names: std::collections::HashMap<u8, String> =
         std::collections::HashMap::new();
 
-    // 4. Board peripheral power-enable (BOARD_POWERON = GPIO10).
+    // 4. Board peripheral power-enable (`Role::BoardPowerOn` — BOARD_POWERON).
     //    Must be HIGH before any SPI/UART peripheral traffic, including the
     //    display — moved before the provisioning gate so the display is
     //    initialised on unprovisioned first boot (§A acceptance).
-    let mut board_power = PinDriver::output(peripherals.pins.gpio10)?;
+    let mut board_power = board_pins::output(Role::BoardPowerOn)?;
     board_power.set_high()?;
     esp_idf_hal::delay::FreeRtos::delay_ms(100); // rail + TCXO settle
     let _board_power = board_power; // hold HIGH for program lifetime
 
-    // 5a. SPI2 bus driver — shared between radio (CS=GPIO9) and LCD (CS=GPIO12).
+    // 5a. SPI2 bus driver — shared between the radio and LCD devices (each has
+    //     its own chip-select; see `Role::RadioCs` / `Role::LcdCs`).
     //     Declared here (before the display init below) so its lifetime covers
     //     both the LCD SpiDeviceDriver and the radio SpiDeviceDriver
     //     (registered immediately below, step 5b).
@@ -824,9 +836,9 @@ fn run() -> anyhow::Result<()> {
     // newtype fallback exists if CI disagrees.
     let spi_driver: &'static SpiDriver<'static> = Box::leak(Box::new(SpiDriver::new(
         peripherals.spi2,
-        peripherals.pins.gpio40,          // SCK
-        peripherals.pins.gpio41,          // MOSI
-        Some(peripherals.pins.gpio38),    // MISO
+        board_pins::pin(Role::RadioSck),         // SCK  (shared radio/LCD bus)
+        board_pins::pin(Role::RadioMosi),        // MOSI (shared radio/LCD bus)
+        Some(board_pins::pin(Role::RadioMiso)),  // MISO (shared radio/LCD bus)
         &SpiDriverConfig::new(),
     )?));
 
@@ -841,7 +853,7 @@ fn run() -> anyhow::Result<()> {
     // handle is simply held until then.
     let spi_device = SpiDeviceDriver::new(
         spi_driver,
-        Some(peripherals.pins.gpio9),      // CS
+        Some(board_pins::pin(Role::RadioCs)), // CS
         &SpiConfig::new().baudrate(8u32.MHz().into()),
     )?;
 
@@ -858,11 +870,13 @@ fn run() -> anyhow::Result<()> {
     // to every device registered on a bus regardless of which task/core
     // issues the transaction (see docs/perf/spi2-arbitration-r1.md Q1).
     //
-    // Touch IC: GT911, I2C1, SDA=GPIO18, SCL=GPIO8.
-    // Buzzer: onboard I2S speaker, WS=GPIO5 / BCK=GPIO7 / DOUT=GPIO6 (I2S0).
+    // Touch IC: GT911, I2C1, shared with the ESP32-C3 keyboard co-processor
+    // (`Role::TouchSda` / `Role::TouchScl`).
+    // Buzzer: onboard I2S speaker, I2S0, `Role::I2sWs` / `Role::I2sBck` /
+    // `Role::I2sDout`.
     // CORRECTION: earlier revisions of
     // this comment claimed a passive piezo on GPIO46 driven via LEDC PWM.
-    // That hardware does not exist on the T-Deck / T-Deck Plus — GPIO46 is
+    // That hardware does not exist on the T-Deck / T-Deck Plus — that pin is
     // the keyboard co-processor's interrupt line (`BOARD_KEYBOARD_INT` per
     // LilyGo's own `utilities.h`), not a buzzer. The board's actual — and
     // only — audio-output path is the I2S peripheral driving the onboard
@@ -908,25 +922,26 @@ fn run() -> anyhow::Result<()> {
         // in the cooperative UI loop).
         let i2c1_result = I2cDriver::new(
             peripherals.i2c1,
-            peripherals.pins.gpio18,        // SDA
-            peripherals.pins.gpio8,         // SCL
+            board_pins::pin(Role::TouchSda), // SDA
+            board_pins::pin(Role::TouchScl), // SCL
             &I2cConfig::new().baudrate(100_000u32.Hz()),
         );
 
-        // ── LCD SPI device — shares SPI2 (same bus as radio, CS=GPIO12) ─────
+        // ── LCD SPI device — shares SPI2 (same bus as the radio) ────────────
         // Registration only (like the radio's `spi_device` above); the
         // fallible display BRING-UP transactions run on `ui_task` itself.
         let lcd_spi_result = SpiDeviceDriver::new(
             spi_driver,
-            Some(peripherals.pins.gpio12), // LCD CS
+            Some(board_pins::pin(Role::LcdCs)), // LCD CS
             &SpiConfig::new().baudrate(40u32.MHz().into()),
         );
 
-        let dc  = PinDriver::output(peripherals.pins.gpio11)?; // LCD DC
-        let lcd_rst = PinDriver::output(peripherals.pins.gpio16)?; // LCD RST
-        // Backlight: LEDC PWM on GPIO42 (channel1 / timer1 / 2 kHz / 10-bit / 100% duty).
+        let dc  = board_pins::output(Role::LcdDc)?; // LCD DC
+        let lcd_rst = board_pins::output(Role::LcdRst)?; // LCD RST
+        // Backlight: LEDC PWM on `Role::LcdBacklight` (channel1 / timer1 /
+        // 2 kHz / 10-bit / 100% duty).
         // A plain GPIO set_high() does NOT activate the T-Deck Plus backlight: the
-        // boost converter on GPIO42 needs a PWM switching signal, not static DC.
+        // boost converter on that pin needs a PWM switching signal, not static DC.
         // Channel1 / timer1 are reserved for the backlight; LEDC channel0/timer0
         // are unused by this firmware (the buzzer is I2S, not LEDC — see above).
         let bl_timer = LedcTimerDriver::new(
@@ -936,15 +951,15 @@ fn run() -> anyhow::Result<()> {
                 .resolution(esp_idf_hal::ledc::config::Resolution::Bits10),
         )?;
 
-        // ── I2S buzzer — onboard speaker (WS=GPIO5, BCK=GPIO7, DOUT=GPIO6) ──
+        // ── I2S buzzer — onboard speaker (BCK / WS(LRCK) / DOUT) ─────────────
         // Independent of the touch/display bring-up below; a failure here
         // degrades to visual-only notifications rather than failing UI init
         // entirely (same graceful-degradation pattern as the keyboard probe).
         let buzzer = match ui::BuzzerDriver::new(
             peripherals.i2s0,
-            peripherals.pins.gpio7, // BCK
-            peripherals.pins.gpio5, // WS (LRCK)
-            peripherals.pins.gpio6, // DOUT
+            board_pins::pin(Role::I2sBck),  // BCK
+            board_pins::pin(Role::I2sWs),   // WS (LRCK)
+            board_pins::pin(Role::I2sDout), // DOUT
         ) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -956,24 +971,30 @@ fn run() -> anyhow::Result<()> {
             }
         };
 
-        // ── Trackball — roll (Up=GPIO3/Down=GPIO15/Left=GPIO1/Right=GPIO2) +
-        // center click (GPIO0) — a PARALLEL input modality alongside touch and
-        // the physical keyboard. None of
+        // ── Trackball — roll (Up/Down/Left/Right) + center click — a PARALLEL
+        // input modality alongside touch and the physical keyboard. None of
         // these five GPIOs are claimed anywhere else in this firmware's pin
-        // budget (see `ui::trackball` module doc for the full feasibility
-        // check). Independent of the touch/display bring-up below, same
+        // budget (`board_pins::BOUND_ROLES` proves it at compile time — these
+        // roles and every other bound role resolve to pairwise distinct GPIOs;
+        // see `ui::trackball` module doc for the hardware feasibility check).
+        // Independent of the touch/display bring-up below, same
         // graceful-degradation pattern as the buzzer/keyboard probes: a
         // failure here degrades to touch+keyboard-only, not a headless boot.
         let trackball = match ui::trackball::TrackballDriver::new(
-            peripherals.pins.gpio3,  // Up
-            peripherals.pins.gpio15, // Down
-            peripherals.pins.gpio1,  // Left
-            peripherals.pins.gpio2,  // Right
-            peripherals.pins.gpio0,  // Click
+            board_pins::pin(Role::TrackballUp),    // Up
+            board_pins::pin(Role::TrackballDown),  // Down
+            board_pins::pin(Role::TrackballLeft),  // Left
+            board_pins::pin(Role::TrackballRight), // Right
+            board_pins::pin(Role::TrackballClick), // Click
         ) {
             Ok(t) => {
                 log::info!(
-                    "trackball initialised — Up=GPIO3 Down=GPIO15 Left=GPIO1 Right=GPIO2 Click=GPIO0"
+                    "trackball initialised — Up=GPIO{} Down=GPIO{} Left=GPIO{} Right=GPIO{} Click=GPIO{}",
+                    board_pins::gpio(Role::TrackballUp),
+                    board_pins::gpio(Role::TrackballDown),
+                    board_pins::gpio(Role::TrackballLeft),
+                    board_pins::gpio(Role::TrackballRight),
+                    board_pins::gpio(Role::TrackballClick),
                 );
                 Some(t)
             }
@@ -1008,7 +1029,7 @@ fn run() -> anyhow::Result<()> {
                 rst: lcd_rst,
                 backlight_channel: peripherals.ledc.channel1,
                 backlight_timer: bl_timer,
-                backlight_pin: peripherals.pins.gpio42,
+                backlight_pin: board_pins::pin(Role::LcdBacklight),
                 buzzer,
                 trackball,
             }),
@@ -1605,15 +1626,16 @@ fn run() -> anyhow::Result<()> {
     //     single-threaded. `spi_device` (this task's exclusively-owned
     //     radio SPI handle) is still in scope from there; only the actual
     //     chip bring-up below is new at this point in `run()`.
-    let rst  = PinDriver::output(peripherals.pins.gpio17)?;
-    let busy = PinDriver::input(peripherals.pins.gpio13, Pull::Floating)?;
-    let dio1 = PinDriver::input(peripherals.pins.gpio45, Pull::Floating)?;
+    let rst  = board_pins::output(Role::RadioRst)?;
+    let busy = board_pins::input(Role::RadioBusy, Pull::Floating)?;
+    let dio1 = board_pins::input(Role::RadioDio1, Pull::Floating)?;
 
-    // D9/D11 SPI2 bus-hold probe (`radio::PIN_SPI_PROBE`, GPIO39/BOARD_SDCARD_CS
-    // — see that constant's doc for the pin choice). `--features diagnostics`
-    // only, so a production build claims no extra GPIO.
+    // D9/D11 SPI2 bus-hold probe (`board_pins::spi_probe` — BOARD_SDCARD_CS; see
+    // that function's doc for the pin choice and for why it is the one pin the
+    // board table reserves instead of naming by `Role`). `--features
+    // diagnostics` only, so a production build claims no extra GPIO.
     #[cfg(feature = "diagnostics")]
-    let probe = PinDriver::output(peripherals.pins.gpio39)?;
+    let probe = board_pins::spi_probe()?;
 
     // `ESP_PM_APB_FREQ_MAX` lock the radio brackets every SPI2 transaction
     // with (meshcadet-power-optimization Phase 7 — `pm.rs`'s module doc).
@@ -1630,12 +1652,12 @@ fn run() -> anyhow::Result<()> {
     )?;
     log::info!("radio initialised");
 
-    // 6. Initialise GPS UART1 (GPIO43 TX, GPIO44 RX; baud auto-probed —
-    //    see below).
+    // 6. Initialise GPS UART1 (`Role::GnssTx` / `Role::GnssRx`; baud
+    //    auto-probed — see below).
     //
     // The console has been redirected to USB-Serial-JTAG via
-    // `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in sdkconfig.defaults, so
-    // GPIO43/44 are free for UART1.
+    // `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in sdkconfig.defaults, so the
+    // GNSS UART pins are exclusively available for UART1.
     //
     // The UART is opened at `GPS_BAUD` (= `GPS_BAUD_CANDIDATES[0]`, 9600) but
     // GpsDriver::new() immediately determines the actual rate the module on
@@ -1656,8 +1678,8 @@ fn run() -> anyhow::Result<()> {
     let uart_config = UartConfig::new().baudrate(gps::GPS_BAUD.Hz());
     let gps_uart = UartDriver::new(
         peripherals.uart1,
-        peripherals.pins.gpio43,          // TX: ESP → GPS RX
-        peripherals.pins.gpio44,          // RX: GPS TX → ESP
+        board_pins::pin(Role::GnssTx),    // TX: ESP → GPS RX
+        board_pins::pin(Role::GnssRx),    // RX: GPS TX → ESP
         Option::<AnyIOPin>::None,         // CTS unused (no flow control on either module variant)
         Option::<AnyIOPin>::None,         // RTS unused
         &uart_config,
@@ -1675,7 +1697,7 @@ fn run() -> anyhow::Result<()> {
         (gps::GPS_ACTIVE_WINDOW_MS + gps::GPS_QUIET_INTERVAL_MS) / 1000,
     );
 
-    // 6.5. Initialise the battery ADC (GPIO4 / BOARD_BAT_ADC — see `battery.rs`
+    // 6.5. Initialise the battery ADC (`Role::BatteryAdc` — see `battery.rs`
     // module docs for the hardware-feasibility rationale: plain ADC voltage
     // divider, no PMU/fuel-gauge IC, no pin collision). Propagates on failure,
     // matching this boot sequence's existing convention for peripheral
@@ -1685,7 +1707,7 @@ fn run() -> anyhow::Result<()> {
     // section) — same `.clone()` convention as `GpsDriver::new` above.
     let mut battery = BatteryDriver::new(
         peripherals.adc1,
-        peripherals.pins.gpio4,
+        board_pins::battery_adc(),
         now0,
         nvs_partition.clone(),
     )?;

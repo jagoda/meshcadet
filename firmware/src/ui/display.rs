@@ -6,15 +6,20 @@
 //!
 //! # Pin assignments
 //!
-//! | Signal | GPIO | Notes |
-//! |--------|------|-------|
-//! | SCK    | 40   | Shared SPI2 (also radio) |
-//! | MOSI   | 41   | Shared SPI2 |
-//! | MISO   | 38   | Shared SPI2 |
-//! | CS     | 12   | LCD chip-select (radio CS = GPIO9) |
-//! | DC     | 11   | Data/Command |
-//! | RST    | 16   | Display reset (radio RST = GPIO17) |
-//! | BL     | 42   | Backlight PWM (LEDC ch1/tim1, 2 kHz, full duty = on) |
+//! The panel's wiring is a **board fact** and lives in the T-Deck Plus claim
+//! table in `firmware_core::board`; `crate::board_pins` binds it to hardware.
+//! Every pin below reaches this module as a constructed driver, never as a
+//! number — the table is the single source of truth (ADR-0016 D3 slice (c)).
+//!
+//! | Signal | Role              | Notes |
+//! |--------|-------------------|-------|
+//! | SCK    | `Role::RadioSck`  | Shared SPI2 (also radio) |
+//! | MOSI   | `Role::RadioMosi` | Shared SPI2 |
+//! | MISO   | `Role::RadioMiso` | Shared SPI2 |
+//! | CS     | `Role::LcdCs`     | LCD chip-select (radio CS separate) |
+//! | DC     | `Role::LcdDc`     | Data/Command |
+//! | RST    | `Role::LcdRst`    | Display reset (radio RST separate) |
+//! | BL     | `Role::LcdBacklight` | Backlight PWM (LEDC ch1/tim1, 2 kHz, full duty = on) |
 //!
 //! # Display geometry
 //!
@@ -79,20 +84,21 @@ pub struct TDeckDisplay<'d> {
 impl<'d> TDeckDisplay<'d> {
     /// Initialise the ST7789 display.
     ///
-    /// `spi_device`: SPI device driver for the LCD CS pin on GPIO12.
-    /// `dc`: Data/Command pin (GPIO11).
-    /// `rst`: Display reset pin (GPIO16).
-    /// `backlight_channel`: LEDC channel peripheral (GPIO42 backlight PWM).
+    /// `spi_device`: SPI device driver for the LCD chip-select
+    /// (`Role::LcdCs`).
+    /// `dc`: Data/Command pin (`Role::LcdDc`).
+    /// `rst`: Display reset pin (`Role::LcdRst`).
+    /// `backlight_channel`: LEDC channel peripheral.
     /// `backlight_timer`: Pre-configured LEDC timer driver (2 kHz, 10-bit).
-    /// `backlight_pin`: GPIO42 (consumed by the LEDC driver).
+    /// `backlight_pin`: `Role::LcdBacklight`, consumed by the LEDC driver.
     ///
     /// # Backlight drive method
     ///
-    /// The T-Deck Plus backlight boost converter requires a PWM switching signal on
-    /// GPIO42 — a static GPIO `set_high()` does NOT activate it.  This function
-    /// drives GPIO42 via the LEDC peripheral at 100% duty cycle (full brightness).
-    /// The `LedcDriver` is stored for program lifetime so the PWM signal is never
-    /// interrupted.
+    /// The T-Deck Plus backlight boost converter requires a PWM switching signal
+    /// on `Role::LcdBacklight` — a static GPIO `set_high()` does NOT activate it.
+    /// This function drives that pin via the LEDC peripheral at 100% duty cycle
+    /// (full brightness). The `LedcDriver` is stored for program lifetime so the
+    /// PWM signal is never interrupted.
     ///
     /// # Ordering: controller init + clear BEFORE backlight-on
     ///
@@ -126,8 +132,8 @@ impl<'d> TDeckDisplay<'d> {
         // Bring up the LEDC channel but hold it at ZERO duty (backlight OFF)
         // until the panel's GRAM has been cleared below — see "Ordering"
         // above. A plain GPIO set_high() would be insufficient regardless:
-        // the T-Deck Plus panel uses a boost converter on GPIO42 that needs a
-        // PWM switching input, not DC.
+        // the T-Deck Plus panel uses a boost converter on `Role::LcdBacklight`
+        // that needs a PWM switching input, not DC.
         let mut backlight = LedcDriver::new(backlight_channel, backlight_timer, backlight_pin)
             .map_err(|e| anyhow::anyhow!("backlight LEDC init failed: {:?}", e))?;
         backlight
@@ -212,8 +218,8 @@ impl<'d> TDeckDisplay<'d> {
     pub const BRIGHTNESS_MAX_PCT: u8 = 100;
 
     /// Set the backlight to `percent` (0..=100) of full duty via the LEDC
-    /// PWM channel on GPIO42 (2 kHz, 10-bit timer — `main.rs`'s `bl_timer`
-    /// construction). `percent` is clamped to `0..=100` defensively — a
+    /// PWM channel on `Role::LcdBacklight` (2 kHz, 10-bit timer — `main.rs`'s
+    /// `bl_timer` construction). `percent` is clamped to `0..=100` defensively — a
     /// stray out-of-range value must not compute a duty above
     /// `get_max_duty()` or silently wrap.
     ///
@@ -247,8 +253,8 @@ impl<'d> TDeckDisplay<'d> {
     ///
     /// # Sleep depth
     ///
-    /// This function ONLY changes the GPIO42 LEDC PWM duty cycle — it does
-    /// not touch the ST7789 controller itself. **CORRECTED
+    /// This function ONLY changes the `Role::LcdBacklight` LEDC PWM duty cycle —
+    /// it does not touch the ST7789 controller itself. **CORRECTED
     /// (meshcadet-power-optimization Phase 5):** this doc used to claim the
     /// Slint cooperative render loop "keeps ticking... so the panel is
     /// showing the correct pixels the instant the backlight comes back on,
