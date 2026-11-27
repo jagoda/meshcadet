@@ -632,6 +632,24 @@ jobs:
       - name: cd firmware && bash check-all-features.sh
         run: cd firmware && bash check-all-features.sh
 
+      # Pre-flash identity gate: the app descriptor's version field is a
+      # STATIC per-board slug now (CONFIG_APP_PROJECT_VER_FROM_CONFIG in
+      # firmware/sdkconfig.defaults — see xtask/src/app_desc.rs for why a
+      # value that cannot go stale beats a fresh one that can). Convert the
+      # just-built debug ELF to an app image and fail unless the descriptor
+      # reads "tdeck-plus"; the header timing fields esptool writes here are
+      # irrelevant to the descriptor, which always starts at 0x20.
+      - name: Verify app descriptor board slug (tdeck-plus)
+        run: |
+          set -euo pipefail
+          app_bin="$(mktemp)"
+          trap 'rm -f "$app_bin"' EXIT
+          idf_python="$(find firmware/.embuild "$HOME/.espressif" -maxdepth 4 -type d -name 'idf*_env' -print -quit)/bin/python"
+          "$idf_python" -m esptool --chip esp32s3 elf2image \
+            -o "$app_bin" firmware/target/xtensa-esp32s3-espidf/debug/meshcadet-firmware
+          cargo run -p xtask --bin xtask -- verify-app-desc \
+            --bin "$app_bin" --expect tdeck-plus
+
       # Recomputes the actual RELEASE app-image size from a fresh build and
       # diffs it against the committed baseline
       # (firmware/app-image-budget-baseline.txt), failing loudly past a 5%
