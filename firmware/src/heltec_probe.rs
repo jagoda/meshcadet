@@ -66,6 +66,8 @@ use mipidsi::models::ST7789;
 use mipidsi::options::{Orientation, Rotation};
 use mipidsi::Builder;
 
+use crate::ui::display::{mipidsi_color_order, mipidsi_inversion};
+
 use firmware_core::board::{
     BoardVariant, FemKind, MemoryVariant, PanelVariant, Role, HELTEC_V4_FEM_IDENTIFY_AUX_GPIO,
 };
@@ -73,6 +75,7 @@ use firmware_core::heltec_probe::{
     format_chip, format_done, format_failure, format_fem, format_fem_unread, format_gpio45,
     format_header, format_i2c_scan, format_note, format_panel_drawn, format_panel_gate,
     format_panel_wiring, format_psram, format_vext, panel_gate, ChipFacts, PanelGate,
+    PROBE_PANEL_COLOR_ORDER, PROBE_PANEL_INVERSION,
 };
 
 /// The wiring this build targets: R2 memory part + TFT/touch kit. The FEM
@@ -692,6 +695,16 @@ fn bring_up_panel(
     let mut display = Builder::new(ST7789, interface)
         .display_size(240, 320)
         .orientation(Orientation::new().rotate(Rotation::Deg90))
+        // Stated, not inherited from mipidsi's defaults, and read from the same
+        // constants `format_panel_wiring` prints — so the `inversion=` in the
+        // log is always the polarity this builder actually sent. Historically
+        // these two calls were absent: the run silently took
+        // `ColorInversion::default() == Normal` (INVOFF), the panel showed
+        // complements, and the log could not say whether the probe had driven
+        // INVOFF or INVON. That ambiguity cost a wrong board-table entry — see
+        // `firmware_core::board::HELTEC_V4_TFT_KIT_PANEL`.
+        .color_order(mipidsi_color_order(PROBE_PANEL_COLOR_ORDER))
+        .invert_colors(mipidsi_inversion(PROBE_PANEL_INVERSION))
         .reset_pin(rst)
         .init(&mut delay)
         .map_err(|err| format!("mipidsi ST7789 init: {err:?}"))?;

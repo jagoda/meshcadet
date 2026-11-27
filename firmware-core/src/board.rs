@@ -149,16 +149,42 @@ pub enum PanelColorOrder {
     Bgr,
 }
 
+impl PanelColorOrder {
+    /// Stable spelling for probe/diagnostic output (`color_order=Rgb`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgb => "Rgb",
+            Self::Bgr => "Bgr",
+        }
+    }
+}
+
 /// Whether the panel needs the controller's INVON command to display true
 /// colours.
 ///
-/// This is a **measured** per-panel fact, not a preference. The T-Deck's IPS
-/// ST7789V2 requires `Inverted`; the Heltec V4 TFT kit is the opposite and
-/// requires `Normal`. See [`HELTEC_V4_TFT_KIT_PANEL`].
+/// This is a **measured** per-panel fact, not a preference, and the two boards
+/// happen to agree: both the T-Deck's IPS ST7789V2 and the Heltec V4 TFT kit
+/// require `Inverted`. The Heltec value cost a round trip to get right — see
+/// [`HELTEC_V4_TFT_KIT_PANEL`] for the measurement chain and the reasoning
+/// error that produced a wrong `Normal` here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PanelInversion {
     Normal,
     Inverted,
+}
+
+impl PanelInversion {
+    /// Stable spelling for probe/diagnostic output (`inversion=Normal`).
+    ///
+    /// The probe prints this next to the setting it *actually drove*, so a
+    /// log can never again be read as evidence about the panel while leaving
+    /// the polarity the probe asked for unstated.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Inverted => "Inverted",
+        }
+    }
 }
 
 /// How the panel backlight is driven.
@@ -220,15 +246,31 @@ pub const T_DECK_PLUS_PANEL: PanelProfile = PanelProfile {
 /// logical frame as the T-Deck.
 ///
 /// **Measured on the owner's V4.3 board (2026-11-26), not copied from the
-/// T-Deck:**
-/// - `ColorInversion::Normal` is required. The probe filled the panel with
-///   red/green/blue/white and the panel showed cyan/magenta/yellow/black — an
-///   exact bitwise complement on all four phases, i.e. the opposite polarity
-///   from the T-Deck. (`Inverted` would double-complement this panel back to
-///   the wrong colours.)
-/// - `ColorOrder::Rgb` is correct. A red/blue channel swap would have shown
-///   red as blue, not as cyan; the complement relationship above is inversion,
-///   not channel order, so Rgb is kept.
+/// T-Deck — but the two panels turn out to agree:**
+/// - `Inverted` is required — the same setting the T-Deck uses. This is the
+///   whole story, recorded as the chain rather than as the conclusion, because
+///   an earlier version of this comment got it backwards:
+///   1. The probe filled the panel with red/green/blue/white and it showed
+///      cyan/magenta/yellow/black — an exact bitwise complement on all four
+///      phases (red→cyan, green→magenta, blue→yellow, white→black).
+///   2. That probe run **never called `.invert_colors(...)`**; it only set
+///      `.orientation(...)`. `mipidsi`'s `Options::default()` takes
+///      `ColorInversion::default()`, which is `Normal`, so the probe drove
+///      **INVOFF** (`models::st7789::init` → `SetInvertMode`).
+///   3. Under INVOFF this panel renders complemented. So the panel's native
+///      polarity is *inverted* relative to the framebuffer, and the correct
+///      setting is `Inverted` (INVON), which complements it back.
+///   4. An earlier revision of this comment concluded `Normal` "because this
+///      panel is the opposite of the T-Deck". That assumed the probe had run
+///      with `Inverted`; the assumption was never checked, and it flipped the
+///      answer. A probe which does not report its own inversion setting
+///      cannot distinguish "the panel is inverted" from "we asked it to
+///      invert" — which is exactly the error this comment exists to prevent.
+///      `firmware-core::heltec_probe::format_panel_wiring` now prints
+///      `inversion=` and `color_order=` for that reason.
+/// - `ColorOrder::Rgb` is correct. A red/blue channel swap would show red as
+///   blue, not as cyan; the complement relationship above is inversion, not
+///   channel order, so Rgb is kept.
 /// - `Rotation::Deg90` is the rotation the probe used to draw a 320x240
 ///   landscape frame. Touch orientation is NOT yet verified (slice d1 leaves
 ///   the firmware-core CHSC6x rotation constant untouched).
@@ -242,7 +284,7 @@ pub const HELTEC_V4_TFT_KIT_PANEL: PanelProfile = PanelProfile {
     native_height: 320,
     rotation: PanelRotation::Deg90,
     color_order: PanelColorOrder::Rgb,
-    inversion: PanelInversion::Normal,
+    inversion: PanelInversion::Inverted,
     offset_x: 0,
     offset_y: 0,
     spi_baud_hz: 40_000_000,
@@ -3205,10 +3247,11 @@ mod tests {
         assert_eq!(tdeck.spi_baud_hz, 40_000_000);
         assert_eq!(tdeck.backlight, PanelBacklightMode::Pwm);
 
-        // Heltec V4 TFT kit: measured on the owner's V4.3 board. Inversion is
-        // the OPPOSITE of the T-Deck (probe red/green/blue/white rendered
-        // cyan/magenta/yellow/black); colour order stays Rgb because a channel
-        // swap would map red to blue, not to cyan.
+        // Heltec V4 TFT kit: measured on the owner's V4.3 board. Both boards
+        // need Inverted (see the chain on HELTEC_V4_TFT_KIT_PANEL); colour
+        // order stays Rgb because a channel swap would map red to blue, not to
+        // cyan. The inversion values themselves are pinned by
+        // `panel_inversion_values_are_measured_facts` below.
         for memory in ALL_MEMORY_VARIANTS {
             let kit = heltec(*memory, PanelVariant::TftKit)
                 .panel_profile()
@@ -3217,11 +3260,10 @@ mod tests {
             assert_eq!(kit.logical_size(), (320, 240));
             assert_eq!(kit.rotation, PanelRotation::Deg90);
             assert_eq!(kit.color_order, PanelColorOrder::Rgb);
-            assert_eq!(kit.inversion, PanelInversion::Normal);
+            assert_eq!(kit.inversion, PanelInversion::Inverted);
             assert_eq!((kit.offset_x, kit.offset_y), (0, 0));
             assert_eq!(kit.spi_baud_hz, 40_000_000);
             assert_eq!(kit.backlight, PanelBacklightMode::Digital);
-            assert_ne!(kit.inversion, tdeck.inversion);
         }
 
         // The bare OLED is not the ST7789 UI panel.
@@ -3229,6 +3271,67 @@ mod tests {
             heltec(MemoryVariant::R2, PanelVariant::Bare).panel_profile(),
             None
         );
+    }
+
+    /// Both panels' inversion values are **measured hardware facts**, not
+    /// defaults and not a shared "obvious" constant, so they are pinned on
+    /// their own: an edit that flips one to cure a colour symptom has to
+    /// delete a test whose comment says what it is overriding.
+    ///
+    /// They agree today. That is a coincidence of two independent
+    /// measurements, not an inheritance: see the chain recorded on
+    /// [`HELTEC_V4_TFT_KIT_PANEL`] — an earlier revision of this table read
+    /// the same probe run as proof of `Normal` because it assumed the probe
+    /// had driven `Inverted`.
+    #[test]
+    fn panel_inversion_values_are_measured_facts() {
+        assert_eq!(
+            T_DECK_PLUS_PANEL.inversion,
+            PanelInversion::Inverted,
+            "T-Deck Plus ST7789V2 needs INVON; measured, see \
+             docs/hil-real-mesh-procedure.md §M"
+        );
+        assert_eq!(
+            HELTEC_V4_TFT_KIT_PANEL.inversion,
+            PanelInversion::Inverted,
+            "Heltec V4 TFT kit needs INVON: the probe ran at mipidsi's default \
+             Normal (INVOFF) and the panel rendered complements, so the panel's \
+             own polarity is inverted — the same setting as the T-Deck"
+        );
+        assert_eq!(
+            T_DECK_PLUS_PANEL.inversion, HELTEC_V4_TFT_KIT_PANEL.inversion,
+            "these agree today, but each is an independent measurement; if one \
+             changes, re-measure that panel rather than copying the other"
+        );
+
+        // …and the driver must actually receive them through the variant
+        // lookup, not just from the bare constants.
+        assert_eq!(
+            BoardVariant::TDeckPlus
+                .panel_profile()
+                .expect("T-Deck has a panel profile")
+                .inversion,
+            PanelInversion::Inverted
+        );
+        for memory in ALL_MEMORY_VARIANTS {
+            assert_eq!(
+                heltec(*memory, PanelVariant::TftKit)
+                    .panel_profile()
+                    .expect("TFT kit has a panel profile")
+                    .inversion,
+                PanelInversion::Inverted
+            );
+        }
+    }
+
+    /// The probe prints these spellings verbatim, so they are part of the log
+    /// contract rather than an internal detail.
+    #[test]
+    fn panel_facts_have_stable_probe_spellings() {
+        assert_eq!(PanelInversion::Normal.as_str(), "Normal");
+        assert_eq!(PanelInversion::Inverted.as_str(), "Inverted");
+        assert_eq!(PanelColorOrder::Rgb.as_str(), "Rgb");
+        assert_eq!(PanelColorOrder::Bgr.as_str(), "Bgr");
     }
 
     #[test]

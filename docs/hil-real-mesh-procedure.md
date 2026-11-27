@@ -558,6 +558,15 @@ suspect `ColorInversion` reverted to `Normal` (or removed) in
 point of truth for inversion polarity (no compensating pixel-value inversion
 elsewhere in the pixel-push path).
 
+The Heltec V4 TFT kit is a **separate measurement that landed on the same
+polarity**: `HELTEC_V4_TFT_KIT_PANEL` is `Inverted` too. An earlier version of
+that table said `Normal` because the probe run that produced the numbers
+(red/green/blue/white → cyan/magenta/yellow/black, an exact complement) did not
+state which inversion it had driven; it had driven `Normal` (mipidsi's
+default). The probe's `probe: panel wire ...` line now carries
+`inversion=`/`color_order=`, so check those before reading any colour result as
+evidence about a panel.
+
 ### N. Red/blue channel swap corrected
 
 Regression check for the corrected subpixel order: with the §M inversion fix

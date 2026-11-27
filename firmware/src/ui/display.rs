@@ -103,14 +103,14 @@ const fn mipidsi_orientation(rotation: PanelRotation) -> Orientation {
     Orientation::new().rotate(mipidsi_rotation(rotation))
 }
 
-const fn mipidsi_color_order(order: PanelColorOrder) -> ColorOrder {
+pub(crate) const fn mipidsi_color_order(order: PanelColorOrder) -> ColorOrder {
     match order {
         PanelColorOrder::Rgb => ColorOrder::Rgb,
         PanelColorOrder::Bgr => ColorOrder::Bgr,
     }
 }
 
-const fn mipidsi_inversion(inversion: PanelInversion) -> ColorInversion {
+pub(crate) const fn mipidsi_inversion(inversion: PanelInversion) -> ColorInversion {
     match inversion {
         PanelInversion::Normal => ColorInversion::Normal,
         PanelInversion::Inverted => ColorInversion::Inverted,
@@ -204,9 +204,9 @@ impl<'d> TDeckDisplay<'d> {
             .orientation(mipidsi_orientation(PANEL.rotation))
             // Panel facts come from the board table. The T-Deck profile's
             // values are the ones this driver shipped before the move
-            // (Rgb + Inverted + Deg90); the Heltec profile is Rgb + Normal +
-            // Deg90, measured on the owner's V4.3 panel (see that profile's
-            // doc).
+            // (Rgb + Inverted + Deg90). The Heltec profile is Rgb + Inverted +
+            // Deg90 too — the same setting, but measured separately on the
+            // owner's V4.3 panel (see that profile's doc for the chain).
             .display_offset(PANEL.offset_x, PANEL.offset_y)
             // BUG FIX: the T-Deck
             // Plus ST7789V2 panel is wired RGB, not BGR — `ColorOrder::Rgb`
@@ -471,12 +471,19 @@ impl<'d> TDeckDisplay<'d> {
 /// The Heltec kit's ST7789 on its own SPI3 bus (write-only, no MISO), with a
 /// **digital** backlight on GPIO21.
 ///
-/// The panel facts (240x320 native, `Deg90`, `Rgb`, `Normal` inversion, 40 MHz)
-/// come from [`PANEL`] / [`HELTEC_V4_TFT_KIT_PANEL`], not from constants in this
-/// file. The inversion is the measured difference from the T-Deck: the probe
-/// filled red/green/blue/white and the panel showed cyan/magenta/yellow/black,
-/// an exact bitwise complement, so this panel needs `Normal` where the T-Deck
-/// needs `Inverted`.
+/// The panel facts (240x320 native, `Deg90`, `Rgb`, `Inverted` inversion,
+/// 40 MHz) come from [`PANEL`] / [`HELTEC_V4_TFT_KIT_PANEL`], not from
+/// constants in this file.
+///
+/// The inversion is a measured fact whose first reading was misread. The probe
+/// filled red/green/blue/white and the panel showed
+/// cyan/magenta/yellow/black — an exact bitwise complement — but that probe
+/// never called `.invert_colors(...)`, so it ran at mipidsi's default
+/// `Normal` (INVOFF). Under INVOFF this panel renders complemented, therefore
+/// it needs `Inverted` (INVON), which is the **same** setting the T-Deck uses.
+/// [`HELTEC_V4_TFT_KIT_PANEL`] records the full chain; the driver-side history
+/// of getting this wrong is the reason `heltec_probe::format_panel_wiring`
+/// now prints `inversion=` alongside the wiring it drove.
 ///
 /// The backlight is driven **digital on/off**. The probe only ever drove it
 /// static HIGH; PWM dimming is unproven on this panel, so `set_brightness`
@@ -531,10 +538,11 @@ impl<'d> HeltecDisplay<'d> {
             .orientation(mipidsi_orientation(PANEL.rotation))
             .display_offset(PANEL.offset_x, PANEL.offset_y)
             .color_order(mipidsi_color_order(PANEL.color_order))
-            // MEASURED, not chosen: this panel is the opposite polarity from
-            // the T-Deck (probe phases rendered as an exact bitwise
-            // complement). `Normal` sends INVOFF; `Inverted` would complement
-            // the already-complemented panel and show wrong colours.
+            // MEASURED, not chosen: the probe drove this panel with INVOFF
+            // (mipidsi's default) and every phase came back as its exact
+            // bitwise complement, so the panel's own polarity is inverted and
+            // it needs INVON. Same setting as the T-Deck, arrived at
+            // independently — see `HELTEC_V4_TFT_KIT_PANEL`.
             .invert_colors(mipidsi_inversion(PANEL.inversion))
             .reset_pin(rst)
             .init(&mut FreeRtos)
