@@ -396,7 +396,14 @@ fn process_frame(
             log::info!("prov_server: QUERY_CONTACTS — {} contact(s)", cnt);
             for i in 0..cnt {
                 let c = &staging.contacts[i];
-                let name = &c.display_name[..c.display_name_len as usize];
+                // Clamp against the backing array: the staging copy is
+                // filled from decode-validated frames today, but this is a
+                // `ProvisionedConfig`-shaped record and must never be the
+                // thing that panics (`panic = "abort"` ⇒ boot loop) if a
+                // stored record reaches it. Mirrors `admin_server`'s
+                // QUERY_CONTACTS clamp.
+                let name_len = (c.display_name_len as usize).min(c.display_name.len());
+                let name = &c.display_name[..name_len];
                 let mut pbuf = [0u8; 80];
                 let plen = encode_rsp_contact(i as u8, &c.pubkey, c.telemetry_enable, name, &mut pbuf);
                 send_frame(out, FRAME_RSP_CONTACT, &pbuf[..plen])?;
@@ -411,7 +418,8 @@ fn process_frame(
             for i in 0..cnt {
                 let ch = &staging.channels[i];
                 let hash = channel_hash_var(&ch.secret[..ch.key_len_resolved()]);
-                let name = &ch.name[..ch.name_len as usize];
+                let name_len = (ch.name_len as usize).min(ch.name.len());
+                let name = &ch.name[..name_len];
                 let mut pbuf = [0u8; 80];
                 let plen = encode_rsp_channel(i as u8, hash, ch.key_len, ch.primary, name, &mut pbuf);
                 send_frame(out, FRAME_RSP_CHANNEL, &pbuf[..plen])?;

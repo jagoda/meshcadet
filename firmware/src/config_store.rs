@@ -55,11 +55,18 @@ pub fn is_provisioned(nvs_partition: EspNvsPartition<NvsDefault>) -> Result<bool
 /// deserialises without error. Accepts both the current ([`CFG_VERSION`])
 /// and the pre-room-server ([`CFG_VERSION_V2`]) blob format — see
 /// [`firmware_core::config_store`]'s "Forward migration" doc section;
-/// [`deserialize_config`] itself dispatches on the version byte.
+/// [`deserialize_config_checked`] itself dispatches on the version byte.
+///
+/// A record that is *rejected* (malformed lengths/counts, unknown version,
+/// truncated) is logged with the offending field named, reported as
+/// `Ok(None)`, and has the provisioned flag CLEARED so the next boot comes up
+/// UNPROVISIONED — REJECT AND FALL BACK, never a half-applied config. See
+/// [`firmware_core::config_store`]'s "Validation at the storage boundary"
+/// doc section.
 pub fn load_provisioned_config(
     nvs_partition: EspNvsPartition<NvsDefault>,
 ) -> Result<Option<ProvisionedConfig>, EspError> {
-    let nvs = EspNvs::new(nvs_partition, NVS_NAMESPACE, true)?;
+    let nvs = EspNvs::new(nvs_partition.clone(), NVS_NAMESPACE, true)?;
 
     // Check the provisioned flag first.
     if nvs.get_u8(NVS_KEY_PROV_FLAG)?.unwrap_or(0) != 1 {
@@ -73,29 +80,51 @@ pub fn load_provisioned_config(
     // constrained pthread stack (`admin_server`/`prov_server` both call
     // through here).
     let mut blob = vec![0u8; MAX_BLOB_LEN].into_boxed_slice();
-    match nvs.get_blob(NVS_KEY_CFG_BLOB, &mut blob)? {
-        Some(bytes)
-            if !bytes.is_empty() && (bytes[0] == CFG_VERSION || bytes[0] == CFG_VERSION_V2) =>
-        {
-            match deserialize_config(bytes) {
-                Some(cfg) => Ok(Some(cfg)),
-                None => {
-                    log::warn!("config_store: blob deserialization failed — treating as unprovisioned");
-                    Ok(None)
-                }
-            }
-        }
-        Some(bytes) => {
-            log::warn!(
-                "config_store: blob version mismatch or truncated ({} bytes, version=0x{:02x}) — reprovisioning required",
-                bytes.len(),
-                bytes.first().copied().unwrap_or(0xFF)
-            );
-            Ok(None)
-        }
+    let bytes = match nvs.get_blob(NVS_KEY_CFG_BLOB, &mut blob)? {
+        Some(bytes) => bytes,
         None => {
             // Provisioned flag was set but blob is missing — inconsistent NVS state.
             log::warn!("config_store: prov flag set but cfg_blob absent — treating as unprovisioned");
+            return Ok(None);
+        }
+    };
+
+    // REJECT AND FALL BACK — never a half-configured device.
+    //
+    // The stored record is hostile input (a torn write, a partially-written
+    // blob from an older build, bit rot): `deserialize_config_checked`
+    // validates every count/length/selector byte against its capacity and
+    // against the real buffer length before any of it is trusted, and reports
+    // WHICH field was inconsistent. A record that fails is not repaired and
+    // not partially applied — the device comes up UNPROVISIONED, which is a
+    // recoverable state (the host can re-provision), unlike a boot loop from
+    // a panic on an unvalidated length field.
+    match deserialize_config_checked(bytes) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(reason) => {
+            log::warn!(
+                "config_store: stored config REJECTED — {reason} ({} bytes) — \
+                 treating device as UNPROVISIONED; re-provisioning required",
+                bytes.len()
+            );
+            // Make "absent" true rather than merely reported: clear the
+            // provisioned flag so the NEXT boot enters the unprovisioned /
+            // provisioning path instead of claiming to be provisioned while
+            // enforcing an empty contact allowlist (a state indistinguishable
+            // from a healthy device with no contacts — the exact confusion the
+            // field report chased). This boot has already passed the gate, so
+            // it finishes with no contacts and drops all DMs: the safe
+            // direction. `is_provisioned` thereafter reports false, and this
+            // same record is never loaded again.
+            match clear_provisioned_flag(nvs_partition) {
+                Ok(()) => log::warn!(
+                    "config_store: provisioned flag cleared — next boot enters the unprovisioned path"
+                ),
+                Err(e) => log::error!(
+                    "config_store: could not clear the provisioned flag ({e:?}) — this record \
+                     will be rejected again next boot"
+                ),
+            }
             Ok(None)
         }
     }
@@ -122,7 +151,24 @@ pub fn save_provisioned_config(
     // those threads already have resident, so a 3544 B stack array here was
     // the dominant transient contributor to the boot-time stack overflow.
     let mut blob = vec![0u8; MAX_BLOB_LEN].into_boxed_slice();
-    let blob_len = serialize_config(config, &mut blob);
+    // `serialize_config_into` is TOTAL and clamps: every count is bounded by
+    // its capacity and every length/selector field is normalised to a value
+    // this firmware's own loader accepts (see `firmware_core::config_store`'s
+    // "Validation at the storage boundary" doc). So a `config` corrupted in
+    // memory can never write past `blob`, and can never persist a record that
+    // bricks the next boot. The buffer is exactly `MAX_BLOB_LEN`, so `None`
+    // is structurally unreachable here; refuse to commit rather than write a
+    // short/empty blob if that ever changes.
+    let Some(blob_len) = serialize_config_into(config, &mut blob) else {
+        // ESP_ERR_INVALID_SIZE is the closest existing code for "the data
+        // could not be represented at the size the store requires".
+        const REFUSED: esp_idf_svc::sys::esp_err_t = esp_idf_svc::sys::ESP_ERR_INVALID_SIZE;
+        log::error!(
+            "config_store: codec refused to serialise into a {}-byte buffer — config NOT committed",
+            MAX_BLOB_LEN
+        );
+        return Err(EspError::from_infallible::<REFUSED>());
+    };
 
     // Write the blob first, then the flag (atomicity property).
     nvs.set_blob(NVS_KEY_CFG_BLOB, &blob[..blob_len])?;
@@ -143,10 +189,10 @@ pub fn save_provisioned_config(
 /// After this call, `is_provisioned` returns `false` and the next boot enters
 /// the UNPROVISIONED state.
 ///
-/// No caller today — there is no factory-reset trigger anywhere in the
-/// firmware (no menu row, no host command) yet. Kept as the primitive that
-/// feature will need.
-#[allow(dead_code)]
+/// Two callers, both "treat the stored config as absent" rather than a
+/// factory reset: [`load_provisioned_config`]'s malformed-record rejection
+/// path (the self-healing fallback — see its doc), and any future factory
+/// reset trigger (still none: no menu row, no host command).
 pub fn clear_provisioned_flag(nvs_partition: EspNvsPartition<NvsDefault>) -> Result<(), EspError> {
     let nvs = EspNvs::new(nvs_partition, NVS_NAMESPACE, true)?;
     nvs.set_u8(NVS_KEY_PROV_FLAG, 0)?;

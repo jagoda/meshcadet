@@ -1409,8 +1409,17 @@ fn run() -> anyhow::Result<()> {
                                 cfg.contacts[i].telemetry_enable,
                             );
                             let hash = cfg.contacts[i].pub_hash();
+                            // Clamp against the backing array (defense in depth):
+                            // `deserialize_config_checked` already rejects a blob
+                            // whose `display_name_len` exceeds `MAX_NAME_LEN`, so a
+                            // config that reaches here is in-bounds by contract —
+                            // but this slice must never be the thing that panics
+                            // at boot (`panic = "abort"` ⇒ boot loop) if some
+                            // future writer bypasses that validator. Same clamp as
+                            // `admin_server`'s QUERY_CONTACTS handler.
                             let display_name = if cfg.contacts[i].display_name_len > 0 {
-                                let len = cfg.contacts[i].display_name_len as usize;
+                                let len = (cfg.contacts[i].display_name_len as usize)
+                                    .min(cfg.contacts[i].display_name.len());
                                 String::from_utf8_lossy(
                                     &cfg.contacts[i].display_name[..len]
                                 ).into_owned()
@@ -1526,7 +1535,9 @@ fn run() -> anyhow::Result<()> {
                                     let kl = (ch.key_len as usize).min(ch.secret.len());
                                     let ch_hash = channel_hash_var(&ch.secret[..kl]);
                                     let name = if ch.name_len > 0 {
-                                        let len = ch.name_len as usize;
+                                        // Clamped for the same reason as the
+                                        // contact display name above.
+                                        let len = (ch.name_len as usize).min(ch.name.len());
                                         String::from_utf8_lossy(&ch.name[..len]).into_owned()
                                     } else {
                                         format!("ch {:02x}", ch_hash)
