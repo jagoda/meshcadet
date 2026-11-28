@@ -820,7 +820,18 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        board_pins::heltec_early_init()?
+        // Seam checkpoint 1/3: the baseline, before any board pin or rail is
+        // touched. See `psram_seam_report` — the PSRAM heap in this build
+        // starts on the page immediately after the flash `.rodata` mapping, so
+        // this logs the exact addresses and proves the page is usable now.
+        board_pins::psram_seam_report("pre-early-init");
+        let hold = board_pins::heltec_early_init()?;
+        // Seam checkpoint 2/3: after the FEM/Vext pin work, which is the only
+        // code in this build that reconfigures pads the ESP32-S3R2 shares with
+        // its external-memory bus (GPIO33-37 are free only because this build
+        // selects QUAD PSRAM — see `sdkconfig.heltec-v4.defaults`).
+        board_pins::psram_seam_report("post-early-init");
+        hold
     };
 
     // 2. Load identity
@@ -1145,6 +1156,15 @@ fn run() -> anyhow::Result<()> {
 
         // Bundled behind one `Box` — not passed as separate by-value
         // arguments — see `ui_task::UiHardware`'s doc for why.
+        //
+        // Seam checkpoint 3/3: every driver this boot registers is in place and
+        // the UI task (whose Slint buffers are the app's first allocations
+        // large enough for `malloc` to place in PSRAM —
+        // `SPIRAM_MALLOC_ALWAYSINTERNAL` is 16384) is about to start. If the
+        // boot dies at the seam after this line, it dies in the UI's own first
+        // PSRAM use, not in board bring-up.
+        #[cfg(feature = "board-heltec-v4")]
+        board_pins::psram_seam_report("pre-ui-spawn");
         ui_task::spawn(
             Box::new(ui_task::UiHardware {
                 i2c1: i2c1_result,
