@@ -178,5 +178,16 @@ protocol = { path = "../protocol" }
 opt-level = "s"
 
 [profile.dev]
-# esp-idf needs opt-level >= 1 to avoid stack overflows in debug.
-opt-level = 1
+# esp-idf needs opt-level >= 1 to avoid stack overflows in debug, but `1` is
+# not size-viable for this UI: measured at 8dc18af, the default-feature dev app
+# image was 7,223,232 B and the board-heltec-v4 one 7,192,256 B — both ~115% of
+# the 6,291,456 B `factory` partition, so a `cargo run` dev build could not be
+# flashed at all. `"s"` is still >= 1 and matching the release profile's codegen
+# brought both back under 85% (see the measurement notes in the task record).
+# Debug assertions/overflow checks are disabled for the same reason: they
+# added ~1.0 MB of loadable text/rodata on top of the `"s"` codegen and left
+# the dev image at 6,089,200 B (96.8% of the partition). The dev profile
+# keeps full debuginfo and `cargo run` semantics; it is not a release build.
+opt-level = "s"
+debug-assertions = false
+overflow-checks = false

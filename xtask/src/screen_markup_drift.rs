@@ -280,6 +280,11 @@ const BINDINGS: &[Binding] = &[
         substitutions: CONTACT_LIST_SUBS,
     },
     Binding {
+        screen: "contact_list_portrait.rs",
+        rig: "contact_list_portrait_promo.rs",
+        substitutions: CONTACT_LIST_SUBS,
+    },
+    Binding {
         screen: "message_view.rs",
         rig: "message_view_promo.rs",
         substitutions: MESSAGE_VIEW_SUBS,
