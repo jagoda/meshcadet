@@ -31,10 +31,30 @@ silently outside the pixel gate.
 | Screen | Render | Firmware module (Heltec) | Landscape module (T-Deck) |
 |---|---|---|---|
 | Message view | [`message_view.png`](message_view.png) | `screens/message_view_portrait.rs` | `screens/message_view.rs` |
-| Admin menu | `admin_menu.png` | `screens/admin_menu_portrait.rs` | `screens/admin_menu.rs` |
-| GPS status | `gps_status.png` | `screens/gps_status_portrait.rs` | `screens/gps_status.rs` |
-| PIN entry | `pin_entry.png` | `screens/pin_entry_portrait.rs` | `screens/pin_entry.rs` |
-| Lock | `lock.png` | `screens/lock_portrait.rs` | `screens/lock.rs` |
+| Admin menu | [`admin_menu.png`](admin_menu.png) | `screens/admin_menu_portrait.rs` | `screens/admin_menu.rs` |
+| GPS status | [`gps_status.png`](gps_status.png) | `screens/gps_status_portrait.rs` | `screens/gps_status.rs` |
+| PIN entry | [`pin_entry.png`](pin_entry.png) | `screens/pin_entry_portrait.rs` | `screens/pin_entry.rs` |
+| Lock | [`lock.png`](lock.png) | `screens/lock_portrait.rs` | `screens/lock.rs` |
+
+### What each arrangement does
+
+- **Message view** — 44px `StatusBar`, 28px bubble gutters with 12px inner
+  padding (`MessageBubble` overrides), 52px bottom bar holding a 150x44 Write
+  pill. The landscape 120x28 pill was under the 44px touch floor.
+- **Admin menu** (ADR-0018 D7) — every row is `SettingsRow { stacked: true }`:
+  label over a right-aligned control cluster, 72px per row, steppers at 44x44
+  instead of 28x28. Eight rows are 576px in a 276px viewport, so **3.8 rows are
+  visible instead of 6.9** — the recorded cost of the stacking.
+- **GPS status** — the rows were already a label-over-value stack, so this is a
+  numbers reflow: 60px rows (76 for the three-line time-sync row), 20px icons,
+  and `value-elide` on, because `"48.117300, 11.516667 (age 42s)"` needs ~250px
+  and the 240px frame leaves ~194px beside the icon column. A fresh fix fits.
+- **PIN entry** — 44px keys (the touch floor the landscape frame cannot afford)
+  laid out at ~51px rows and 72px columns, a 40px dot row with 22px dots, and a
+  44x44 cancel target. Nothing on the screen is under 44px.
+- **Lock** — the same keypad geometry as PIN entry; the D4 backoff countdown
+  fills the pad's stretched allocation, so both lockout states fill the frame.
+  No cancel affordance (D7), and the waiting-message badge is a 44x24 pill.
 
 `firmware/src/ui/screens/mod.rs` compiles exactly one of each pair, selected by
 the `board-heltec-v4` feature (ADR-0016 D6's compile-time-selection pattern),

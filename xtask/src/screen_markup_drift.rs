@@ -185,10 +185,8 @@ const PORTRAIT_BACKDROP_LITERAL_BOUND: Substitution = Substitution {
     ],
 };
 
-const PORTRAIT_BACKDROP_SUBS: &[&Substitution] = &[
-    &BACKDROP_PROPERTY_OMITTED,
-    &PORTRAIT_BACKDROP_LITERAL_BOUND,
-];
+const PORTRAIT_BACKDROP_SUBS: &[&Substitution] =
+    &[&BACKDROP_PROPERTY_OMITTED, &PORTRAIT_BACKDROP_LITERAL_BOUND];
 
 // ── compose.rs -> compose_promo.rs ───────────────────────────────────────
 

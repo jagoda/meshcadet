@@ -33,16 +33,22 @@
 
 use std::path::PathBuf;
 
+use ui_sim::admin_menu_portrait_promo::{AdminMenuPortraitPromoFrame, PromoAdminState};
+use ui_sim::gps_status_portrait_promo::GpsStatusPortraitPromoFrame;
+use ui_sim::lock_portrait_promo::LockPortraitPromoFrame;
 use ui_sim::message_view_portrait_promo::{
     framebuffer_to_rgb_image, MessageViewPortraitPromoFrame, PromoMessage,
 };
-use ui_sim::admin_menu_portrait_promo::AdminMenuPortraitPromoFrame;
-use ui_sim::gps_status_portrait_promo::GpsStatusPortraitPromoFrame;
-use ui_sim::lock_portrait_promo::LockPortraitPromoFrame;
 use ui_sim::pin_entry_portrait_promo::PinEntryPortraitPromoFrame;
 
 /// Every screen this binary can render, in help-message order.
-const SCREENS: &[&str] = &["message_view", "admin_menu", "gps_status", "pin_entry", "lock"];
+const SCREENS: &[&str] = &[
+    "message_view",
+    "admin_menu",
+    "gps_status",
+    "pin_entry",
+    "lock",
+];
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -155,7 +161,11 @@ fn main() {
             // A stale-fix snapshot: the aged coordinate line is the one string
             // that elides at 240px, so the reviewed render shows that case
             // rather than hiding it.
-            frame.set_status_texts("Fix acquired", "8 satellites", "48.117300, 11.516667 (age 42s)");
+            frame.set_status_texts(
+                "Fix acquired",
+                "8 satellites",
+                "48.117300, 11.516667 (age 42s)",
+            );
             frame.set_clock_texts("GPS time", "2026-07-15 14:32:10 UTC", "synced 5s ago");
             frame.set_signal_level(4);
             frame.set_battery_level(4);
@@ -176,18 +186,20 @@ fn main() {
             // The default settings state, with the battery row carrying a
             // realistic (long) HIL state vector so the value line's elide is
             // visible in the reviewed render.
-            frame.set_state(
-                true,
-                false,
-                30,
-                "30s",
-                true,
-                300,
-                "300s",
-                100,
-                "100%",
-                "0x0 battery present, 3.92V",
-            );
+            frame.set_state(&PromoAdminState {
+                notif_visual: true,
+                notif_audible: false,
+                screen_sleep_s: 30,
+                screen_sleep_display: "30s",
+                lock_enabled: true,
+                lock_timeout_s: 300,
+                lock_timeout_display: "300s",
+                backlight_brightness: 100,
+                backlight_brightness_display: "100%",
+                // A realistic (long) HIL state vector, so the value line's
+                // elide is visible in the reviewed render.
+                battery_display: "0x0 battery present, 3.92V",
+            });
             // Highlight the first toggle row, but do NOT scroll: the reviewed
             // render should show the top of the list (including the battery
             // info row with its long value), which is what the scroll-into-view
@@ -221,12 +233,8 @@ fn main() {
     ]
     .iter()
     .collect();
-    std::fs::create_dir_all(out_path.parent().unwrap()).expect("create docs/renders/portrait-screens");
+    std::fs::create_dir_all(out_path.parent().unwrap())
+        .expect("create docs/renders/portrait-screens");
     img.save(&out_path).expect("write portrait render PNG");
-    println!(
-        "wrote {} ({}x{})",
-        out_path.display(),
-        width,
-        height
-    );
+    println!("wrote {} ({}x{})", out_path.display(), width, height);
 }

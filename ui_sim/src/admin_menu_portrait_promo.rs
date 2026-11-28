@@ -303,6 +303,22 @@ slint::slint! {
     }
 }
 
+/// The settings state a rendered portrait admin menu shows — the same fields
+/// `UiRuntime::navigate_to_admin_menu` pushes into the real screen, with the
+/// display strings the Rust-side `format_*` helpers produce.
+pub struct PromoAdminState {
+    pub notif_visual: bool,
+    pub notif_audible: bool,
+    pub screen_sleep_s: i32,
+    pub screen_sleep_display: &'static str,
+    pub lock_enabled: bool,
+    pub lock_timeout_s: i32,
+    pub lock_timeout_display: &'static str,
+    pub backlight_brightness: i32,
+    pub backlight_brightness_display: &'static str,
+    pub battery_display: &'static str,
+}
+
 struct AdminMenuPortraitPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -347,31 +363,25 @@ impl AdminMenuPortraitPromoFrame {
     }
 
     /// Seed the toggles/steppers the way `UiRuntime::navigate_to_admin_menu`
-    /// does (value + preformatted display string).
-    pub fn set_state(
-        &self,
-        notif_visual: bool,
-        notif_audible: bool,
-        screen_sleep_s: i32,
-        screen_sleep_display: &str,
-        lock_enabled: bool,
-        lock_timeout_s: i32,
-        lock_timeout_display: &str,
-        brightness: i32,
-        brightness_display: &str,
-        battery_display: &str,
-    ) {
-        self.ui.set_notif_visual(notif_visual);
-        self.ui.set_notif_audible(notif_audible);
-        self.ui.set_screen_sleep_timeout_s(screen_sleep_s);
-        self.ui.set_screen_sleep_display(screen_sleep_display.into());
-        self.ui.set_lock_enabled(lock_enabled);
-        self.ui.set_lock_timeout_s(lock_timeout_s);
-        self.ui.set_lock_timeout_display(lock_timeout_display.into());
-        self.ui.set_backlight_brightness(brightness);
+    /// does (raw value + preformatted display string for each stepper).
+    ///
+    /// Takes a [`PromoAdminState`] rather than eleven positional parameters:
+    /// the two booleans, four steppers and their display strings are easy to
+    /// transpose at a call site, and the struct names each one.
+    pub fn set_state(&self, state: &PromoAdminState) {
+        self.ui.set_notif_visual(state.notif_visual);
+        self.ui.set_notif_audible(state.notif_audible);
+        self.ui.set_screen_sleep_timeout_s(state.screen_sleep_s);
         self.ui
-            .set_backlight_brightness_display(brightness_display.into());
-        self.ui.set_battery_display(battery_display.into());
+            .set_screen_sleep_display(state.screen_sleep_display.into());
+        self.ui.set_lock_enabled(state.lock_enabled);
+        self.ui.set_lock_timeout_s(state.lock_timeout_s);
+        self.ui
+            .set_lock_timeout_display(state.lock_timeout_display.into());
+        self.ui.set_backlight_brightness(state.backlight_brightness);
+        self.ui
+            .set_backlight_brightness_display(state.backlight_brightness_display.into());
+        self.ui.set_battery_display(state.battery_display.into());
     }
 
     /// Move the trackball highlight, the same property the screen drives.
