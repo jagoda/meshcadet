@@ -88,7 +88,15 @@ pub mod backdrop_asset;
 pub mod display;
 pub mod emoji_color;
 pub mod touch;
+// Driver gating: the physical keyboard co-processor and the trackball are T-Deck-only
+// drivers — the Heltec V4 TFT kit has neither (touch-only, with the on-screen
+// keyboard in `screens::compose_heltec`). Gating the MODULE declarations (not
+// just the construction call sites in `ui_task`) is what keeps their bytes and
+// their `dead_code` surface out of the Heltec image; the symmetric case is
+// `touch.rs`'s GT911 half, which is gated the other way.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub mod keyboard;
+#[cfg(not(feature = "board-heltec-v4"))]
 pub mod trackball;
 pub mod notification;
 pub mod platform;
@@ -99,6 +107,7 @@ use notification::{NotifDispatcher, NotifEvent, ToneBurst};
 
 use display::BoardDisplay;
 use touch::TouchDriver;
+#[cfg(not(feature = "board-heltec-v4"))]
 use keyboard::KeyboardDriver;
 use platform::TDeckWindowAdapter;
 
@@ -150,18 +159,32 @@ use firmware_core::ui::signal_meter::level_to_bars;
 // See `docs/adr/0005-firmware-core-extraction.md`.
 use firmware_core::ui::{
     mark_delivery_by_ack_hash, mark_last_unacked_outbound, messages_insert_non_empty,
-    roll_selection, tag_oldest_untagged_outbound,
+    tag_oldest_untagged_outbound,
 };
+// Driver gating: `roll_selection` backs the trackball's Up/Down index arithmetic, and the
+// trackball module (and its handlers) is T-Deck-only — importing it
+// unconditionally would be an unused import in the Heltec build.
+#[cfg(not(feature = "board-heltec-v4"))]
+use firmware_core::ui::roll_selection;
 pub use firmware_core::ui::{DeliveryState, MessageRecord};
 use firmware_core::ui::admin_menu::{battery_display_fields_changed, notif_prefs_from_toggles};
 use firmware_core::ui::buzzer::square_wave_sample;
-use firmware_core::ui::compose::{compose_return_should_send, send_nav_deferral_elapsed};
+use firmware_core::ui::compose::send_nav_deferral_elapsed;
+// Driver gating: the physical-keyboard Return-to-send rule is only reachable from
+// `step()`'s keyboard block, which is T-Deck-only (the Heltec's GO key goes
+// through `ComposeSendLatch` below, which applies the same rule in
+// `firmware-core`).
+#[cfg(not(feature = "board-heltec-v4"))]
+use firmware_core::ui::compose::compose_return_should_send;
 // The on-screen-keyboard payload classifier is only reachable from
 // `handle_osk_key`, which is itself Heltec-only (ADR-0016 D6) — importing it
 // unconditionally would leave the T-Deck build with an unused-import warning
 // for code it must not contain.
 #[cfg(feature = "board-heltec-v4")]
 use firmware_core::ui::compose::{osk_key_action, ComposeSendLatch, OskKeyAction};
+// Driver gating: both helpers are called only from `step()`'s physical-keyboard drain,
+// and `ui::keyboard` does not exist in the Heltec build.
+#[cfg(not(feature = "board-heltec-v4"))]
 use firmware_core::ui::keyboard::{keyboard_drain_should_stop, message_view_compose_seed};
 use firmware_core::ui::message_view::incoming_message_is_unread;
 use firmware_core::ui::orientation::{
@@ -777,12 +800,20 @@ pub struct UiRuntime<'d> {
     touch: TouchDriver<'d>,
     /// Physical QWERTY keyboard co-processor driver.  `None` when the
     /// co-processor did not ACK at boot (UI degrades to touch-only).
+    ///
+    /// Driver gating: the field itself does not exist on the Heltec build — that board
+    /// has no keyboard co-processor and no `ui::keyboard` module to name.
+    #[cfg(not(feature = "board-heltec-v4"))]
     keyboard: Option<KeyboardDriver<'d>>,
     /// Physical trackball driver (roll + center click) — a PARALLEL input
     /// modality alongside touch and keyboard, never a replacement for either.
     /// `None` on any init failure (same
     /// graceful-degradation pattern as `keyboard`/`buzzer`); the UI is fully
     /// usable via touch/keyboard alone either way.
+    ///
+    /// Driver gating: T-Deck-only, like `keyboard` above — the Heltec kit has no
+    /// trackball, so neither the field nor `ui::trackball` exists there.
+    #[cfg(not(feature = "board-heltec-v4"))]
     trackball: Option<trackball::TrackballDriver<'d>>,
     window: std::rc::Rc<TDeckWindowAdapter>,
     /// Currently-shown Slint screen component.
@@ -1113,6 +1144,9 @@ pub struct UiRuntime<'d> {
     /// and writes only on a change from this cached value — see that
     /// function's doc. Without a single owner, the two rules would fight
     /// over the keyboard backlight state.
+    ///
+    /// Driver gating: T-Deck-only, together with `keyboard` above.
+    #[cfg(not(feature = "board-heltec-v4"))]
     kb_backlight_on: bool,
     /// Last backlight brightness percentage actually written to the LEDC
     /// channel via `BoardDisplay::set_brightness` — the arbiter
@@ -1436,8 +1470,15 @@ impl<'d> UiRuntime<'d> {
     pub fn new(
         display: BoardDisplay<'d>,
         touch: TouchDriver<'d>,
+        // Driver gating: the two physical-input drivers below exist only in the T-Deck
+        // build — the Heltec has neither module (see `mod` declarations above),
+        // so this constructor takes one board-specific argument list per board
+        // instead of carrying `Option<...>` plumbing for drivers that cannot
+        // be constructed on the other board.
+        #[cfg(not(feature = "board-heltec-v4"))]
         mut keyboard: Option<KeyboardDriver<'d>>,
         buzzer: Option<BuzzerDriver<'d>>,
+        #[cfg(not(feature = "board-heltec-v4"))]
         trackball: Option<trackball::TrackballDriver<'d>>,
         is_provisioned: bool,
         pubkey_hex: &str,
@@ -1549,6 +1590,7 @@ impl<'d> UiRuntime<'d> {
         // (`BoardDisplay::new`) and `screen_asleep` starts `false` below, so
         // light the keyboard here too — otherwise it would stay dark until
         // the first sleep→wake cycle. `None` on touch-only boards.
+        #[cfg(not(feature = "board-heltec-v4"))]
         if let Some(kb) = keyboard.as_mut() {
             if let Err(e) = kb.set_backlight(true) {
                 log::warn!("ui: keyboard backlight-on at boot failed: {:?}", e);
@@ -1558,7 +1600,9 @@ impl<'d> UiRuntime<'d> {
         let mut runtime = UiRuntime {
             display,
             touch,
+            #[cfg(not(feature = "board-heltec-v4"))]
             keyboard,
+            #[cfg(not(feature = "board-heltec-v4"))]
             trackball,
             window,
             active_screen,
@@ -1617,6 +1661,7 @@ impl<'d> UiRuntime<'d> {
             // Matches the boot-time `kb.set_backlight(true)` write just above,
             // so the arbiter's first `step()` call is a no-op rather than a
             // redundant re-write of the same state.
+            #[cfg(not(feature = "board-heltec-v4"))]
             kb_backlight_on: true,
             // Matches the boot-time `BoardDisplay::new` write (full duty),
             // so the arbiter's first `step()` call only writes a non-default
@@ -2569,6 +2614,11 @@ impl<'d> UiRuntime<'d> {
         // against a screen context that is about to change out from under it;
         // it is deferred to the next `step()`, exactly as the old single-byte
         // drain always did for every byte after the first.
+        //
+        // Driver gating: the whole block is T-Deck-only. `ui::keyboard` (and so
+        // `KeyboardDriver`/`key_text`) does not exist in the Heltec build, and
+        // that board has no keyboard co-processor to poll.
+        #[cfg(not(feature = "board-heltec-v4"))]
         {
             let mut key_bytes_drained: u8 = 0;
             loop {
@@ -2724,6 +2774,10 @@ impl<'d> UiRuntime<'d> {
         // block's discipline exactly — `poll()` reports one physical actuation
         // per call with no press/release split to drain, so (like the
         // keyboard) there is no gesture tail to suppress beyond this one event.
+        //
+        // Driver gating: T-Deck-only, like the keyboard block above — `ui::trackball` does
+        // not exist in the Heltec build.
+        #[cfg(not(feature = "board-heltec-v4"))]
         if let Some(ref mut tb) = self.trackball {
             if let Some(ev) = tb.poll(now_ms) {
                 if self.screen_asleep {
@@ -2806,6 +2860,7 @@ impl<'d> UiRuntime<'d> {
         // `screen_asleep` for this iteration, and after `handle_event` (top of
         // `step()`) has had a chance to start the blink loop for a
         // just-arrived message. See `sync_keyboard_backlight`'s doc.
+        #[cfg(not(feature = "board-heltec-v4"))]
         self.sync_keyboard_backlight(now_ms);
 
         // ── Backlight-brightness arbiter (meshcadet-power-optimization
@@ -3366,6 +3421,7 @@ impl<'d> UiRuntime<'d> {
     /// is a tuning knob for a follow-on, not a v1
     /// requirement); a fixed step is the simplest thing that satisfies "roll
     /// scrolls history".
+    #[cfg(not(feature = "board-heltec-v4"))]
     const TRACKBALL_SCROLL_STEP_PX: i32 = 40;
 
     /// Route one polled [`trackball::TrackballEvent`] to whichever screen is
@@ -3373,6 +3429,7 @@ impl<'d> UiRuntime<'d> {
     /// Unprovisioned, PinEntry, Compose — the latter two are explicitly
     /// deferred: digit/cursor entry stays keyboard/touch-only) fall through to
     /// the wildcard no-op.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_event(&mut self, ev: trackball::TrackballEvent) {
         match self.active_screen {
             ActiveScreen::ContactList(_) => self.handle_trackball_contact_list(ev),
@@ -3392,6 +3449,7 @@ impl<'d> UiRuntime<'d> {
     /// thread via the same `contact_selected`/`channel_selected` callback a
     /// tap uses. Left is a no-op — ContactList is the navigation root, there is
     /// nothing to back out of. Right is reserved.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_contact_list(&mut self, ev: trackball::TrackballEvent) {
         use trackball::TrackballEvent::*;
         let ActiveScreen::ContactList(ref screen) = self.active_screen else { return };
@@ -3430,6 +3488,7 @@ impl<'d> UiRuntime<'d> {
     /// MessageView: Up/Down scrolls the thread by [`Self::TRACKBALL_SCROLL_STEP_PX`];
     /// Click opens Compose (same destination as the "✏ Write" button); Left
     /// goes back to ContactList. Right is reserved.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_message_view(&mut self, ev: trackball::TrackballEvent) {
         use trackball::TrackballEvent::*;
         let ActiveScreen::MessageView(ref screen) = self.active_screen else { return };
@@ -3451,6 +3510,7 @@ impl<'d> UiRuntime<'d> {
     /// bidirectional stepper, so this picks the more common direction and
     /// leaves fine adjustment to touch), and the GPS-status row navigates.
     /// Left goes back to ContactList.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_admin_menu(&mut self, ev: trackball::TrackballEvent) {
         use trackball::TrackballEvent::*;
         // 0=visual toggle, 1=audible toggle, 2=screen-sleep stepper,
@@ -4969,6 +5029,7 @@ impl<'d> UiRuntime<'d> {
     /// the inactivity-timeout sleep path have had a chance to update
     /// `screen_asleep` for this iteration, and after `handle_event` has had a
     /// chance to start the blink loop for a just-arrived message.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn sync_keyboard_backlight(&mut self, now_ms: u64) {
         let desired = if self.screen_asleep {
             self.notif.poll_blink(now_ms)

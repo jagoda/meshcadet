@@ -103,8 +103,13 @@ use esp_idf_hal::sys::EspError;
 use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
 
 use crate::ui::display::BoardDisplay;
+// Driver gating: these two drivers are T-Deck-only modules now — the Heltec build has no
+// `ui::keyboard`/`ui::trackball` at all, so their imports must be gated too
+// (an ungated import here is the compile error the module gating surfaces).
+#[cfg(not(feature = "board-heltec-v4"))]
 use crate::ui::keyboard::KeyboardDriver;
 use crate::ui::touch::TouchDriver;
+#[cfg(not(feature = "board-heltec-v4"))]
 use crate::ui::trackball::TrackballDriver;
 use crate::ui::{BuzzerDriver, UiCommand, UiEvent, UiRuntime};
 
@@ -191,6 +196,9 @@ pub(crate) struct UiHardware<C: LedcChannel, D> {
     pub backlight_timer: LedcTimerDriver<'static, C::SpeedMode>,
     pub backlight_pin: D,
     pub buzzer: Option<BuzzerDriver<'static>>,
+    /// Driver gating: present only in the T-Deck build (see `ui::trackball`'s module
+    /// gating); the Heltec kit has no trackball hardware.
+    #[cfg(not(feature = "board-heltec-v4"))]
     pub trackball: Option<TrackballDriver<'static>>,
 }
 
@@ -227,6 +235,7 @@ where
         backlight_timer,
         backlight_pin,
         buzzer,
+        #[cfg(not(feature = "board-heltec-v4"))]
         trackball,
     } = *hardware;
 
@@ -280,6 +289,7 @@ where
                 backlight_timer,
                 backlight_pin,
                 buzzer,
+                #[cfg(not(feature = "board-heltec-v4"))]
                 trackball,
                 provisioned,
                 &pubkey_hex,
@@ -314,6 +324,7 @@ fn ui_task_main<C>(
     backlight_timer: LedcTimerDriver<'static, C::SpeedMode>,
     backlight_pin: impl OutputPin + Send + 'static,
     buzzer: Option<BuzzerDriver<'static>>,
+    #[cfg(not(feature = "board-heltec-v4"))]
     trackball: Option<TrackballDriver<'static>>,
     provisioned: bool,
     pubkey_hex: &str,
@@ -347,8 +358,10 @@ fn ui_task_main<C>(
     // Probe the physical QWERTY keyboard co-processor (0x55) on the same
     // bus. Absence is non-fatal: the UI degrades to touch-only.
     //
-    // The Heltec V4 touch kit has no keyboard co-processor, so that build
-    // reports `None` directly instead of probing an address that cannot answer.
+    // Driver gating: T-Deck-only. The Heltec V4 touch kit has no keyboard co-processor —
+    // and no `ui::keyboard` module or `KeyboardDriver` type in that build — so
+    // the driver, its probe and the runtime argument simply do not exist there
+    // (rather than existing as a permanently-`None` `Option`).
     #[cfg(not(feature = "board-heltec-v4"))]
     let keyboard = match KeyboardDriver::new(i2c_bus.clone()) {
         Ok(kb) => Some(kb),
@@ -360,12 +373,19 @@ fn ui_task_main<C>(
             None
         }
     };
-    #[cfg(feature = "board-heltec-v4")]
-    let keyboard: Option<KeyboardDriver<'static>> = None;
 
-    let mut ui = match UiRuntime::new(
+    // One constructor call per board: the Heltec build has no keyboard or
+    // trackball arguments at all (see `UiRuntime::new`'s gated parameter list).
+    #[cfg(not(feature = "board-heltec-v4"))]
+    let ui_result = UiRuntime::new(
         display, touch, keyboard, buzzer, trackball, provisioned, pubkey_hex, self_name, cmd_tx,
-    ) {
+    );
+    #[cfg(feature = "board-heltec-v4")]
+    let ui_result = UiRuntime::new(
+        display, touch, buzzer, provisioned, pubkey_hex, self_name, cmd_tx,
+    );
+
+    let mut ui = match ui_result {
         Ok(runtime) => {
             // Report the frame actually in use, not the panel profile's boot
             // frame: on the Heltec the runtime has already switched to portrait

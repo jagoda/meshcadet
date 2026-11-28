@@ -310,6 +310,7 @@ impl GpsStatusScreen {
     /// Fire `back_pressed` exactly as the header's back button would — used
     /// by the trackball's roll-Left handler (this read-only screen has no
     /// other trackball job — see `UiRuntime::handle_trackball_event`).
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_back_pressed(&self) {
         self.component.invoke_back_pressed();
     }

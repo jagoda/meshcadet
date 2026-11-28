@@ -76,15 +76,26 @@ use esp_idf_hal::gpio::{Output, PinDriver};
 pub type I2cBus<'d> = Rc<RefCell<I2cDriver<'d>>>;
 
 /// I2C address of the GT911 when INT is LOW at power-on (T-Deck Plus default).
+///
+/// Driver gating: the GT911 register map below is T-Deck-only. `touch.rs` is genuinely
+/// shared (the `TouchPoint`/`TouchEvent`/`I2cBus` vocabulary every screen and
+/// both drivers use), so the module declaration cannot be gated; the GT911
+/// item set is gated instead, the same way `display.rs`'s `TDeckDisplay` is.
+/// `TouchDriver` and the CHSC6x driver below were already gated per board.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub const GT911_ADDR: u8 = 0x5D;
 /// I2C address of the GT911 when INT is HIGH at power-on (alternate; not T-Deck Plus).
+#[cfg(not(feature = "board-heltec-v4"))]
 const GT911_ADDR_ALT: u8 = 0x14;
 
 /// Status register address (2-byte big-endian register addressing on GT911).
+#[cfg(not(feature = "board-heltec-v4"))]
 const REG_STATUS: u16 = 0x814E;
 /// First touch-point data register.
+#[cfg(not(feature = "board-heltec-v4"))]
 const REG_POINT0: u16 = 0x8150;
 /// Bytes read per touch point from REG_POINT0 (x_lo/x_hi/y_lo/y_hi/size_lo/size_hi; track_id at 0x814F is excluded).
+#[cfg(not(feature = "board-heltec-v4"))]
 const BYTES_PER_POINT: usize = 6;
 
 /// A single touch contact point (first finger only; we are touch-first but

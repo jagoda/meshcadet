@@ -93,9 +93,14 @@ use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
 use esp_idf_hal::{
     delay::FreeRtos,
     gpio::{Output, OutputPin, PinDriver},
-    ledc::{LedcChannel, LedcDriver, LedcTimerDriver},
+    ledc::{LedcChannel, LedcTimerDriver},
     spi::{SpiDeviceDriver, SpiDriver},
 };
+// Driver gating: `LedcDriver` is the T-Deck's PWM backlight handle; the Heltec's backlight
+// is a plain `PinDriver` (digital on/off), so the import is T-Deck-only — the
+// same board split the two display drivers themselves carry.
+#[cfg(not(feature = "board-heltec-v4"))]
+use esp_idf_hal::ledc::LedcDriver;
 
 use crate::board_pins::BOARD;
 use firmware_core::board::{
@@ -194,11 +199,12 @@ pub(crate) const fn mipidsi_inversion(inversion: PanelInversion) -> ColorInversi
     }
 }
 
-/// Alias for the concrete mipidsi display type on the T-Deck.
+/// Alias for the concrete mipidsi display type both board drivers wrap.
 ///
-/// `SpiDeviceDriver<'d, &'d SpiDriver<'d>>` wraps the shared SPI2 bus with the LCD CS pin so
-/// the radio and display can coexist on the same SPI bus.
-pub type TDeckDisplayInner<'d> = mipidsi::Display<
+/// `SpiDeviceDriver<'d, &'d SpiDriver<'d>>` wraps the board's LCD SPI device
+/// (the shared SPI2 bus on the T-Deck; the write-only SPI3 bus on the Heltec)
+/// and its CS pin.
+pub type BoardDisplayInner<'d> = mipidsi::Display<
     display_interface_spi::SPIInterface<SpiDeviceDriver<'d, &'d SpiDriver<'d>>, PinDriver<'d, Output>>,
     ST7789,
     PinDriver<'d, Output>,
@@ -217,7 +223,7 @@ pub type TDeckDisplayInner<'d> = mipidsi::Display<
 /// `line_y`/`x_start` identify the strip; `pixels`' own `len()` is its width
 /// (see [`TDeckDisplay::flush_line_range`]'s "Zero-alloc flush path").
 fn flush_line(
-    display: &mut TDeckDisplayInner<'_>,
+    display: &mut BoardDisplayInner<'_>,
     frame_size: (u16, u16),
     line_y: u16,
     x_start: u16,
@@ -260,14 +266,23 @@ fn flush_line(
 }
 
 /// Display driver wrapper with backlight control.
+///
+/// Driver gating: T-Deck-only, and gated at the ITEM level rather than by splitting the
+/// module, because `display.rs` is genuinely shared: [`PANEL`], [`flush_line`]
+/// (the one `set_pixels` window computation both boards use), the mipidsi
+/// option mappers and [`BoardDisplayInner`] are board-agnostic. Gating this
+/// struct and its `impl` is what makes the Heltec build stop compiling — and
+/// warning about — the T-Deck driver.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub struct TDeckDisplay<'d> {
-    inner: TDeckDisplayInner<'d>,
+    inner: BoardDisplayInner<'d>,
     backlight: LedcDriver<'d>,
     /// Active logical frame — the boot frame on this board and, by policy,
     /// never anything else (see `TDeckDisplay::set_rotation`).
     frame_size: (u16, u16),
 }
 
+#[cfg(not(feature = "board-heltec-v4"))]
 impl<'d> TDeckDisplay<'d> {
     /// Initialise the ST7789 display.
     ///
@@ -675,7 +690,7 @@ impl<'d> TDeckDisplay<'d> {
 /// proves PWM can add an LEDC path without changing the UI call sites.
 #[cfg(feature = "board-heltec-v4")]
 pub struct HeltecDisplay<'d> {
-    inner: TDeckDisplayInner<'d>,
+    inner: BoardDisplayInner<'d>,
     backlight: PinDriver<'d, Output>,
     /// Active logical frame — starts at the profile's boot rotation and
     /// changes only through [`Self::set_rotation`] at a navigation boundary.

@@ -434,12 +434,18 @@ impl MessageViewScreen {
     /// Fire `back_pressed` exactly as the header's back button would — used
     /// by the trackball's roll-Left handler so both input paths funnel
     /// through the same navigation logic.
+    ///
+    /// Driver gating: trackball-only; the Heltec has no trackball (that build has no
+    /// `ui::trackball` module), so the API is kept identical on both boards
+    /// with an explicit `allow` rather than a `cfg`.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_back_pressed(&self) {
         self.component.invoke_back_pressed();
     }
 
     /// Fire `compose_pressed` exactly as the "✏ Write" button would — used by
     /// the trackball's Click handler.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_compose_pressed(&self) {
         self.component.invoke_compose_pressed();
     }
@@ -447,6 +453,7 @@ impl MessageViewScreen {
     /// Scroll the thread by `delta_px` (positive = up/older, negative =
     /// down/newer) — see the Slint `scroll_by` function's doc for the clamp.
     /// Used by the trackball's roll-Up/Down handler.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn scroll_by(&self, delta_px: i32) {
         self.component.invoke_scroll_by(delta_px);
     }

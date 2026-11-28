@@ -445,6 +445,11 @@ impl AdminMenuScreen {
     /// `ContactListScreen::set_selected_index` uses. The caller
     /// (`UiRuntime::handle_trackball_admin_menu`) owns clamping `idx` to the
     /// row count.
+    ///
+    /// Driver gating: trackball-only; the Heltec build has no trackball driver or handler
+    /// (see `ui::trackball`'s gated `mod`), so the API is kept identical with an
+    /// explicit `allow`.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn set_selected_index(&self, idx: i32) {
         self.component.set_selected_index(idx);
         self.component.invoke_scroll_selected_into_view();
@@ -452,18 +457,21 @@ impl AdminMenuScreen {
 
     /// Fire `back_pressed` exactly as the header's back button would — used
     /// by the trackball's roll-Left handler.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_back_pressed(&self) {
         self.component.invoke_back_pressed();
     }
 
     /// Fire `toggle_notif_visual` exactly as tapping that row would — used by
     /// the trackball's Click handler when row 0 is highlighted.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_toggle_notif_visual(&self) {
         self.component.invoke_toggle_notif_visual();
     }
 
     /// Fire `toggle_notif_audible` exactly as tapping that row would — used by
     /// the trackball's Click handler when row 1 is highlighted.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_toggle_notif_audible(&self) {
         self.component.invoke_toggle_notif_audible();
     }
@@ -474,6 +482,7 @@ impl AdminMenuScreen {
     /// `UiRuntime::handle_trackball_admin_menu`'s doc for why Click maps to
     /// increment specifically (a bidirectional stepper has no single obvious
     /// "activate").
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_increment_screen_sleep_timeout(&self) {
         self.component.invoke_increment_screen_sleep_timeout();
     }
@@ -481,6 +490,7 @@ impl AdminMenuScreen {
     /// Fire `toggle_lock_enabled` exactly as tapping that row would — used
     /// by the trackball's Click handler when row 3 (lock-enable toggle) is
     /// highlighted.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_toggle_lock_enabled(&self) {
         self.component.invoke_toggle_lock_enabled();
     }
@@ -489,6 +499,7 @@ impl AdminMenuScreen {
     /// stepper's "+" would — used by the trackball's Click handler when row
     /// 4 is highlighted. Same "Click maps to increment" convention as
     /// [`Self::invoke_increment_screen_sleep_timeout`].
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_increment_lock_timeout(&self) {
         self.component.invoke_increment_lock_timeout();
     }
@@ -498,12 +509,14 @@ impl AdminMenuScreen {
     /// handler when row 5 (backlight-brightness stepper) is highlighted.
     /// Same "Click maps to increment" convention as
     /// [`Self::invoke_increment_screen_sleep_timeout`].
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_increment_backlight_brightness(&self) {
         self.component.invoke_increment_backlight_brightness();
     }
 
     /// Fire `open_gps_status` exactly as tapping that row would — used by the
     /// trackball's Click handler when row 6 is highlighted.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_open_gps_status(&self) {
         self.component.invoke_open_gps_status();
     }
