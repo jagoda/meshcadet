@@ -350,6 +350,11 @@ const BINDINGS: &[Binding] = &[
         substitutions: PORTRAIT_BACKDROP_SUBS,
     },
     Binding {
+        screen: "admin_menu_portrait.rs",
+        rig: "admin_menu_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
+    },
+    Binding {
         screen: "compose.rs",
         rig: "compose_promo.rs",
         substitutions: COMPOSE_SUBS,

@@ -60,6 +60,14 @@ pub mod pin_entry;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "pin_entry_portrait.rs"]
 pub mod pin_entry;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod admin_menu;
+// ADR-0018 D7: the admin menu stays portrait on the Heltec and stacks its
+// label/value rows rather than rotating for width. Only the selected module's
+// markup is handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `AdminMenuScreen`/`AdminMenuScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "admin_menu_portrait.rs"]
 pub mod admin_menu;
 #[cfg(not(feature = "board-heltec-v4"))]
 pub mod gps_status;

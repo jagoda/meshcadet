@@ -217,6 +217,15 @@ pub mod lock_portrait_promo;
 /// `docs/renders/portrait-screens/gps_status.png`.
 pub mod gps_status_portrait_promo;
 
+/// Host render rig for the PORTRAIT admin menu
+/// (`firmware/src/ui/screens/admin_menu_portrait.rs`, ADR-0018 D7's stacked
+/// rows). Same posture as `message_view_portrait_promo`: outside the golden
+/// gate's `RIGS`, bound to the firmware by
+/// `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_admin_menu.rs`, and rendered to
+/// `docs/renders/portrait-screens/admin_menu.png`.
+pub mod admin_menu_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;

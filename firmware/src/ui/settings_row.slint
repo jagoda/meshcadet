@@ -51,6 +51,16 @@
 // (pill switch, stepper, chevron, value) is declared once and can never
 // diverge between the two arrangements.
 //
+// Every control dimension is also a pass-through property on `SettingsRow`
+// (`stepper-button-size`, `stepper-value-width`, `toggle-width`,
+// `toggle-height`, `toggle-knob-size`, `toggle-knob-inset`, `value-font-size`,
+// …), because ADR-0018 D7 does two things at once at 240px: it stacks the row
+// AND it grows the interactive controls to the 44px touch floor. The landscape
+// T-Deck row keeps `SettingsControl`'s own 28px stepper buttons and 44x24 pill
+// by leaving every one of those properties at its default (the value that was
+// hard-coded before this pass), so the pass-through is inert on that frame;
+// the portrait composition sets them.
+//
 // This is deliberately the one place where an arrangement lives INSIDE a
 // shared component rather than in the screen: a settings row's two
 // arrangements differ only in which side of a stack its two halves land on,
@@ -249,6 +259,25 @@ export component SettingsRow {
     in property <int>    label-font-weight: 400;
 
     // ── Palette roles ──────────────────────────────────────────────────────
+    // ── Control geometry + type, passed through to `SettingsControl` ───────
+    // Defaults are the values the four pre-extraction row components
+    // hard-coded, so a screen that overrides nothing renders as before. The
+    // portrait composition (ADR-0018 D7) is the first caller that sets any of
+    // them: 44px stepper buttons and a larger pill are what the touch floor
+    // costs once the row stacks.
+    in property <length> value-font-size: Theme.size-meta;
+    in property <color>  value-color: Theme.text-secondary;
+    in property <string> nav-glyph: "›";
+    in property <length> nav-glyph-size: Theme.icon-sm;
+    in property <length> toggle-width: 44px;
+    in property <length> toggle-height: 24px;
+    in property <length> toggle-knob-size: 18px;
+    in property <length> toggle-knob-inset: 3px;
+    in property <length> stepper-button-size: 28px;
+    in property <length> stepper-button-font-size: Theme.icon-sm;
+    in property <length> stepper-value-width: 54px;
+    in property <length> stepper-value-font-size: Theme.size-body-lg;
+
     in property <color>  rest-fill: transparent;
     in property <color>  hover-fill: Theme.surface-raised;
     in property <color>  selected-fill: Theme.surface-raised;
@@ -305,6 +334,18 @@ export component SettingsRow {
                 min-value: root.min-value;
                 max-value: root.max-value;
                 toggle-value: root.toggle-value;
+                value-font-size: root.value-font-size;
+                value-color: root.value-color;
+                nav-glyph: root.nav-glyph;
+                nav-glyph-size: root.nav-glyph-size;
+                toggle-width: root.toggle-width;
+                toggle-height: root.toggle-height;
+                toggle-knob-size: root.toggle-knob-size;
+                toggle-knob-inset: root.toggle-knob-inset;
+                stepper-button-size: root.stepper-button-size;
+                stepper-button-font-size: root.stepper-button-font-size;
+                stepper-value-width: root.stepper-value-width;
+                stepper-value-font-size: root.stepper-value-font-size;
                 decremented => { root.decremented(); }
                 incremented => { root.incremented(); }
             }
@@ -339,6 +380,18 @@ export component SettingsRow {
                     min-value: root.min-value;
                     max-value: root.max-value;
                     toggle-value: root.toggle-value;
+                value-font-size: root.value-font-size;
+                value-color: root.value-color;
+                nav-glyph: root.nav-glyph;
+                nav-glyph-size: root.nav-glyph-size;
+                toggle-width: root.toggle-width;
+                toggle-height: root.toggle-height;
+                toggle-knob-size: root.toggle-knob-size;
+                toggle-knob-inset: root.toggle-knob-inset;
+                stepper-button-size: root.stepper-button-size;
+                stepper-button-font-size: root.stepper-button-font-size;
+                stepper-value-width: root.stepper-value-width;
+                stepper-value-font-size: root.stepper-value-font-size;
                     decremented => { root.decremented(); }
                     incremented => { root.incremented(); }
                 }

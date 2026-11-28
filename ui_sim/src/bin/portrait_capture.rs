@@ -36,12 +36,13 @@ use std::path::PathBuf;
 use ui_sim::message_view_portrait_promo::{
     framebuffer_to_rgb_image, MessageViewPortraitPromoFrame, PromoMessage,
 };
+use ui_sim::admin_menu_portrait_promo::AdminMenuPortraitPromoFrame;
 use ui_sim::gps_status_portrait_promo::GpsStatusPortraitPromoFrame;
 use ui_sim::lock_portrait_promo::LockPortraitPromoFrame;
 use ui_sim::pin_entry_portrait_promo::PinEntryPortraitPromoFrame;
 
 /// Every screen this binary can render, in help-message order.
-const SCREENS: &[&str] = &["message_view", "pin_entry", "lock", "gps_status"];
+const SCREENS: &[&str] = &["message_view", "admin_menu", "gps_status", "pin_entry", "lock"];
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -168,6 +169,40 @@ fn main() {
                 ),
                 ui_sim::gps_status_portrait_promo::WIDTH,
                 ui_sim::gps_status_portrait_promo::HEIGHT,
+            )
+        }
+        "admin_menu" => {
+            let frame = AdminMenuPortraitPromoFrame::new();
+            // The default settings state, with the battery row carrying a
+            // realistic (long) HIL state vector so the value line's elide is
+            // visible in the reviewed render.
+            frame.set_state(
+                true,
+                false,
+                30,
+                "30s",
+                true,
+                300,
+                "300s",
+                100,
+                "100%",
+                "0x0 battery present, 3.92V",
+            );
+            // Highlight the first toggle row, but do NOT scroll: the reviewed
+            // render should show the top of the list (including the battery
+            // info row with its long value), which is what the scroll-into-view
+            // path would hide.
+            frame.set_selected_index(0);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::admin_menu_portrait_promo::WIDTH,
+                    ui_sim::admin_menu_portrait_promo::HEIGHT,
+                ),
+                ui_sim::admin_menu_portrait_promo::WIDTH,
+                ui_sim::admin_menu_portrait_promo::HEIGHT,
             )
         }
         other => {
