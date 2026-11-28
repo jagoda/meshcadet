@@ -33,10 +33,11 @@
 //      mirrored yet", not "doesn't exist" or "not offered by design".
 //
 //   3. update-meta.json (mirrored alongside the rest) carries the
-//      layout-compatibility gate (ADR-0008 D2/D4): `upgrade_safe` decides
-//      whether the Upgrade path is even offered for a given version, and
-//      `app_asset`/`app_offset` tell this page which file to write and
-//      where, without hardcoding either.
+//      layout-compatibility gate (ADR-0008 D2/D4): the shared `upgrade_safe`
+//      decides whether the Upgrade path is offered for a given version, and
+//      each `builds[]` entry's `app_asset`/`app_offset` tell this page which
+//      board's file to write and where, without hardcoding either. Legacy
+//      releases (no `builds[]`) use the top-level T-Deck app fields.
 //
 // BOARD SELECTION IS MANUAL, AND EVERY IMAGE IS CHECKED AGAINST IT. Two
 // devices are supported — the T-Deck Plus (landscape, physical keyboard) and
@@ -84,8 +85,8 @@
 // finding closes off). Exports `ESPLoader`/`Transport`, the same two
 // classes esp-web-tools' own src/flash.ts drives internally.
 import { ESPLoader, Transport } from "./vendor/esptool-js.js";
-import { isValidUpdateMeta } from "./upgrade-gate.js";
-import { resolveFreshInstall } from "./flash-manifest.js";
+import { isValidUpdateMeta, resolveUpdateMetaApp } from "./upgrade-gate.js";
+import { boardBySlug, resolveFreshInstall } from "./flash-manifest.js";
 import {
   verifyBoardSlug,
   APP_IMAGE_DESC_OFFSET,
@@ -194,6 +195,7 @@ for (const radio of boardRadios) {
     updateBoardNote();
     updateFreshConnectEnabled();
     updateUpgradeConnectEnabled();
+    updateUpgradeSafetyNote();
   });
 }
 
@@ -283,7 +285,7 @@ function updateUpgradeConnectEnabled() {
     !WEB_SERIAL_SUPPORTED ||
     getSelectedBoard() === null ||
     !upgradeBackupAck.checked ||
-    !isValidUpdateMeta(currentUpdateMeta);
+    resolveUpdateMetaApp(currentUpdateMeta, getSelectedBoard()) === null;
 }
 
 // Locks the version selector and path choice while a flash write is in
@@ -311,20 +313,32 @@ upgradeBackupAck.addEventListener("change", updateUpgradeConnectEnabled);
 
 // ── update-meta.json: the Upgrade-availability gate (ADR-0008 D2/D4) ───────
 
+function updateUpgradeSafetyNote() {
+  const board = getSelectedBoard();
+  const boardLabel = boardBySlug(board)?.label ?? board;
+
+  if (currentUpdateMeta === null) {
+    upgradeSafetyNote.hidden = false;
+    upgradeSafetyNote.textContent =
+      "Upgrade metadata isn't available for this version (an older release published before Upgrade support, or the site mirror hasn't caught up yet) — Fresh install only.";
+  } else if (!isValidUpdateMeta(currentUpdateMeta)) {
+    upgradeSafetyNote.hidden = false;
+    upgradeSafetyNote.textContent =
+      "This version isn't offered for Upgrade (a layout-changing release, or its update metadata doesn't match what this page expects) — use Fresh install.";
+  } else if (board !== null && resolveUpdateMetaApp(currentUpdateMeta, board) === null) {
+    upgradeSafetyNote.hidden = false;
+    upgradeSafetyNote.textContent = `This version doesn't publish an app-only Upgrade image for the ${boardLabel} — use Fresh install, or pick a different version.`;
+  } else {
+    upgradeSafetyNote.hidden = true;
+  }
+}
+
 function applyUpdateMeta(meta) {
   currentUpdateMeta = meta;
   const safe = isValidUpdateMeta(meta);
 
   pathUpgradeRadio.disabled = !safe;
-  if (safe) {
-    upgradeSafetyNote.hidden = true;
-  } else {
-    upgradeSafetyNote.hidden = false;
-    upgradeSafetyNote.textContent =
-      meta === null
-        ? "Upgrade metadata isn't available for this version (an older release published before Upgrade support, or the site mirror hasn't caught up yet) — Fresh install only."
-        : "This version isn't offered for Upgrade (a layout-changing release, or its update metadata doesn't match what this page expects) — use Fresh install.";
-  }
+  updateUpgradeSafetyNote();
 
   // A version switch can invalidate a previously-safe Upgrade selection —
   // fall back to Fresh rather than leaving a disabled-but-still-selected
@@ -706,9 +720,15 @@ async function runUpgradeFlash() {
     setFlashError("No board selected — choose which board you're flashing above before connecting.");
     return;
   }
+  const app = resolveUpdateMetaApp(currentUpdateMeta, board);
+  if (app === null) {
+    // Defense in depth — updateUpgradeConnectEnabled also resolves this
+    // board's app asset before enabling the button.
+    setFlashError(`This version doesn't publish an app-only Upgrade image for the ${boardBySlug(board)?.label ?? board}.`);
+    return;
+  }
 
   const tag = select.value;
-  const meta = currentUpdateMeta;
 
   flashBusy = true;
   updateFreshConnectEnabled();
@@ -734,11 +754,11 @@ async function runUpgradeFlash() {
       return;
     }
 
-    setFlashPhase(`Downloading ${meta.app_asset}…`);
-    const appUrl = `firmware/${tag}/${meta.app_asset}`;
+    setFlashPhase(`Downloading ${app.app_asset}…`);
+    const appUrl = `firmware/${tag}/${app.app_asset}`;
     const appResponse = await fetch(appUrl);
     if (!appResponse.ok) {
-      throw new Error(`Downloading ${meta.app_asset} failed: ${appResponse.status}`);
+      throw new Error(`Downloading ${app.app_asset} failed: ${appResponse.status}`);
     }
     const appBytes = new Uint8Array(await appResponse.arrayBuffer());
 
@@ -789,7 +809,7 @@ async function runUpgradeFlash() {
     setFlashPhase("Writing app image — do not disconnect…");
     writeStarted = true;
     await esploader.writeFlash({
-      fileArray: [{ data: appImageData, address: meta.app_offset }],
+      fileArray: [{ data: appImageData, address: app.app_offset }],
       flashSize: "keep",
       flashMode: "keep",
       flashFreq: "keep",

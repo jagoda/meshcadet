@@ -39,10 +39,13 @@ function escapeRegExp(text) {
  * The boards this page can flash, in selector order. `slug` is both the
  * `board` field's value in manifest.json and the static board slug the
  * firmware writes into `esp_app_desc_t.version`
- * (xtask/src/board_slug.rs::BOARD_BUILDS). `assetSuffix` is release.yml's
- * per-board asset-name infix — empty for the default T-Deck Plus build, whose
- * asset name (`meshcadet-<tag>-merged.bin`) is kept byte-identical to every
- * already-published release.
+ * (xtask/src/board_slug.rs::BOARD_BUILDS). `assetSuffix` is the per-board
+ * asset-name infix release.yml publishes from here on — including the
+ * T-Deck Plus (`meshcadet-<tag>-tdeck-plus-merged.bin`), so every new asset
+ * name states its board. `legacyAssetSuffix` is the name already-published
+ * releases use for the default board (`meshcadet-<tag>-merged.bin`); it is
+ * accepted only for the T-Deck Plus and only because those release assets are
+ * immutable and must stay flashable from the version dropdown.
  *
  * flash.html's board radios and this table must name the same slugs;
  * flash-manifest.test.mjs asserts that against the actual HTML.
@@ -51,12 +54,14 @@ export const BOARDS = [
   {
     slug: "tdeck-plus",
     label: "LilyGo T-Deck Plus",
-    assetSuffix: "",
+    assetSuffix: "-tdeck-plus",
+    legacyAssetSuffix: "",
   },
   {
     slug: "heltec-v4",
     label: "Heltec V4 R2 + TFT kit",
     assetSuffix: "-heltec-v4",
+    legacyAssetSuffix: null,
   },
 ];
 
@@ -68,9 +73,20 @@ export function boardBySlug(slug) {
   return BOARDS.find((board) => board.slug === slug) ?? null;
 }
 
-/** The merged-image asset name pattern release.yml publishes for `board`. */
+/**
+ * The merged-image asset name pattern release.yml publishes for `board`,
+ * including the default board's historical unsuffixed name for releases that
+ * predate per-board artifacts. An empty legacy suffix is a real alternative,
+ * not a fallback: `meshcadet-v0.3.0-merged.bin` must still resolve when the
+ * user picks the T-Deck Plus for an old version.
+ */
 function mergedAssetRe(board) {
-  return new RegExp(`^meshcadet-v\\d+\\.\\d+\\.\\d+${escapeRegExp(board.assetSuffix)}-merged\\.bin$`);
+  const suffixes = [board.assetSuffix];
+  if (board.legacyAssetSuffix !== null) {
+    suffixes.push(board.legacyAssetSuffix);
+  }
+  const alternatives = suffixes.map(escapeRegExp).join("|");
+  return new RegExp(`^meshcadet-v\\d+\\.\\d+\\.\\d+(?:${alternatives})-merged\\.bin$`);
 }
 
 /**
