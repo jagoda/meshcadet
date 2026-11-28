@@ -299,6 +299,20 @@ cargo run --release -- --port /dev/ttyACM0   # or COMx on Windows, /dev/cu.usbmo
 At first boot an unprovisioned device shows a "connect me to an admin over
 USB" screen and accepts no messages until provisioned (see below).
 
+**Target-dir tree growth (known toolchain hazard).** The custom partition table
+is handed to esp-idf-sys through `ESP_IDF_GLOB_PARTITIONS_*` in
+`firmware/.cargo/config.toml`, whose glob is recursive over the whole
+`firmware/` tree. It therefore also re-copies every `partitions.csv` it finds
+under `firmware/target/**/out/`, recreating the `target/.../out/target/...`
+path skeleton on each rebuild. The copies are CSV files and empty directories,
+not real build artifacts, but repeated builds multiply them (observed: ~1.3 M
+files / ~15 GB, enough to exhaust filesystem inodes). It is **not** a recursive
+cargo build. `scripts/prune-nested-targets.sh` removes any `<...>/out/target`
+trees, exits 0 when there is nothing to do, and is called by the Heltec build
+scripts before every build; run it by hand if a plain `cargo build`/`cargo run`
+leaves `firmware/target` growing. An absolute `CARGO_TARGET_DIR` avoids the
+problem only if it points outside `firmware/`.
+
 ### 3. Provisioning a device (the admin CLI)
 
 The `host` crate provides `meshcadet`, a USB-serial CLI an admin uses to set
