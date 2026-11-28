@@ -270,6 +270,8 @@ fn lint_font_provisioning() {
         "src/lock_portrait_promo.rs",
         "src/gps_status_portrait_promo.rs",
         "src/admin_menu_portrait_promo.rs",
+        "src/splash_portrait_promo.rs",
+        "src/unprovisioned_portrait_promo.rs",
         "src/compose_promo.rs",
         "src/compose_heltec_promo.rs",
         "src/compose_send.rs",

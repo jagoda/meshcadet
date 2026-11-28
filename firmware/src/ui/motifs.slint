@@ -173,6 +173,26 @@ export component PlanetHorizon inherits Image {
     height: 72px;
 }
 
+/// Dim outline planet-limb + orbit-line motif (240x72, transparent bg) for a
+/// PORTRAIT (Heltec 240x320) screen's durable lower band — the `splash`'s
+/// portrait composition. Same line-art role as `PlanetHorizon` above, at the
+/// portrait frame's own width.
+///
+/// This is a separate asset, not a scaled `PlanetHorizon`: the 320px arc's
+/// ring geometry is written against a 320px frame width, so cropping it to
+/// 240px moves the crest off-centre and stretching it changes the limb's
+/// curvature. `generate_assets.py::gen_planet_horizon_portrait` holds the
+/// landscape asset's vertical profile (crest rows, corner taper) and fits the
+/// horizontal radii to 240px — see that function's doc for the measurements,
+/// and this component's landscape sibling above for the alpha-baking
+/// convention both share (low alpha is baked into the PNG, so this wrapper
+/// adds no `opacity` of its own).
+export component PlanetHorizonPortrait inherits Image {
+    source: @image-url("../../assets/space/planet_horizon_portrait.png");
+    width: 240px;
+    height: 72px;
+}
+
 // ── One-shot motion helpers ──────────────────────────────────────────────
 // All four follow this UI's established animation-language rule
 // (`unprovisioned.rs` module doc, point 1): `animate` only fires on a VALUE

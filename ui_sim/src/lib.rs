@@ -226,6 +226,21 @@ pub mod gps_status_portrait_promo;
 /// `docs/renders/portrait-screens/admin_menu.png`.
 pub mod admin_menu_portrait_promo;
 
+/// Host render rig for the PORTRAIT boot splash
+/// (`firmware/src/ui/screens/splash_portrait.rs`, ADR-0018 D1). Same posture
+/// as the other portrait rigs: outside the golden gate's `RIGS`, bound to the
+/// firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_splash.rs`, and rendered to
+/// `docs/renders/portrait-screens/splash.png`.
+pub mod splash_portrait_promo;
+
+/// Host render rig for the PORTRAIT unprovisioned screen
+/// (`firmware/src/ui/screens/unprovisioned_portrait.rs`, ADR-0018 D1). Same
+/// posture as the other portrait rigs — and the only full-markup rig this
+/// screen has, since the landscape module is deliberately not mirrored by
+/// `ui_sim`'s `HostSimUi` (see `xtask`'s `NO_FULL_COPY_RIG` reason).
+pub mod unprovisioned_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;

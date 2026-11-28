@@ -13,6 +13,38 @@ this amendment is purely additive) — new poses/motifs get their own sibling
 functions rather than a shared-helper refactor of the proven ones, to keep
 that guarantee mechanical rather than "trust the diff".
 
+# Sizes are baked, not parameterised — with one deliberate exception
+
+Every generator below writes ONE fixed canvas size (the landscape T-Deck
+frame's 320px width). None of them takes a width/height argument: the
+primitive geometry is written against those literals (`gen_planet_horizon`'s
+ring centres/radii are absolute, `gen_starfield_full`'s central-band
+thinning is the landscape frame's y range), so "call it with 240" is not a
+meaningful operation — it would mean rewriting the proven functions, which
+the paragraph above deliberately forbids.
+
+The Heltec V4 is portrait 240x320 (ADR-0018 D1), and its splash needs a
+240-wide horizon. `gen_planet_horizon_portrait` below is that asset's own
+sibling function, authored from the same construction at the portrait
+frame's width rather than obtained by cropping or stretching the 320-wide
+PNG: a crop would push the arc's crest off the frame centre and lose both
+tapered ends, and a stretch would change the limb's curvature, which is the
+one thing the landscape asset's line-art design actually encodes. Every
+other portrait screen does NOT need new art — the shared full-window
+`starfield_full.png` is uniform procedural noise (no structured geometry to
+distort) and is already stretched to the portrait frame by all seven landed
+portrait screens through `SpaceBackdrop`'s `width: parent.width; height:
+parent.height;` binding.
+
+# Determinism
+
+No `random`, no clock, no filesystem input: each generator's placement uses
+a fixed linear-congruential seed, and `write_png` is `zlib.compress(...)` at
+a fixed level with no ancillary chunks. Re-running this script therefore
+reproduces every PNG byte for byte on a given Python/zlib build (verified by
+running it twice and comparing sha256); it is the screenshot and
+golden-baseline pipelines' reproducibility contract.
+
 No PIL/Pillow or any other third-party dependency — just `zlib` + `struct`
 from the standard library, in the same "small, auditable, host-runnable"
 spirit as `firmware/gen_emoji_font.c` (that file's own doc comment). The
@@ -452,6 +484,52 @@ def gen_planet_horizon() -> None:
     write_png(HERE / "planet_horizon.png", c)
 
 
+def gen_planet_horizon_portrait() -> None:
+    """240x72 dim outline planet-limb + orbit line for the PORTRAIT Heltec
+    frame (ADR-0018 D1), transparent bg.
+
+    The same construction and the same intent as `gen_planet_horizon` above
+    (which is NOT touched: this is a sibling function, not a parameterised
+    rewrite of it — see the module doc's "Sizes are baked" section): two
+    low-alpha `ring()` strokes whose upper arcs are the only part that
+    crosses into frame, with a body diameter several times the frame width
+    so the visible arc reads as a receding horizon rather than a disc.
+
+    What changes at 240 wide, and why it is not a crop or a stretch:
+
+    - **Vertical profile is held fixed.** The landscape asset crests at row
+      6 (orbit) / row 20 (limb) of its 72px band and tapers to rows ~19 /
+      ~70 at the side edges. Those four numbers are the design's actual
+      content ("crest near the top of the band at center-x, tapering down
+      toward the bottom corners" — see that function's doc), so they are
+      preserved exactly here. `SpaceBackdrop`-style stretching to 240 wide
+      would have dragged the crest and the corner taper together; cropping
+      the 320px arc to 240px would have moved the crest 40px off-centre.
+    - **Horizontal radii scale to the frame width.** The limb's `rx`/`ry`
+      are 210/280 and the orbit's 375/250, i.e. a uniform 0.75 horizontal
+      squeeze of the landscape rings. Keeping the horizontal radii at their
+      landscape values while widening to a 240px frame would put the arc's
+      ends outside the frame (a 320px-wide arc in a 240px frame no longer
+      reaches its own ends), and uniformly scaling *both* axes would leave
+      the arc ~19px above the bottom edge at both corners — a shallower,
+      less deliberate horizon than the landscape band it mirrors.
+
+    The `ring()` primitive's `thickness` is expressed through `rx` (correct
+    for the circles every other call site draws); on these ellipses the
+    stroke lands at ~2.6px vertically and ~2.0px horizontally for a nominal
+    2px. At the asset's baked alpha (45 / 80) that sub-pixel anisotropy is
+    not resolvable, and keeping the one shared primitive is worth more than
+    a second one for a hairline.
+    """
+    c = Canvas(240, 72)
+    # Orbit line: wide, flat, faint — crest row 6, ~19 at the side edges.
+    c.ring(120, 256, 375, 250, 1.5, MOON_SILVER, a=45)
+    # Planet limb: crest row 20, tapering to ~70 at the side edges.
+    c.ring(120, 300, 210, 280, 2, PLANET_WARM_DEEP, a=80)
+
+    write_png(HERE / "planet_horizon_portrait.png", c)
+
+
 if __name__ == "__main__":
     gen_cadet_idle()
     gen_starfield()
@@ -465,4 +543,5 @@ if __name__ == "__main__":
     gen_cadet_peeking()
     gen_starfield_full()
     gen_planet_horizon()
-    print("wrote 12 space assets to", HERE)
+    gen_planet_horizon_portrait()
+    print("wrote 13 space assets to", HERE)
