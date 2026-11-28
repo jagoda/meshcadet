@@ -29,6 +29,14 @@ pub mod contact_list;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "contact_list_portrait.rs"]
 pub mod contact_list;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod message_view;
+// Same board-feature split as the contact list: the message view is a
+// landscape stack on the T-Deck and a portrait one on the Heltec, and only
+// the selected module's markup is ever handed to `slint!{}` (ADR-0018
+// D1/D2). Both export `MessageViewScreen`/`MessageViewScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "message_view_portrait.rs"]
 pub mod message_view;
 // Compose splits the same way, for the same reason plus ADR-0016 D6's
 // text-entry axis: the T-Deck's physical QWERTY is its only text path, while

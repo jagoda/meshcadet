@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Render ONE portrait (Heltec 240x320) screen composition and write it as a
+//! PNG under `docs/renders/portrait-screens/`.
+//!
+//! These PNGs are the review artifact for ADR-0018's portrait leg: the owner
+//! looks at the arrangement before it costs a flash. Each screen is rendered
+//! from its real firmware markup (the `ui_sim` rig that
+//! `xtask verify-screen-markup-drift` binds to the screen file), at the real
+//! 240x320 frame, through the real on-device bitmap font — so what lands in
+//! `docs/renders/portrait-screens/` is what the panel will draw.
+//!
+//! Usage:
+//!
+//! ```sh
+//! cargo run -p ui_sim --bin portrait_capture -- message_view
+//! ```
+//!
+//! One screen per invocation, because Slint enforces a process-wide `Platform`
+//! singleton — the same constraint `golden_capture` works under (see
+//! `ui_sim/src/golden.rs`'s module doc).
+//!
+//! # Why this binary is not named `*_render` and not in the golden gate
+//!
+//! `ui_sim::golden`'s `every_render_binary_has_a_golden_rig` test requires
+//! every `src/bin/*_render.rs` to map to a golden rig, so that a new render
+//! path cannot silently escape the pixel gate. The portrait screens have no
+//! golden baseline yet — ADR-0018 D8 schedules the per-(board, orientation)
+//! golden axis as its own change, and this change must leave
+//! `ui_sim/tests/golden/framebuffers.golden` untouched. This binary is
+//! therefore listed in that test's `PORTRAIT_RENDER_BINS` allow-list *with a
+//! reason*, rather than renamed to dodge the check: the guard still fails for
+//! any new binary that neither maps to a rig nor appears on that list.
+
+use std::path::PathBuf;
+
+use ui_sim::message_view_portrait_promo::{
+    framebuffer_to_rgb_image, MessageViewPortraitPromoFrame, PromoMessage,
+};
+
+/// Every screen this binary can render, in help-message order.
+const SCREENS: &[&str] = &["message_view"];
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let screen = args.next().unwrap_or_else(|| {
+        eprintln!("usage: portrait_capture <screen>\nknown screens: {SCREENS:?}");
+        std::process::exit(2);
+    });
+    if let Some(extra) = args.next() {
+        eprintln!("portrait_capture: unexpected extra argument {extra:?}");
+        std::process::exit(2);
+    }
+
+    let (img, width, height) = match screen.as_str() {
+        "message_view" => {
+            let frame = MessageViewPortraitPromoFrame::new();
+            frame.set_thread(
+                "Nova",
+                &[
+                    PromoMessage {
+                        text: "Just spotted a bright pass overhead - ISS maybe?",
+                        from_name: "",
+                        time_str: "2:14p",
+                        is_ours: false,
+                        delivery_state: 0,
+                    },
+                    PromoMessage {
+                        text: "Nice catch! Any photos?",
+                        from_name: "",
+                        time_str: "2:15p",
+                        is_ours: true,
+                        delivery_state: 1,
+                    },
+                    PromoMessage {
+                        text: "Snapped a few - sending later tonight",
+                        from_name: "",
+                        time_str: "2:16p",
+                        is_ours: false,
+                        delivery_state: 0,
+                    },
+                    PromoMessage {
+                        text: "Can't wait!",
+                        from_name: "",
+                        time_str: "2:17p",
+                        is_ours: true,
+                        delivery_state: 0,
+                    },
+                    PromoMessage {
+                        text: "Also - clear skies forecast for the meteor shower this weekend!",
+                        from_name: "",
+                        time_str: "2:19p",
+                        is_ours: false,
+                        delivery_state: 0,
+                    },
+                ],
+            );
+            frame.set_signal_level(4);
+            frame.set_battery_level(4);
+            // Settle the 200ms one-shot entry fade — the capture must show the
+            // settled composition, not a mid-fade frame.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::message_view_portrait_promo::WIDTH,
+                    ui_sim::message_view_portrait_promo::HEIGHT,
+                ),
+                ui_sim::message_view_portrait_promo::WIDTH,
+                ui_sim::message_view_portrait_promo::HEIGHT,
+            )
+        }
+        other => {
+            eprintln!("portrait_capture: unknown screen {other:?}; expected one of {SCREENS:?}");
+            std::process::exit(2);
+        }
+    };
+
+    let out_path: PathBuf = [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "docs",
+        "renders",
+        "portrait-screens",
+        &format!("{screen}.png"),
+    ]
+    .iter()
+    .collect();
+    std::fs::create_dir_all(out_path.parent().unwrap()).expect("create docs/renders/portrait-screens");
+    img.save(&out_path).expect("write portrait render PNG");
+    println!(
+        "wrote {} ({}x{})",
+        out_path.display(),
+        width,
+        height
+    );
+}

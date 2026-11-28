@@ -183,6 +183,15 @@ pub mod contact_list_promo;
 /// screen. See `contact_list_promo`'s module doc for the shared rationale.
 pub mod message_view_promo;
 
+/// Host render rig for the PORTRAIT (Heltec 240x320) message-view
+/// composition (`firmware/src/ui/screens/message_view_portrait.rs`) — the
+/// per-board arrangement the T-Deck does not compile. Deliberately outside
+/// the golden gate's `RIGS` (the committed T-Deck baseline must stay
+/// untouched); bound to the firmware by `xtask verify-screen-markup-drift`,
+/// with its own assertions in `tests/portrait_message_view.rs` and a
+/// committed PNG under `docs/renders/portrait-screens/`.
+pub mod message_view_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;

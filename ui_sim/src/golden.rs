@@ -590,8 +590,24 @@ mod tests {
     /// [`RIGS`], and no mapped rig is orphaned. A new `*_render` binary (or
     /// a newly-extracted frame module/bin) therefore cannot ship without
     /// either being covered or knowingly updating this map.
+    ///
+    /// `portrait_capture` renders frame PNGs on request but has no golden
+    /// baseline (ADR-0018 D8 schedules the per-(board, orientation) golden
+    /// axis as its own change; this change must leave
+    /// `tests/golden/framebuffers.golden` untouched), so it is listed here
+    /// with its reason instead of being renamed out of this test's reach.
+    /// Any OTHER unlisted portrait/render binary still fails the check.
     #[test]
     fn every_render_binary_has_a_golden_rig() {
+        /// Bins that render frames but are deliberately outside the golden
+        /// gate, with the reason. Keep this list minimal and documented.
+        const PORTRAIT_RENDER_BINS: &[(&str, &str)] = &[(
+            "portrait_capture",
+            "portrait (Heltec 240x320) screen renders have no golden baseline until \
+             ADR-0018 D8 lands; the per-screen portrait tests assert frame size and \
+             a non-collapsed composition instead",
+        )];
+
         let bin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin");
         let mut render_bins: Vec<String> = vec!["ui_sim".to_string()];
         for entry in std::fs::read_dir(&bin_dir).expect("read ui_sim/src/bin") {
@@ -606,12 +622,24 @@ mod tests {
         render_bins.sort();
 
         let mut mapped: Vec<String> = BIN_TO_RIGS.iter().map(|(b, _)| (*b).to_string()).collect();
+        mapped.extend(PORTRAIT_RENDER_BINS.iter().map(|(b, _)| (*b).to_string()));
         mapped.sort();
         assert_eq!(
             mapped, render_bins,
             "src/bin's render binaries and golden::BIN_TO_RIGS disagree — add the new binary's \
-             rig(s) (and a capture recipe) or remove the stale entry"
+             rig(s) (and a capture recipe), or (for a portrait-only render path with no golden \
+             baseline) an entry in PORTRAIT_RENDER_BINS with its reason"
         );
+
+        // The allow-list must stay minimal: a stale entry is a lie about
+        // coverage, exactly like a stale `Substitution` in the drift guard.
+        for (bin, why) in PORTRAIT_RENDER_BINS {
+            assert!(
+                !why.trim().is_empty(),
+                "portrait render bin {bin:?} is listed without a reason"
+            );
+            assert!(!bin.ends_with("_render"), "{bin:?} would be covered by a golden rig");
+        }
 
         let mut covered: Vec<&str> = BIN_TO_RIGS
             .iter()
