@@ -258,7 +258,6 @@ export component SettingsRow {
     in property <length> label-font-size: Theme.size-body-lg;
     in property <int>    label-font-weight: 400;
 
-    // ── Palette roles ──────────────────────────────────────────────────────
     // ── Control geometry + type, passed through to `SettingsControl` ───────
     // Defaults are the values the four pre-extraction row components
     // hard-coded, so a screen that overrides nothing renders as before. The
@@ -278,6 +277,7 @@ export component SettingsRow {
     in property <length> stepper-value-width: 54px;
     in property <length> stepper-value-font-size: Theme.size-body-lg;
 
+    // ── Palette roles ──────────────────────────────────────────────────────
     in property <color>  rest-fill: transparent;
     in property <color>  hover-fill: Theme.surface-raised;
     in property <color>  selected-fill: Theme.surface-raised;
@@ -380,18 +380,18 @@ export component SettingsRow {
                     min-value: root.min-value;
                     max-value: root.max-value;
                     toggle-value: root.toggle-value;
-                value-font-size: root.value-font-size;
-                value-color: root.value-color;
-                nav-glyph: root.nav-glyph;
-                nav-glyph-size: root.nav-glyph-size;
-                toggle-width: root.toggle-width;
-                toggle-height: root.toggle-height;
-                toggle-knob-size: root.toggle-knob-size;
-                toggle-knob-inset: root.toggle-knob-inset;
-                stepper-button-size: root.stepper-button-size;
-                stepper-button-font-size: root.stepper-button-font-size;
-                stepper-value-width: root.stepper-value-width;
-                stepper-value-font-size: root.stepper-value-font-size;
+                    value-font-size: root.value-font-size;
+                    value-color: root.value-color;
+                    nav-glyph: root.nav-glyph;
+                    nav-glyph-size: root.nav-glyph-size;
+                    toggle-width: root.toggle-width;
+                    toggle-height: root.toggle-height;
+                    toggle-knob-size: root.toggle-knob-size;
+                    toggle-knob-inset: root.toggle-knob-inset;
+                    stepper-button-size: root.stepper-button-size;
+                    stepper-button-font-size: root.stepper-button-font-size;
+                    stepper-value-width: root.stepper-value-width;
+                    stepper-value-font-size: root.stepper-value-font-size;
                     decremented => { root.decremented(); }
                     incremented => { root.incremented(); }
                 }
