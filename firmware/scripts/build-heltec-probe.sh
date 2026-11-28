@@ -18,6 +18,12 @@
 # `cargo build --features heltec-probe` prints `build_mode=unset` plus a warning
 # instead of silently mis-reporting the memory part.
 #
+# The `heltec-probe` cargo feature also selects the Heltec V4 board target
+# (`board-heltec-v4` in firmware/Cargo.toml), so the board tables compiled into
+# this image agree with the `heltec-v4` descriptor this script verifies below —
+# a probe image can no longer be a T-Deck-table build wearing a Heltec label
+# (firmware/src/main.rs has a compile_error! guard for that state).
+#
 # USAGE
 #   cd firmware
 #   . ../scripts/../../export-esp.sh   # or ~/export-esp.sh, as for any build

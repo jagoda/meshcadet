@@ -69,6 +69,23 @@ const LEGACY_TDECK_MANIFEST = {
   ],
 };
 
+// The OLDEST published release shape — a manifest with only `chipFamily` and
+// one merged part, copied verbatim from the real v0.1.0 release (mirrored on
+// GitHub Releases). There is no `board` field: v0.1.0 predates both per-board
+// images and the Heltec V4, so this can only ever be a T-Deck Plus image. It
+// must keep resolving for the T-Deck Plus; the version dropdown still offers
+// it for rollback, and its assets are immutable.
+const OLDEST_PUBLISHED_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.1.0",
+  builds: [
+    {
+      chipFamily: CHIP,
+      parts: [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
+    },
+  ],
+};
+
 // ── Happy paths: each board gets its own build ────────────────────────────
 
 eq(
@@ -101,6 +118,30 @@ eq(
   "accepts an already-published unsuffixed T-Deck Plus asset from a legacy release"
 );
 
+eq(
+  resolveFreshInstallParts(OLDEST_PUBLISHED_MANIFEST, CHIP, "tdeck-plus"),
+  [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
+  "accepts the oldest published release shape (no board field) for the T-Deck Plus"
+);
+
+eq(
+  resolveFreshInstallParts(
+    {
+      ...OLDEST_PUBLISHED_MANIFEST,
+      builds: [
+        {
+          chipFamily: CHIP,
+          parts: [{ path: "meshcadet-v0.1.0-tdeck-plus-merged.bin", offset: 0 }],
+        },
+      ],
+    },
+    CHIP,
+    "tdeck-plus"
+  ),
+  [{ path: "meshcadet-v0.1.0-tdeck-plus-merged.bin", offset: 0 }],
+  "accepts a board-less build naming a board-suffixed T-Deck Plus asset too"
+);
+
 isNull(
   resolveFreshInstallParts(
     {
@@ -128,36 +169,88 @@ isNull(
   );
 }
 
-// ── Refusal: a manifest with no `board` field is refused, not assumed ─────
+// ── Backwards compatibility: a board-less build is a T-Deck Plus image ─────
+//
+// A manifest with no `board` field predates per-board images, and therefore
+// the Heltec V4, so the T-Deck Plus entry states that as a compatibility rule
+// (`acceptsBoardLessBuild`). The oldest releases stay flashable there; the
+// Heltec entry refuses, because a board-less Heltec image has never existed.
+
+{
+  isNull(
+    resolveFreshInstallParts(OLDEST_PUBLISHED_MANIFEST, CHIP, "heltec-v4"),
+    "refuses a board-less pre-Heltec manifest when the Heltec V4 is selected"
+  );
+  const result = resolveFreshInstall(OLDEST_PUBLISHED_MANIFEST, CHIP, "heltec-v4");
+  eq(result.ok, false, "board-less manifest is still a refusal for the Heltec V4");
+  ok(
+    result.message.includes('no "board" field'),
+    "Heltec refusal names the missing board field"
+  );
+  ok(
+    result.message.includes("T-Deck Plus"),
+    "Heltec refusal says the release's only image is the T-Deck Plus's"
+  );
+  ok(result.message.includes("newer release"), "Heltec refusal offers the newer-release path");
+}
+
+{
+  // Only an actually-missing key is the legacy shape. A null or empty string
+  // is a malformed field, not a statement that the image is a T-Deck one.
+  for (const bad of [null, ""]) {
+    isNull(
+      resolveFreshInstallParts(
+        {
+          ...OLDEST_PUBLISHED_MANIFEST,
+          builds: [
+            {
+              chipFamily: CHIP,
+              board: bad,
+              parts: [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
+            },
+          ],
+        },
+        CHIP,
+        "tdeck-plus"
+      ),
+      `refuses a ${JSON.stringify(bad)} board field rather than treating it as legacy`
+    );
+  }
+}
 
 {
   const boardLess = {
-    name: "MeshCadet",
-    version: "v0.3.0",
-    builds: [
-      {
-        chipFamily: CHIP,
-        parts: [{ path: "meshcadet-v0.3.0-merged.bin", offset: 0 }],
-      },
-    ],
+    chipFamily: CHIP,
+    parts: [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
   };
   isNull(
-    resolveFreshInstallParts(boardLess, CHIP, "tdeck-plus"),
-    "refuses a build with no board field rather than assuming it is the T-Deck Plus"
+    resolveFreshInstallParts(
+      { ...OLDEST_PUBLISHED_MANIFEST, builds: [boardLess, { ...boardLess }] },
+      CHIP,
+      "tdeck-plus"
+    ),
+    "refuses an ambiguous manifest with more than one board-less build"
   );
+}
+
+{
+  // The legacy path is not a bypass of the asset-name gate: a board-less
+  // build naming a Heltec-suffixed asset is still refused for the T-Deck.
   isNull(
-    resolveFreshInstallParts(boardLess, CHIP, "heltec-v4"),
-    "refuses a build with no board field rather than assuming it is the Heltec V4"
-  );
-  const result = resolveFreshInstall(boardLess, CHIP, "tdeck-plus");
-  eq(result.ok, false, "board-less manifest is a refusal, not a guess");
-  ok(
-    result.message.includes('no "board" field'),
-    "board-less refusal says the manifest has no board field"
-  );
-  ok(
-    result.message.includes("predates board-specific images"),
-    "board-less refusal explains why it can't be used"
+    resolveFreshInstallParts(
+      {
+        ...OLDEST_PUBLISHED_MANIFEST,
+        builds: [
+          {
+            chipFamily: CHIP,
+            parts: [{ path: "meshcadet-v0.1.0-heltec-v4-merged.bin", offset: 0 }],
+          },
+        ],
+      },
+      CHIP,
+      "tdeck-plus"
+    ),
+    "refuses a board-less build whose part is named for the Heltec V4"
   );
 }
 
@@ -299,6 +392,16 @@ isNull(
   eq(boardBySlug("tdeck-plus").legacyAssetSuffix, "", "the T-Deck Plus still accepts its historical unsuffixed asset name");
   eq(boardBySlug("heltec-v4").assetSuffix, "-heltec-v4", "the Heltec V4's assets carry its board slug");
   eq(boardBySlug("heltec-v4").legacyAssetSuffix, null, "the Heltec V4 has no legacy unsuffixed assets");
+  eq(
+    boardBySlug("tdeck-plus").acceptsBoardLessBuild,
+    true,
+    "the T-Deck Plus accepts a board-less manifest (its pre-per-board releases)"
+  );
+  eq(
+    boardBySlug("heltec-v4").acceptsBoardLessBuild,
+    false,
+    "the Heltec V4 refuses a board-less manifest — it predates that board"
+  );
   eq(boardBySlug("nope"), null, "unknown board slugs resolve to null");
 }
 

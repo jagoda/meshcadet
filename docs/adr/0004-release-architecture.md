@@ -341,12 +341,13 @@ per-board names too; releases published before this amendment keep their
 immutable unsuffixed names, which `site/flash-manifest.js` still resolves for
 that board. `manifest.json` therefore carries one `builds[]` entry per board,
 each naming its board in a `board` field (the same static slug the app image
-writes into `esp_app_desc.version` — `xtask/src/board_slug.rs`); a manifest
-with no `board` field is a pre-amendment release, and the flasher refuses it
-rather than assuming the T-Deck Plus. Partition table and bootloader are
-shared, so `layout_hash` and `upgrade_safe` stay identical across a release's
-boards, while the per-board app assets differ. See
-`docs/release-reproducibility.md` for the per-board rebuild commands.
+writes into `esp_app_desc.version` — `xtask/src/board_slug.rs`). A manifest
+with no `board` field is a pre-amendment release, which predates the Heltec V4
+entirely, so `site/flash-manifest.js` treats it as a T-Deck Plus image (and
+refuses it for the Heltec V4). Partition table and bootloader are shared, so
+`layout_hash` and `upgrade_safe` stay identical across a release's boards,
+while the per-board app assets differ. See `docs/release-reproducibility.md`
+for the per-board rebuild commands.
 
 ### 8. Reproducibility + provenance (Implemented)
 

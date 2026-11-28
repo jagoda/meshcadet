@@ -2,8 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # firmware/check-all-features.sh
 #
-# Cross-compile the firmware for all feature configurations to verify that every
-# feature combination compiles cleanly for xtensa-esp32s3-espidf.
+# Cross-compile the firmware for every supported feature configuration to
+# verify that it compiles cleanly for xtensa-esp32s3-espidf.
+#
+# The matrix has two axes: build ROLE (default/production, hil, heltec-probe)
+# and BOARD (default T-Deck Plus, board-heltec-v4). A permutation that is only
+# reachable through one role or one board is still a build someone can make, so
+# it gets a step here — this is the gate that catches a feature combination
+# nothing else compiles (see ADR-0016's "check-all-features.sh has to grow a
+# second axis").
 #
 # Prerequisites: run `espup install` and `. ~/export-esp.sh` before executing.
 #
@@ -26,14 +33,14 @@ echo "=== firmware cross-compile check: target=$TARGET ==="
 echo ""
 
 # Default (production) — no features active.
-echo "--- [1/6] default (production): cargo build --target $TARGET"
+echo "--- [1/9] default (production): cargo build --target $TARGET"
 cargo build --target "$TARGET"
 echo "    PASS"
 echo ""
 
 # diagnostics — on-device instrumentation (byte counters, hex dumps, touch/GPS
 # debug overlays); compiled out of production, composes with any build role.
-echo "--- [2/6] diagnostics: cargo build --target $TARGET --features diagnostics"
+echo "--- [2/9] diagnostics: cargo build --target $TARGET --features diagnostics"
 cargo build --target "$TARGET" --features diagnostics
 echo "    PASS"
 echo ""
@@ -42,16 +49,16 @@ echo ""
 # If hil_keys.rs is absent, this step is skipped with a warning rather than
 # failing the gate (the file is gitignored and only present on a real HIL rig).
 if [ -f "src/hil_keys.rs" ]; then
-    echo "--- [3/6] hil: cargo build --target $TARGET --features hil"
+    echo "--- [3/9] hil: cargo build --target $TARGET --features hil"
     cargo build --target "$TARGET" --features hil
     echo "    PASS"
     echo ""
-    echo "--- [4/6] hil+diagnostics: cargo build --target $TARGET --features hil,diagnostics"
+    echo "--- [4/9] hil+diagnostics: cargo build --target $TARGET --features hil,diagnostics"
     cargo build --target "$TARGET" --features hil,diagnostics
     echo "    PASS"
 else
-    echo "--- [3/6] hil: SKIPPED (src/hil_keys.rs not present — copy from hil_keys.example.rs)"
-    echo "--- [4/6] hil+diagnostics: SKIPPED (same reason)"
+    echo "--- [3/9] hil: SKIPPED (src/hil_keys.rs not present — copy from hil_keys.example.rs)"
+    echo "--- [4/9] hil+diagnostics: SKIPPED (same reason)"
 fi
 echo ""
 
@@ -62,7 +69,12 @@ echo ""
 # as an environment variable by scripts/build-heltec-probe.sh (deliberately not
 # set here, so this gate stays a no-op for every other configuration's
 # sdkconfig and does not force ESP-IDF C rebuilds for the whole script).
-echo "--- [5/6] heltec-probe: cargo build --target $TARGET --features heltec-probe"
+#
+# `heltec-probe` enables `board-heltec-v4` (firmware/Cargo.toml), so this also
+# compiles the required probe/board pair: the probe runs on a Heltec V4 and its
+# image carries the heltec-v4 descriptor, so it must not be built against the
+# T-Deck board table. main.rs has a compile_error! guard for that state.
+echo "--- [5/9] heltec-probe: cargo build --target $TARGET --features heltec-probe"
 cargo build --target "$TARGET" --features heltec-probe
 echo "    PASS"
 echo ""
@@ -73,8 +85,37 @@ echo ""
 # change every other configuration's sdkconfig). The runtime PSRAM assertion in
 # the firmware, and `scripts/build-heltec-v4.sh`, are what make the overlay a
 # required part of an actual device build.
-echo "--- [6/6] board-heltec-v4: cargo build --target $TARGET --features board-heltec-v4"
+echo "--- [6/9] board-heltec-v4: cargo build --target $TARGET --features board-heltec-v4"
 cargo build --target "$TARGET" --features board-heltec-v4
+echo "    PASS"
+echo ""
+
+# board-heltec-v4 + diagnostics — the board target with the on-device
+# instrumentation. Never compiled before this step; the two feature sets were
+# only ever built separately, so a board-gated diagnostics path could rot.
+echo "--- [7/9] board-heltec-v4+diagnostics: cargo build --target $TARGET --features board-heltec-v4,diagnostics"
+cargo build --target "$TARGET" --features board-heltec-v4,diagnostics
+echo "    PASS"
+if [ -f "src/hil_keys.rs" ]; then
+    echo ""
+    # board-heltec-v4 + hil — the real-mesh interop build role on the Heltec
+    # board target. The HIL rig is a T-Deck today, but the role is board-gated
+    # build code, not a rig fact, so it must at least compile here.
+    echo "--- [8/9] board-heltec-v4+hil: cargo build --target $TARGET --features board-heltec-v4,hil"
+    cargo build --target "$TARGET" --features board-heltec-v4,hil
+    echo "    PASS"
+else
+    echo "    [8/9] board-heltec-v4+hil: SKIPPED (src/hil_keys.rs not present — same reason as [3/9])"
+fi
+echo ""
+
+# The explicit probe+board pair, spelled out even though the `heltec-probe`
+# feature already enables `board-heltec-v4`: this is the combination the CI
+# descriptor step builds the probe image from, and keeping an explicit compile
+# step here means removing the feature implication cannot silently turn the
+# probe back into a T-Deck-table build without this gate noticing.
+echo "--- [9/9] heltec-probe+board-heltec-v4: cargo build --target $TARGET --features heltec-probe,board-heltec-v4"
+cargo build --target "$TARGET" --features heltec-probe,board-heltec-v4
 echo "    PASS"
 echo ""
 echo "=== firmware cross-compile check: ALL PASS ==="

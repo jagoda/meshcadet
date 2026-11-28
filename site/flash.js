@@ -544,7 +544,8 @@ async function runFreshFlash() {
     const manifest = await manifestResponse.json();
     // Picks the build for the selected board AND the connected device's chip
     // family, failing closed (with a user-facing reason) if the manifest is
-    // board-less, board-mismatched, or malformed — see flash-manifest.js.
+    // board-mismatched or malformed — a board-less build is the pre-per-board
+    // shape and resolves for the T-Deck Plus only; see flash-manifest.js.
     const resolved = resolveFreshInstall(manifest, EXPECTED_CHIP_FAMILY, board);
     if (!resolved.ok) {
       throw new Error(resolved.message);

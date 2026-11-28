@@ -134,10 +134,13 @@ all three in sync.
   `resolveFreshInstall` picks the entry whose `chipFamily` AND `board` match
   the connected device and the selected board, returns a user-facing refusal
   reason otherwise (`resolveFreshInstallParts` is the `parts`/`null` view of
-  the same decision), and fails closed on a manifest that has no `board`
-  field at all rather than assuming the default board — same "fail closed"
-  contract as `upgrade-gate.js`'s `isValidUpdateMeta` for `update-meta.json`.
-  Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
+  the same decision), and fails closed on a wrong-board or malformed
+  manifest — same "fail closed" contract as `upgrade-gate.js`'s
+  `isValidUpdateMeta` for `update-meta.json`. A build with no `board` field
+  is the pre-per-board release shape and resolves only for the T-Deck Plus
+  (`BOARDS[].acceptsBoardLessBuild`): those releases predate the Heltec V4,
+  so a board-less image can only be a T-Deck one; the Heltec entry refuses
+  it. Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
   `flash.html`'s board radios match `BOARDS` and that no board is
   preselected), run by `pages-check.yml`'s `check` job — see
   `docs/adr/0011-unified-esptool-js-flasher.md`.

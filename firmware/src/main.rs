@@ -209,6 +209,20 @@ mod board_diag;
 // `firmware_core::heltec_probe` (host-tested).
 #[cfg(feature = "heltec-probe")]
 mod heltec_probe;
+
+// The probe runs on a Heltec V4 and its image carries the `heltec-v4`
+// app-descriptor slug, so it must be compiled against the Heltec board table
+// too. `heltec-probe` enables `board-heltec-v4` (firmware/Cargo.toml), so this
+// guard only fires if that implication is ever removed — and then the probe
+// would be an image labelled heltec-v4 built against the T-Deck's pin table,
+// exactly the mislabelled-build class the descriptor gates exist to close.
+#[cfg(all(feature = "heltec-probe", not(feature = "board-heltec-v4")))]
+compile_error!(
+    "heltec-probe requires board-heltec-v4: the probe runs on a Heltec V4 and its \
+     image is labelled heltec-v4, so it must not be compiled against the T-Deck \
+     board table. Build it with `--features heltec-probe` (which enables \
+     board-heltec-v4) or via firmware/scripts/build-heltec-probe.sh."
+);
 // PIN-menu — pure Rust, no ESP-IDF deps; compiled in ALL builds so that
 // ui/mod.rs can call pin_menu::verify_pin without a #[cfg] gate.
 mod pin_menu;
