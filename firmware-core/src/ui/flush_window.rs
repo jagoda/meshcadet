@@ -15,14 +15,16 @@
 //!
 //! `set_pixels` (`lib.rs:225-240`) is `set_address_window` plus
 //! `write_pixels` and performs **no** display-size clipping at all. That is
-//! the trade this module exists to make safe: the silent failure becomes a
-//! loud one, and the window computed here becomes the only thing keeping a
-//! flush inside the frame. `firmware/src/ui/display.rs` therefore wraps every
-//! `set_pixels` call in a `debug_assert!(window.is_in_frame(..))`, and the
-//! property that assertion states — every dirty span a frame can produce maps
-//! to a window inside that frame — is a host test here
-//! (`cargo test -p firmware-core`) rather than a claim about the firmware
-//! binary, which the detached workspace cannot execute on host. See
+//! the trade this module exists to make safe: an out-of-frame window is
+//! written rather than quietly clipped, so the window computed here is the
+//! only thing keeping a flush inside the frame. `firmware/src/ui/display.rs`
+//! also contains a `debug_assert!(window.is_in_frame(..))`, but that assertion
+//! is documentation, not enforcement: no firmware profile evaluates it
+//! (`firmware/Cargo.toml` disables `debug-assertions` in `[profile.dev]` for
+//! image size, and release never enables them). The property the assertion
+//! names — every dirty span a frame can produce maps to a window inside that
+//! frame — is enforced by this module's exhaustive host test
+//! (`cargo test -p firmware-core`). See
 //! `docs/adr/0018-heltec-ui-orientation.md` §"Evidence and reproducibility"
 //! for why a host-side wire-traffic recorder was declined in favour of these
 //! tests.
@@ -56,11 +58,12 @@ impl FlushWindow {
     /// `true` when every corner lies inside a `frame_w` x `frame_h` logical
     /// frame.
     ///
-    /// This is the predicate the firmware's `debug_assert!` states. It
-    /// rejects, deliberately: an inverted window (`ex < sx`), a window whose
-    /// `ex`/`ey` is exactly `frame_w`/`frame_h` (the inclusive-bounds
-    /// off-by-one — one pixel past the edge), and any window on a
-    /// zero-sized frame.
+    /// This is the predicate the firmware's `debug_assert!` names; the
+    /// assertion itself is inert in firmware builds, so this function and its
+    /// host tests are the enforcement. It rejects, deliberately: an inverted
+    /// window (`ex < sx`), a window whose `ex`/`ey` is exactly
+    /// `frame_w`/`frame_h` (the inclusive-bounds off-by-one — one pixel past
+    /// the edge), and any window on a zero-sized frame.
     pub const fn is_in_frame(&self, frame_w: u16, frame_h: u16) -> bool {
         self.sx <= self.ex && self.sy <= self.ey && self.ex < frame_w && self.ey < frame_h
     }
@@ -82,7 +85,7 @@ impl FlushWindow {
 ///
 /// `frame` is the **active** logical `(width, height)` in pixels — post-
 /// rotation, the same geometry Slint lays out against and the same box the
-/// firmware's `debug_assert!` checks against.
+/// firmware's inert `debug_assert!` names.
 ///
 /// `line_y` is the scanline (0-based, top = 0), `x_start` the leftmost dirty
 /// column, `len` the dirty width in pixels — exactly the three facts the Slint
@@ -145,9 +148,10 @@ mod tests {
 
     // ── Test A — the window is inside the frame ────────────────────────────
 
-    /// Test A, the property the firmware's `debug_assert!` states: for EVERY
-    /// dirty span a 320x240 frame can produce, the computed window lies
-    /// inside that frame, and it names exactly the requested pixels.
+    /// Test A, the property the firmware's `debug_assert!` names and this test
+    /// enforces: for EVERY dirty span a 320x240 frame can produce, the
+    /// computed window lies inside that frame, and it names exactly the
+    /// requested pixels.
     ///
     /// Exhaustive rather than sampled: 240 rows x 320 columns x every width
     /// that fits (12.3 M spans) is cheap on a host, and it is the only way to

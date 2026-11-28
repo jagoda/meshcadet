@@ -139,6 +139,11 @@
 //! `send-armed: draft != ""`, and in Rust the sole history input is a budget
 //! only an accepted send spends.
 
+/// ADR-0016 D6: the text-entry method this composition implements. The
+/// compile-time check in `screens/mod.rs` requires it to equal the selected
+/// board's [`firmware_core::board::BoardVariant::text_entry`].
+pub const TEXT_ENTRY: firmware_core::board::TextEntry = firmware_core::board::TextEntry::OnScreen;
+
 slint::slint! {
     import { Theme } from "../theme.slint";
     import { SpaceBackdrop } from "../motifs.slint";

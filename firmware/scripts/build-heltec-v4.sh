@@ -29,12 +29,14 @@
 #   bash scripts/build-heltec-v4.sh --flash    # build, flash, then monitor
 #
 # This build ENABLES TX. The FEM is a KCT8103L (V4.3) with no TX bypass, so
-# every TX is a PA-path TX at the clamped 9 dBm SX1262 drive (22 dBm at the
-# antenna). Radio::transmit raises CTX for the keyed interval and drives it low
-# again on every exit path. **Do not transmit without an antenna fitted**: the
-# firmware cannot detect one, and the PA dissipates the reflected power. A
-# voltage-based TX guard is not possible yet (battery ADC stubbed), so a weak
-# cell can brown out during TX.
+# every TX is a PA-path TX at the clamped 9 dBm SX1262 drive. The nominal
+# 22 dBm antenna figure is derived from the FEM's 13 dB gain (a figure not
+# traced to a datasheet in this tree) and has not been bench-measured on this
+# unit. Radio::transmit raises CTX for the keyed interval
+# and drives it low again on every exit path. **Do not transmit without an
+# antenna fitted**: the firmware cannot detect one, and the PA dissipates the
+# reflected power. A voltage-based TX guard is not possible yet (battery ADC
+# stubbed), so a weak cell can brown out during TX.
 
 set -euo pipefail
 

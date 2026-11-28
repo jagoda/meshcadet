@@ -4223,13 +4223,20 @@ impl<'d> UiRuntime<'d> {
     ///
     /// `ORIENTATION_POLICY` is the only source of the rotation mapping. On a
     /// fixed-frame board it returns `None`; a request to change frame there is
-    /// a policy violation, debug-asserted rather than silently rotating the one
-    /// hardware-verified screen set.
+    /// a policy violation. The branch below logs an error and refuses to
+    /// rotate the one hardware-verified screen set. The `debug_assert!` in it
+    /// states the contract for a reader but is **not** the guard: no firmware
+    /// profile evaluates it (`firmware/Cargo.toml` disables
+    /// `debug-assertions` in `[profile.dev]`, and release does not enable
+    /// them), so the log-and-return is the enforcement.
     pub(crate) fn apply_orientation(&mut self, o: Orientation) -> anyhow::Result<()> {
         if self.active_orientation == o {
             return Ok(());
         }
         let Some(rotation) = ORIENTATION_POLICY.rotation_for(o) else {
+            // Documentation, not the guard: no firmware profile evaluates
+            // `debug_assert!` (see this method's doc). The log-and-return
+            // below is what refuses the rotation.
             debug_assert!(
                 false,
                 "board {:?} is fixed at {:?} but apply_orientation requested {:?}",

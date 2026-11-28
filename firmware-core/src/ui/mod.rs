@@ -24,10 +24,12 @@
 //!
 //! [`flush_window`] is the third of that driver class: the pure geometry of
 //! one `mipidsi::Display::set_pixels` address window (ADR-0018 D5). The SPI
-//! write itself, and the `debug_assert!` that holds the window to the frame,
-//! stay in `firmware/src/ui/display.rs`; only the window arithmetic moves
-//! here, so the property "every dirty span maps to an in-frame window" is a
-//! host test instead of an assertion inside a cross-compiled binary.
+//! write itself stays in `firmware/src/ui/display.rs`, along with the
+//! `debug_assert!` that *names* the frame invariant. That assertion fires in
+//! no firmware profile (`debug-assertions = false` in `[profile.dev]`, and
+//! release does not enable them), which is exactly why the property "every
+//! dirty span maps to an in-frame window" lives here as an exhaustive host
+//! test rather than as a claim about a cross-compiled binary.
 //!
 //! # `UiRuntime`'s own pure helpers
 //!

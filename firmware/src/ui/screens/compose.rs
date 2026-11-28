@@ -161,6 +161,12 @@
 //! touch-target legibility. Both action-bar buttons (emoji-picker toggle,
 //! Send) keep their existing opaque pill fills.
 
+/// ADR-0016 D6: the text-entry method this composition implements. The
+/// compile-time check in `screens/mod.rs` requires it to equal the selected
+/// board's [`firmware_core::board::BoardVariant::text_entry`].
+pub const TEXT_ENTRY: firmware_core::board::TextEntry =
+    firmware_core::board::TextEntry::PhysicalKeyboard;
+
 slint::slint! {
     import { Theme } from "../theme.slint";
     import { RocketOnSend, SpaceBackdrop } from "../motifs.slint";

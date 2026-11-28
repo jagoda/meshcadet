@@ -423,13 +423,15 @@ individual `self.spi.write`/`transfer_in_place` call — the same bracket span a
 diagnostics probe. `GpsDriver` acquires the lock at construction (the driver starts ACTIVE) and at
 every QUIET→ACTIVE reopen, releasing at every ACTIVE→QUIET close
 (`firmware_core::gps::active_window_pm_lock_action`, a pure, host-tested decision function whose
-host tests pin the bracket's symmetry; in a **release** firmware build the `debug_assert_eq!` call
-sites in `GpsDriver::poll` that cross-check the live acquire/release calls against this function
-compile out entirely — `firmware/Cargo.toml`'s `[profile.release]` does not set
-`debug-assertions = true` — so in the shipped binary the bracket's correctness is pinned
+host tests pin the bracket's symmetry; the `debug_assert_eq!` call sites in `GpsDriver::poll` that
+cross-check the live acquire/release calls against this function fire in **no firmware profile** —
+`firmware/Cargo.toml` sets `debug-assertions = false` in `[profile.dev]` (for the image-size
+reason documented there) as well as leaving them off in `[profile.release]` — so the shipped and dev
+binaries do not run that cross-check at all. The bracket's correctness is therefore pinned
 structurally only by `xtask::pm_apb_lock_gate`'s static source guard plus this function's own host
-tests, not by anything the release binary itself runs; the earlier framing ("decided by the pure,
-host-tested function," this leg's own PR body) overstated the release-build mechanism). **Worth
+tests (which do run with debug assertions on, under the root workspace profile), not by anything
+the firmware binary itself evaluates; the earlier framing ("decided by the pure, host-tested
+function," this leg's own PR body) overstated the firmware-build mechanism). **Worth
 recording plainly: with `min_freq_mhz = 80` specifically, these locks are not currently
 load-bearing for P1/P4 by themselves** — `esp_pm`'s own mode derivation
 (`pm_impl.c`, non-ESP32 branch) computes `apb_max_freq = MIN(max_freq_mhz, esp_clk_apb_freq())`,

@@ -307,10 +307,19 @@ no-op; it was not committed, so read them as a single-run observation
   **byte-identical** wire traffic — same address window, same 640 B line.
 
 **Decision.** The flush path uses `Display::set_pixels` — which sets the
-address window and streams the pixels with no internal clipping — with a
-`debug_assert` that the window is inside the active frame. The window is
-derived from the active frame, so the release build's compiled-out assertion
-is a backstop for a construction bug, not the only guard.
+address window and streams the pixels with no internal clipping. The window is
+computed from the active frame by
+`firmware_core::ui::flush_window::line_window`, and the property "every dirty
+span maps to a window inside that frame" is enforced by that module's
+exhaustive host test `every_dirty_span_of_a_320x240_frame_maps_inside_it`
+(`cargo test -p firmware-core`). The `debug_assert!(window.is_in_frame(..))` in
+`firmware/src/ui/display.rs` only *states* the invariant: `firmware/Cargo.toml`
+sets `debug-assertions = false` in `[profile.dev]` (the image-size constraint
+documented there) and neither profile enables them, so that assertion fires in
+**no firmware profile**. It is documentation for a reader of the flush path,
+not a runtime guard. The separate `display_offset == (0, 0)` precondition is
+enforced for real, by the `const` assertion beside `TDeckDisplay::new`: a
+panel with a non-zero offset is a build failure.
 
 The migration is deliberately separable: because `fill_contiguous` already
 *is* `set_pixels` for an area it does not clip (the pinned driver delegates to
@@ -659,11 +668,12 @@ migration.** Four reasons, in order of weight:
    gaps, not the one the decision turns on.
 4. **The new path deserves a different test, shipped with the migration.**
    What is worth committing is (a) the window the adapter computes is always
-   inside the active frame — the property the D5 `debug_assert` states,
-   host-testable as a pure function of frame and dirty span — and (b) for the
-   unswitched `Deg90` case, a full-width line's `set_pixels` window equals the
-   window `fill_contiguous` produced before the change. That guards **our**
-   code, not the driver's clipping rule.
+   inside the active frame — the property the D5 `debug_assert` names, already
+   enforced host-side by `firmware_core::ui::flush_window`'s exhaustive test
+   over `line_window`/`is_in_frame` — and (b) for the unswitched `Deg90` case,
+   a full-width line's `set_pixels` window equals the window `fill_contiguous`
+   produced before the change. That guards **our** code, not the driver's
+   clipping rule.
 
 Two conditions flip that answer, and they are easy to state: if the two paths
 must coexist longer than one change (a phased migration, or a Heltec-only

@@ -60,6 +60,34 @@ pub mod compose;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "compose_heltec.rs"]
 pub mod compose;
+
+// ADR-0016 D6: the compiled text-entry implementation and the board model's
+// declared capability are the same fact, not two claims kept in sync by
+// review. Each compose module exports the method it implements; the selected
+// board exports the method its table declares. A build that compiles one and
+// declares the other is a compile error here.
+//
+// The comparison is `const`, so it costs no code and cannot be skipped at
+// runtime. It is the audit the ADR asks for: `BoardProfile::text_entry` is
+// only useful if the module actually compiled is the one it names.
+const _: () = {
+    use firmware_core::board::TextEntry;
+    match crate::board_pins::BOARD.text_entry() {
+        Some(declared) => assert!(
+            matches!(
+                (declared, compose::TEXT_ENTRY),
+                (TextEntry::PhysicalKeyboard, TextEntry::PhysicalKeyboard)
+                    | (TextEntry::OnScreen, TextEntry::OnScreen)
+            ),
+            "the compiled compose module disagrees with the board's declared text entry (ADR-0016 D6)"
+        ),
+        None => assert!(
+            false,
+            "a compose module is compiled but this board has no text-entry capability"
+        ),
+    }
+};
+
 #[cfg(not(feature = "board-heltec-v4"))]
 pub mod pin_entry;
 // Same board-feature split as the contact list and the message view: the PIN

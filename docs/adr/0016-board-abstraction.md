@@ -689,6 +689,22 @@ load-bearing:
    exists, "the Heltec UI works" is a claim about pixels, not about
    reachability. Recorded as Open question 4 and R7.
 
+**Implementation status (2026-11-28).** `TextEntry`, `ALL_TEXT_ENTRIES`,
+`TextEntry::key`/`as_str`, `BoardProfile::text_entry` and
+`BoardVariant::text_entry()` are now in `firmware-core::board`; the profiles
+declare `PhysicalKeyboard` for the T-Deck and `OnScreen` for both Heltec memory
+flavours. The variant method is the panel qualification D6's table needs: every
+non-bare variant returns its profile's declaration, and the bare OLED returns
+`None` because it has no Slint UI to draw a keyboard into even though the board
+family has no physical keyboard. A change to the profile field therefore
+changes what the build-time check compares. `board_diag`'s `profile` line prints `text_entry=…`, and
+`firmware/src/ui/screens/mod.rs` has a `const` assertion that the compiled
+compose module's exported `TEXT_ENTRY` equals the selected board's
+`BoardVariant::text_entry()` — so the profile field is audited against the
+module actually linked, not merely recorded. As before, the mechanism remains
+compile-time module selection; the field makes that selection checkable on the
+host rather than an implicit consequence of a feature name.
+
 **What this does not change.** No T-Deck screen is re-laid-out, no runtime
 toggle appears, and no `sdkconfig` moves. `TextEntry` does not become a
 `BoardVariant` axis (D2): it does not vary independently of the board, and an

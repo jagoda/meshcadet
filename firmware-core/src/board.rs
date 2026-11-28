@@ -118,6 +118,52 @@ pub enum PanelVariant {
 /// Every Heltec panel variant.
 pub const ALL_PANEL_VARIANTS: &[PanelVariant] = &[PanelVariant::Bare, PanelVariant::TftKit];
 
+/// How a board accepts text (ADR-0016 D6). This is a property of the fitted
+/// input hardware, so it is never a runtime preference and never both at once.
+///
+/// It is a [`BoardProfile`] fact, not a [`BoardVariant`] axis, because it does
+/// not vary independently of the board: the T-Deck has a physical keyboard in
+/// every configuration, and a Heltec has none in any configuration. A panel
+/// can still decide whether there is a UI to *present* that capability; see
+/// [`BoardVariant::text_entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextEntry {
+    /// A physical keyboard is fitted. No on-screen keyboard is provided or
+    /// linked into this build.
+    PhysicalKeyboard,
+    /// No physical keyboard; the UI supplies an on-screen keyboard.
+    OnScreen,
+}
+
+/// Every text-entry method, in declaration order.
+pub const ALL_TEXT_ENTRIES: &[TextEntry] = &[TextEntry::PhysicalKeyboard, TextEntry::OnScreen];
+
+impl TextEntry {
+    /// Stable identity for `const` comparisons and deterministic diagnostics
+    /// ordering.
+    pub const fn key(self) -> u8 {
+        match self {
+            Self::PhysicalKeyboard => 1,
+            Self::OnScreen => 2,
+        }
+    }
+
+    /// Stable spelling for the `board:` diagnostic block
+    /// (`text_entry=PhysicalKeyboard` / `text_entry=OnScreen`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PhysicalKeyboard => "PhysicalKeyboard",
+            Self::OnScreen => "OnScreen",
+        }
+    }
+}
+
+impl fmt::Display for TextEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 // ── Panel facts ──────────────────────────────────────────────────────────────
 //
 // ADR-0016 D2: panel geometry, rotation, colour order, inversion and backlight
@@ -435,6 +481,32 @@ impl BoardVariant {
                 panel: PanelVariant::Bare,
                 ..
             } => None,
+        }
+    }
+
+    /// The text-entry method this variant can actually present, or `None`
+    /// when it has no text-entry surface at all.
+    ///
+    /// [`BoardProfile::text_entry`] records the board family's input hardware
+    /// (the T-Deck has a physical keyboard; a Heltec has none and uses the
+    /// on-screen one). The bare Heltec OLED has no Slint UI, so there is
+    /// nowhere to draw that on-screen keyboard and no screen that needs text;
+    /// it answers `None` rather than claiming an input path it cannot offer.
+    /// Every other variant returns its profile's declaration, so a change to
+    /// the profile is what the firmware's compile-time check sees — the method
+    /// cannot quietly disagree with the field. ADR-0016 D6's three-row table
+    /// is exactly these answers.
+    pub const fn text_entry(self) -> Option<TextEntry> {
+        match self {
+            Self::HeltecV4 {
+                panel: PanelVariant::Bare,
+                ..
+            } => None,
+            Self::TDeckPlus
+            | Self::HeltecV4 {
+                panel: PanelVariant::TftKit,
+                ..
+            } => Some(self.profile().text_entry),
         }
     }
 
@@ -832,11 +904,19 @@ pub struct Claim {
 /// probing, not selected at build time. `Unknown` is a first-class state: it
 /// is what a board reports on first boot before probing has run, and it must
 /// never enable a PA path.
+///
+/// The PA gains recorded here (11 dB GC1109, 13 dB KCT8103L) are not cited to a
+/// datasheet in this tree. The ~22 dBm antenna output they imply has **not**
+/// been bench-measured on this unit. They are used to derive a safe radio
+/// drive and a clamp, not as a measured-output claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FemKind {
-    /// GC1109 / Heltec V4.2 FEM. Adds 11 dB in the PA path.
+    /// GC1109 / Heltec V4.2 FEM. Adds 11 dB in the PA path (a gain figure not
+    /// cited to a datasheet in this tree).
     Gc1109,
-    /// KCT8103L / Heltec V4.3 FEM. Adds 13 dB in the PA path.
+    /// KCT8103L / Heltec V4.3 FEM. Adds 13 dB in the PA path (a gain figure not
+    /// cited to a datasheet in this tree; the resulting ~22 dBm antenna output
+    /// is not bench-measured).
     Kct8103L,
     /// Not detected yet. Treated as "PA path forbidden" everywhere.
     Unknown,
@@ -1463,12 +1543,21 @@ pub struct BoardProfile {
     /// part and whether that path is enabled are runtime decisions
     /// ([`FemKind`] + [`FemMode`]).
     pub fem_pa_path_capable: bool,
+    /// How this board accepts text (ADR-0016 D6). This is the board family's
+    /// input hardware, not a per-build preference: the T-Deck has a physical
+    /// keyboard, the Heltec has no keyboard in any configuration and uses an
+    /// on-screen one. [`BoardVariant::text_entry`] applies the panel
+    /// qualification (the bare Heltec OLED has no UI to draw it into).
+    pub text_entry: TextEntry,
     /// SX1262 reference-oscillator supply, in the board's fitted circuit.
     pub radio_tcxo: TcxoVoltage,
     /// Desired output power at the antenna connector, in dBm. This is the
-    /// board's product fact; the radio drive that produces it depends on the
+    /// board's product target; the radio drive that produces it depends on the
     /// fitted FEM and the selected [`FemMode`], so it is derived through
-    /// [`radio_dbm_for_antenna`] rather than programmed directly.
+    /// [`radio_dbm_for_antenna`] rather than programmed directly. On the
+    /// Heltec the 22 dBm target is derived from the FEM's gain (a figure not
+    /// cited to a datasheet in this tree) and is **not** bench-measured; see
+    /// [`FemKind`].
     pub antenna_power_dbm: u8,
 }
 
@@ -1628,8 +1717,10 @@ pub const fn checked_radio_dbm(
 /// 22 dBm on every current board), and this function subtracts the fitted
 /// FEM's gain for the PA path — 11 dBm radio for a GC1109 (11 dB gain), 9 dBm
 /// for a KCT8103L (13 dB gain) — instead of asking the caller to hard-code a
-/// driver-level number. `Bypass` maps to the radio's own 22 dBm ceiling; the
-/// opt-in boost path keeps its per-FEM measured drive (21 dBm) because the PA
+/// driver-level number. Those gains are not cited to a datasheet in this tree,
+/// so the resulting antenna output is a derived target, not a bench
+/// measurement. `Bypass` maps to the radio's own 22 dBm ceiling; the opt-in
+/// boost path keeps its per-FEM measured drive (21 dBm) because the PA
 /// compresses there and the small-signal gain does not apply.
 ///
 /// The mapped result is passed through [`checked_radio_dbm`] before it is
@@ -1688,6 +1779,7 @@ pub const T_DECK_PLUS_PROFILE: BoardProfile = BoardProfile {
         mode: PsramMode::Octal,
     }),
     fem_pa_path_capable: false,
+    text_entry: TextEntry::PhysicalKeyboard,
     radio_tcxo: TcxoVoltage::V1_6,
     antenna_power_dbm: 22,
 };
@@ -1701,6 +1793,7 @@ pub const HELTEC_V4_R2_PROFILE: BoardProfile = BoardProfile {
         mode: PsramMode::Quad,
     }),
     fem_pa_path_capable: true,
+    text_entry: TextEntry::OnScreen,
     radio_tcxo: TcxoVoltage::V1_8,
     antenna_power_dbm: 22,
 };
@@ -1714,6 +1807,7 @@ pub const HELTEC_V4_R8_PROFILE: BoardProfile = BoardProfile {
         mode: PsramMode::Octal,
     }),
     fem_pa_path_capable: true,
+    text_entry: TextEntry::OnScreen,
     radio_tcxo: TcxoVoltage::V1_8,
     antenna_power_dbm: 22,
 };
@@ -3353,6 +3447,100 @@ mod tests {
         assert_eq!(r8_bare.profile(), r8_tft.profile());
         assert_eq!(r2_bare.profile().memory, Some(MemoryVariant::R2));
         assert_eq!(r8_tft.profile().memory, Some(MemoryVariant::R8));
+
+        // Text entry is a board fact, not an axis: panel changes whether it
+        // can be presented, never which method the board has.
+        assert_eq!(r2_bare.profile().text_entry, r2_tft.profile().text_entry);
+        assert_eq!(r8_bare.profile().text_entry, r8_tft.profile().text_entry);
+    }
+
+    /// ADR-0016 D6 made text entry a first-class board fact. This pins the
+    /// three answers its table names: T-Deck = physical keyboard, Heltec TFT
+    /// kit = on-screen keyboard, bare Heltec OLED = neither (no Slint UI).
+    ///
+    /// The profile field is the board-family fact; [`BoardVariant::text_entry`]
+    /// is the per-variant capability a build can present. They may differ only
+    /// for the bare panel, and that case is asserted explicitly rather than
+    /// left to a reader.
+    #[test]
+    fn text_entry_is_a_first_class_board_fact() {
+        assert_eq!(ALL_TEXT_ENTRIES.len(), 2);
+        assert_eq!(TextEntry::PhysicalKeyboard.as_str(), "PhysicalKeyboard");
+        assert_eq!(TextEntry::OnScreen.as_str(), "OnScreen");
+        assert_eq!(TextEntry::PhysicalKeyboard.to_string(), "PhysicalKeyboard");
+        assert_eq!(TextEntry::OnScreen.to_string(), "OnScreen");
+        assert_eq!(TextEntry::PhysicalKeyboard.key(), 1);
+        assert_eq!(TextEntry::OnScreen.key(), 2);
+        assert_ne!(TextEntry::PhysicalKeyboard.key(), TextEntry::OnScreen.key());
+        for &entry in ALL_TEXT_ENTRIES {
+            assert!(ALL_TEXT_ENTRIES.contains(&entry));
+        }
+
+        // The board-family declaration (BoardProfile::text_entry).
+        assert_eq!(
+            BoardVariant::TDeckPlus.profile().text_entry,
+            TextEntry::PhysicalKeyboard
+        );
+        for memory in ALL_MEMORY_VARIANTS {
+            assert_eq!(
+                heltec(*memory, PanelVariant::TftKit).profile().text_entry,
+                TextEntry::OnScreen
+            );
+            assert_eq!(
+                heltec(*memory, PanelVariant::Bare).profile().text_entry,
+                TextEntry::OnScreen,
+                "a Heltec has no keyboard in any configuration"
+            );
+        }
+
+        // The per-variant answer a build can present (BoardVariant::text_entry).
+        assert_eq!(
+            BoardVariant::TDeckPlus.text_entry(),
+            Some(TextEntry::PhysicalKeyboard)
+        );
+        for memory in ALL_MEMORY_VARIANTS {
+            assert_eq!(
+                heltec(*memory, PanelVariant::TftKit).text_entry(),
+                Some(TextEntry::OnScreen)
+            );
+            assert_eq!(
+                heltec(*memory, PanelVariant::Bare).text_entry(),
+                None,
+                "the bare OLED has no Slint UI to draw an on-screen keyboard into"
+            );
+        }
+
+        for &variant in ALL_BOARD_VARIANTS {
+            assert!(ALL_TEXT_ENTRIES.contains(&variant.profile().text_entry));
+            match variant.text_entry() {
+                Some(entry) => {
+                    assert_eq!(
+                        entry,
+                        variant.profile().text_entry,
+                        "{variant}: a variant with a text-entry surface must agree with its profile"
+                    );
+                    // Both implemented methods need a UI to draw into, and a
+                    // touch controller to drive it when there is no keyboard.
+                    assert!(variant.panel_profile().is_some(), "{variant}");
+                    assert!(variant
+                        .gpio_for(Role::TouchSda, FemKind::Kct8103L)
+                        .is_some());
+                    assert!(variant
+                        .gpio_for(Role::TouchScl, FemKind::Kct8103L)
+                        .is_some());
+                    if entry == TextEntry::PhysicalKeyboard {
+                        assert_eq!(variant.board_id(), BoardId::TDeckPlus);
+                    } else {
+                        assert_eq!(variant.board_id(), BoardId::HeltecV4);
+                    }
+                }
+                None => {
+                    assert_eq!(variant.board_id(), BoardId::HeltecV4);
+                    assert_eq!(variant.panel(), Some(PanelVariant::Bare));
+                    assert!(variant.panel_profile().is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -3470,6 +3658,7 @@ mod tests {
             })
         );
         assert!(!tdeck.has_fem_pa_path());
+        assert_eq!(tdeck.text_entry, TextEntry::PhysicalKeyboard);
         assert_eq!(tdeck.radio_tcxo, TcxoVoltage::V1_6);
         assert_eq!(tdeck.antenna_power_dbm, 22);
 
@@ -3485,6 +3674,7 @@ mod tests {
             })
         );
         assert!(r2.has_fem_pa_path());
+        assert_eq!(r2.text_entry, TextEntry::OnScreen);
         assert_eq!(r2.radio_tcxo, TcxoVoltage::V1_8);
         assert_eq!(r2.antenna_power_dbm, 22);
 
@@ -3500,6 +3690,7 @@ mod tests {
             })
         );
         assert!(r8.has_fem_pa_path());
+        assert_eq!(r8.text_entry, TextEntry::OnScreen);
         assert_eq!(r8.radio_tcxo, TcxoVoltage::V1_8);
         assert_eq!(r8.antenna_power_dbm, 22);
 
