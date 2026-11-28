@@ -54,7 +54,16 @@ all three in sync.
   preserves device identity/config/history). Both paths drive a shared
   hand-rolled `esptool-js` flow (no `esp-web-tools`/`<esp-web-install-button>`
   dependency at all — see ADR-0011) plus a shared page-level status bar +
-  expandable console. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
+  expandable console. **Board selection is manual and required**: the page
+  supports the T-Deck Plus (landscape, physical keyboard) and the Heltec V4
+  R2 + TFT kit (portrait, touch), both ESP32-S3 with the same native USB
+  VID/PID (`303A:1001`), so nothing observable at connect time says which is
+  plugged in — there is deliberately no default board, every connect button
+  stays disabled until one is picked, and both paths verify the downloaded
+  image's board slug and partition fit before any device I/O (see
+  `esp-app-descriptor.js` / `partition-layout.js` below). A wrong-board write
+  is a damage path (SPI/I2C onto power-rail and FEM-control pins), not just a
+  boot failure. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
   not CDN-imported — see that file's own header and `flash.js`'s header for
   why: meshcadet-flasher-cdn-import-unpinned-integrity, same rationale as
   `provisioner.js`'s `qrcode` vendoring below), since this page's entire
@@ -62,8 +71,8 @@ all three in sync.
   compromised CDN edge/DNS there means total device compromise. `flash.js` fetches
   `api.github.com/repos/jagoda/meshcadet/releases` client-side to populate
   the version dropdown (shared by both paths), then writes either
-  `firmware/<tag>/manifest.json`'s merged-image parts (Fresh, shape-checked
-  by `flash-manifest.js`'s `resolveFreshInstallParts`) or
+  `firmware/<tag>/manifest.json`'s merged-image parts for the selected board
+  (Fresh, shape-checked by `flash-manifest.js`'s `resolveFreshInstall`) or
   `firmware/<tag>/<app_asset>` from `firmware/<tag>/update-meta.json`
   (Upgrade, gated on `upgrade_safe`, shape-checked by `upgrade-gate.js`'s
   `isValidUpdateMeta`) — **not** directly at the GitHub Release asset, which
@@ -76,6 +85,27 @@ all three in sync.
   `.github/workflows/pages-deploy.yml`'s "Mirror recent release firmware
   assets" step populates `firmware/<tag>/` at deploy time (git-ignored, not
   checked in — see below).
+- `esp-app-descriptor.js` — DOM-free read of ESP-IDF's `esp_app_desc_t`
+  (`magic 0xABCD5432`, `version[32]` at `+0x10`) at `0x20` of an app image or
+  `0x10020` of a merged image, and the board-slug comparison both flash paths
+  run against the selected board (`tdeck-plus` / `heltec-v4`). Fails closed
+  on a missing magic or a mismatched slug. The vendored esptool-js has no
+  descriptor parser, and `esptool image_info` only inspects offset 0 of a
+  merged bin (the bootloader), which is why this slices the image itself.
+  Tested under plain `node` via `esp-app-descriptor.test.mjs`, run by
+  `pages-check.yml`'s `check` job; that test also asserts its constants still
+  equal `xtask/src/app_desc.rs`'s, the build/release-time half of the same
+  guard.
+- `partition-layout.js` — DOM-free partition-table read plus the
+  image-vs-partition size gate: parses `esp_partition_info_t` entries out of a
+  merged image (table at `0x8000`), finds the `factory` app partition, and
+  refuses when the app bytes that follow it do not fit; an app-only (Upgrade)
+  image carries no table, so its size is checked against the `factory` bounds
+  mirrored from `firmware/partitions.csv` (the test parses that CSV and fails
+  on drift). This is the check whose absence let a 6.8 MB app be written into
+  the 6 MiB partition — `espflash` compared against the chip's 16 MB flash
+  instead, and the bootloader then refused to boot. Tested under plain `node`
+  via `partition-layout.test.mjs`, run by `pages-check.yml`'s `check` job.
 - `flash-image-encoding.js` — the Uint8Array -> Latin-1 binary-string
   conversion `flash.js`'s Fresh and Upgrade paths both apply to a downloaded
   firmware image before handing it to esptool-js's `ESPLoader.writeFlash`,
@@ -88,13 +118,17 @@ all three in sync.
   hardware step, same as the rest of this page's esptool-js mechanics — see
   `docs/adr/0011-unified-esptool-js-flasher.md`.
 - `flash-manifest.js` — DOM-free validation for the Fresh-install path's
-  `manifest.json` shape: `resolveFreshInstallParts` picks the
-  chip-family-matched `{path, offset}` parts to write, or fails closed
-  (`null`) on anything malformed/unexpected — same "fail closed" contract as
-  `upgrade-gate.js`'s `isValidUpdateMeta` for `update-meta.json`. Tested
-  under plain `node` via `flash-manifest.test.mjs`, run by
-  `pages-check.yml`'s `check` job — see `docs/adr/0011-unified-esptool-js-
-  flasher.md`.
+  `manifest.json` shape and per-board build selection:
+  `resolveFreshInstall` picks the entry whose `chipFamily` AND `board` match
+  the connected device and the selected board, returns a user-facing refusal
+  reason otherwise (`resolveFreshInstallParts` is the `parts`/`null` view of
+  the same decision), and fails closed on a manifest that has no `board`
+  field at all rather than assuming the default board — same "fail closed"
+  contract as `upgrade-gate.js`'s `isValidUpdateMeta` for `update-meta.json`.
+  Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
+  `flash.html`'s board radios match `BOARDS` and that no board is
+  preselected), run by `pages-check.yml`'s `check` job — see
+  `docs/adr/0011-unified-esptool-js-flasher.md`.
 - `upgrade-gate.js` — DOM-free validation for the Upgrade path's
   `update-meta.json` gate: `isValidUpdateMeta` checks both `upgrade_safe` and
   that `app_asset`/`app_offset` have the exact shape `flash.js`'s Upgrade

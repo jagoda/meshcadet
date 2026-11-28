@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Flash MeshCadet — web firmware installer</title>
-  <meta name="description" content="Flash MeshCadet firmware onto a LilyGo T-Deck Plus over USB, straight from your browser — no toolchain install required." />
+  <meta name="description" content="Flash MeshCadet firmware onto a LilyGo T-Deck Plus or a Heltec V4 R2 + TFT kit over USB, straight from your browser — no toolchain install required." />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -55,8 +55,9 @@
           <p class="eyebrow">Mission Control // Web Flasher</p>
           <h1>Flash Mesh<span>Cadet</span></h1>
           <p class="tagline">
-            Install MeshCadet firmware on a LilyGo T-Deck Plus straight from
-            your browser, over a USB cable — no toolchain, no command line.
+            Install MeshCadet firmware on a LilyGo T-Deck Plus or a Heltec
+            V4 R2 + TFT kit straight from your browser, over a USB cable —
+            no toolchain, no command line.
           </p>
         </div>
       </div>
@@ -67,23 +68,66 @@
       <div class="wrap wrap-narrow">
 
         <div class="flash-panel">
-          <h2>1. Connect your T-Deck Plus</h2>
+          <h2>1. Which board are you flashing?</h2>
           <p>
-            Plug the T-Deck Plus into this computer with a USB-C cable. Use
+            MeshCadet runs on two different devices and the images are
+            <strong>not interchangeable</strong>. Both are ESP32-S3 with the
+            same USB ID, so this page cannot tell them apart when you plug
+            one in — you have to say which one it is. The wrong image is
+            refused before anything is written, but a wrong write would
+            drive this board's pins where they must not be driven, so pick
+            deliberately rather than by guessing.
+          </p>
+
+          <div class="path-choice" role="radiogroup" aria-label="Board">
+            <label class="path-option">
+              <input type="radio" name="board" id="board-tdeck-plus" value="tdeck-plus" />
+              <span class="path-option-body">
+                <strong>LilyGo T-Deck Plus</strong>
+                <span class="muted">
+                  Landscape handheld: physical keyboard and trackball below
+                  the screen, plus a touch screen.
+                </span>
+              </span>
+            </label>
+            <label class="path-option">
+              <input type="radio" name="board" id="board-heltec-v4" value="heltec-v4" />
+              <span class="path-option-body">
+                <strong>Heltec V4 R2 + TFT kit</strong>
+                <span class="muted">
+                  Portrait module: antenna at the top, no keyboard, touch
+                  only, with an add-on TFT/touch display fitted.
+                </span>
+              </span>
+            </label>
+          </div>
+          <p class="muted">
+            <strong>Not sure which one you have?</strong> The T-Deck Plus is
+            the landscape one with a physical keyboard and trackball. The
+            Heltec V4 is the portrait one — antenna at the top, touch only,
+            no keyboard.
+          </p>
+          <p id="board-required-note" class="note-box">
+            Select your board above to enable the install buttons.
+          </p>
+
+          <h2>2. Connect your device</h2>
+          <p>
+            Plug the device into this computer with a USB-C cable. Use
             a desktop build of <strong>Google Chrome</strong> or
             <strong>Microsoft Edge</strong> — this page needs
             <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Serial_API" target="_blank" rel="noopener">Web Serial</a>,
             which Firefox, Safari, and mobile browsers don't support.
           </p>
 
-          <h2>2. Choose a version</h2>
+          <h2>3. Choose a version</h2>
           <label class="version-label" for="version-select">Firmware version</label>
           <select id="version-select" class="version-select" disabled>
             <option>Loading releases…</option>
           </select>
           <p id="version-status" class="muted version-status" role="status"></p>
 
-          <h2>3. Choose how to flash</h2>
+          <h2>4. Choose how to flash</h2>
           <p>
             <strong>Fresh install</strong> writes the whole firmware image
             (bootloader, partition table, and app) and erases everything on
@@ -122,7 +166,7 @@
         </div>
 
         <div class="flash-panel" id="fresh-panel">
-          <h2>4. Install</h2>
+          <h2>5. Install</h2>
           <p>
             Flashing erases and reinstalls the whole firmware image
             (bootloader, partition table, and app) — any settings or
@@ -141,7 +185,7 @@
         </div>
 
         <div class="flash-panel" id="upgrade-panel" hidden>
-          <h2>4. Back up, then install</h2>
+          <h2>5. Back up, then install</h2>
           <p>
             Upgrade is designed to preserve your conversation history, but
             flashing over USB can still fail partway — export a transcript

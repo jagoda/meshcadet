@@ -122,8 +122,12 @@ jobs:
       - name: Mirror recent release firmware assets
         # Populates site/firmware/<tag>/{manifest.json,meshcadet-<tag>-merged.bin,SHA256SUMS}
         # for flash.html/flash.js — see the workflow header comment above.
-        # Also mirrors the app-only Upgrade artifacts (manifest-update.json,
-        # meshcadet-<tag>-app.bin, update-meta.json) added by
+        # `meshcadet-*-merged.bin` / `meshcadet-*-app.bin` are globs, so every
+        # per-board image a release publishes (`meshcadet-<tag>-<board>-…`)
+        # is mirrored alongside the T-Deck Plus's historical unsuffixed names
+        # without touching these patterns. Also mirrors the app-only Upgrade
+        # artifacts (manifest-update.json, meshcadet-<tag>-app.bin,
+        # update-meta.json) added by
         # docs/adr/0008-nondestructive-update-artifacts.md and consumed by
         # docs/adr/0009-two-path-flasher.md's Upgrade path — see the
         # best-effort second `gh release download` call below.
