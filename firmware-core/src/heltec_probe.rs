@@ -940,9 +940,18 @@ pub struct RotationTrap {
 }
 
 impl RotationTrap {
-    /// The production flush path routes every line through `fill_contiguous`,
-    /// so an empty intersection means production would silently drop that
-    /// line and every later one outside the stale box.
+    /// Whether the PRE-ADR-0018-D5 production flush path would survive this
+    /// trap. That path routed every line through `fill_contiguous`, so an
+    /// empty intersection meant production silently dropped that line and
+    /// every later one outside the stale box.
+    ///
+    /// Post-D5 the flush path calls `set_pixels` with a window validated
+    /// against the active frame (`firmware/src/ui/display.rs::flush_line`),
+    /// so it is not subject to this clip at all: the field keeps its name and
+    /// meaning because it reports what the driver's clipping rule would do to
+    /// the area the trap probes, and the probe's output line is quoted verbatim
+    /// in `docs/adr/0018-heltec-ui-orientation.md` §"Evidence and
+    /// reproducibility".
     pub const fn production_flush_safe(&self) -> bool {
         !self.would_clip
     }

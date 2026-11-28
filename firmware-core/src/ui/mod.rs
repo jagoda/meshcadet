@@ -22,6 +22,13 @@
 //! and rationale as everything else (see
 //! `docs/adr/0005-firmware-core-extraction.md`).
 //!
+//! [`flush_window`] is the third of that driver class: the pure geometry of
+//! one `mipidsi::Display::set_pixels` address window (ADR-0018 D5). The SPI
+//! write itself, and the `debug_assert!` that holds the window to the frame,
+//! stay in `firmware/src/ui/display.rs`; only the window arithmetic moves
+//! here, so the property "every dirty span maps to an in-frame window" is a
+//! host test instead of an assertion inside a cross-compiled binary.
+//!
 //! # `UiRuntime`'s own pure helpers
 //!
 //! [`MessageRecord`] (the plain conversation-history record `UiRuntime`
@@ -43,6 +50,7 @@ pub mod buzzer;
 pub mod chsc6x;
 pub mod compose;
 pub mod contact_list;
+pub mod flush_window;
 pub mod gps_status;
 pub mod idle_tick;
 pub mod keyboard;
