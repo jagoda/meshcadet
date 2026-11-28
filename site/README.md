@@ -101,7 +101,11 @@ all three in sync.
   (`magic 0xABCD5432`, `version[32]` at `+0x10`) at `0x20` of an app image or
   `0x10020` of a merged image, and the board-slug comparison both flash paths
   run against the selected board (`tdeck-plus` / `heltec-v4`). Fails closed
-  on a missing magic or a mismatched slug. The vendored esptool-js has no
+  on a missing magic or a mismatched slug. The one compatibility exception is
+  a board-less (pre-per-board) release for the T-Deck Plus: its images
+  predate the slug and carry ESP-IDF's `"1"` fallback, so a version that is
+  not a known board slug is accepted only on that path — a known board slug
+  still has to match the selection. The vendored esptool-js has no
   descriptor parser, and `esptool image_info` only inspects offset 0 of a
   merged bin (the bootloader), which is why this slices the image itself.
   Tested under plain `node` via `esp-app-descriptor.test.mjs`, run by
@@ -134,10 +138,13 @@ all three in sync.
   `resolveFreshInstall` picks the entry whose `chipFamily` AND `board` match
   the connected device and the selected board, returns a user-facing refusal
   reason otherwise (`resolveFreshInstallParts` is the `parts`/`null` view of
-  the same decision), and fails closed on a manifest that has no `board`
-  field at all rather than assuming the default board — same "fail closed"
-  contract as `upgrade-gate.js`'s `isValidUpdateMeta` for `update-meta.json`.
-  Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
+  the same decision), and fails closed on a wrong-board or malformed
+  manifest — same "fail closed" contract as `upgrade-gate.js`'s
+  `isValidUpdateMeta` for `update-meta.json`. A build with no `board` field
+  is the pre-per-board release shape and resolves only for the T-Deck Plus
+  (`BOARDS[].acceptsBoardLessBuild`): those releases predate the Heltec V4,
+  so a board-less image can only be a T-Deck one; the Heltec entry refuses
+  it. Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
   `flash.html`'s board radios match `BOARDS` and that no board is
   preselected), run by `pages-check.yml`'s `check` job — see
   `docs/adr/0011-unified-esptool-js-flasher.md`.

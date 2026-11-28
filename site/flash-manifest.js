@@ -25,10 +25,18 @@
 // each entry states which board it is for (`board`, the same static slug the
 // image itself carries in esp_app_desc.version — see
 // site/esp-app-descriptor.js and xtask/src/board_slug.rs). A build with no
-// `board` field is NEVER assumed to match a selection: the flasher refuses
-// instead. This module only picks the manifest's declared build; the image
-// bytes are verified independently (descriptor + partition fit) before
-// anything is written.
+// `board` field is a PRE-PER-BOARD release image: every release published
+// before per-board images (v0.1.0 … v0.8.0) has that shape, and all of them
+// predate the Heltec V4 entirely, so a board-less build can only ever be a
+// T-Deck Plus image. That is a stated compatibility rule for the T-Deck Plus
+// only (`acceptsBoardLessBuild` in BOARDS below) — the same character as
+// `legacyAssetSuffix`, not a fallback: the Heltec V4 never accepts a
+// board-less build, because no board-less Heltec image exists and assuming
+// one is exactly the wrong-board write this page exists to prevent. This
+// module only picks the manifest's declared build; the image bytes are
+// verified independently (descriptor + partition fit) before anything is
+// written — the descriptor gate accepts a pre-slug version only for the
+// `legacyBoardLess` result below (see site/esp-app-descriptor.js).
 
 /** Escape a literal string for embedding in a RegExp source. */
 function escapeRegExp(text) {
@@ -46,6 +54,12 @@ function escapeRegExp(text) {
  * releases use for the default board (`meshcadet-<tag>-merged.bin`); it is
  * accepted only for the T-Deck Plus and only because those release assets are
  * immutable and must stay flashable from the version dropdown.
+ * `acceptsBoardLessBuild` is the manifest-level counterpart of the same
+ * compatibility rule: a `builds[]` entry with no `board` field is a release
+ * from before per-board images, and those releases predate the Heltec V4, so
+ * a board-less build can only be a T-Deck Plus image. It is true for exactly
+ * that board and false for every board whose hardware did not exist then —
+ * a board-less manifest for a Heltec V4 is refused, never guessed onto it.
  *
  * flash.html's board radios and this table must name the same slugs;
  * flash-manifest.test.mjs asserts that against the actual HTML.
@@ -56,12 +70,22 @@ export const BOARDS = [
     label: "LilyGo T-Deck Plus",
     assetSuffix: "-tdeck-plus",
     legacyAssetSuffix: "",
+    // Stated compatibility rule, not a fallback: the releases whose
+    // manifest has no `board` field are older than the Heltec V4, so their
+    // only image is this board's. Removing this makes every already-published
+    // release unflashable from the version dropdown (their assets are
+    // immutable and cannot be re-published with a board field).
+    acceptsBoardLessBuild: true,
   },
   {
     slug: "heltec-v4",
     label: "Heltec V4 R2 + TFT kit",
     assetSuffix: "-heltec-v4",
     legacyAssetSuffix: null,
+    // No board-less image can be a Heltec one: this board did not exist when
+    // board-less manifests were published. A board-less manifest here is a
+    // refusal, because guessing is the wrong-board write this table prevents.
+    acceptsBoardLessBuild: false,
   },
 ];
 
@@ -93,13 +117,22 @@ function mergedAssetRe(board) {
  * Resolve the Fresh-install parts for the selected board, with the reason for
  * a refusal.
  *
- * Returns `{ ok: true, parts }` or `{ ok: false, message }` — `message` is
- * user-facing and printed verbatim by flash.js. Fails closed on: no board
+ * Returns `{ ok: true, parts, legacyBoardLess }` or `{ ok: false, message }`
+ * — `message` is user-facing and printed verbatim by flash.js.
+ * `legacyBoardLess` is true when `parts` came from the board-less build of a
+ * pre-per-board release; flash.js passes it to the descriptor gate so a
+ * pre-slug image (one that carries no board slug at all) is accepted for the
+ * T-Deck Plus only. Fails closed on: no board
  * selection, a manifest whose shape isn't the one release.yml emits, no build
- * for the connected device's chip family, a manifest that declares no board
- * (a release from before board-specific images), no build for the SELECTED
+ * for the connected device's chip family, a board-less build for a board that
+ * cannot be a pre-board image (the Heltec V4), no build for the SELECTED
  * board, and any part whose path/offset isn't exactly what this release's
  * naming convention says it must be.
+ *
+ * A board-less build is accepted for the T-Deck Plus alone (see BOARDS'
+ * `acceptsBoardLessBuild`), and only when the manifest has exactly one: those
+ * releases predate the Heltec V4, so the missing field means T-Deck Plus
+ * rather than "unknown board".
  */
 export function resolveFreshInstall(manifest, expectedChipFamily, expectedBoard) {
   const board = boardBySlug(expectedBoard);
@@ -130,8 +163,18 @@ export function resolveFreshInstall(manifest, expectedChipFamily, expectedBoard)
     };
   }
 
+  // A build with no `board` field is a pre-per-board release image. Those
+  // releases predate the Heltec V4 entirely, so the only board such a build
+  // can be is the T-Deck Plus — stated per board in BOARDS
+  // (`acceptsBoardLessBuild`), not inferred at flash time. Exactly one such
+  // build is acceptable: two would be ambiguous about which image is which.
+  // The Heltec V4 entry never takes this path.
+  const boardLessBuilds = chipBuilds.filter((candidate) => candidate.board === undefined);
+  const legacyBuild =
+    board.acceptsBoardLessBuild && boardLessBuilds.length === 1 ? boardLessBuilds[0] : null;
+
   const boardBuilds = chipBuilds.filter((candidate) => candidate.board === board.slug);
-  if (boardBuilds.length === 0) {
+  if (boardBuilds.length === 0 && legacyBuild === null) {
     const declaredBoards = [
       ...new Set(
         chipBuilds
@@ -139,16 +182,20 @@ export function resolveFreshInstall(manifest, expectedChipFamily, expectedBoard)
           .filter((value) => typeof value === "string" && value.length > 0)
       ),
     ];
-    return {
-      ok: false,
-      message:
-        declaredBoards.length === 0
-          ? `This version's manifest.json doesn't say which board its ${expectedChipFamily} image is for (no "board" field) — it predates board-specific images, so this page can't tell a T-Deck image from a Heltec one. Use a newer release.`
-          : `This version doesn't publish an image for the ${board.label} — its manifest only has: ${declaredBoards.join(", ")}. Pick that board, or a different version.`,
-    };
+    let message;
+    if (boardLessBuilds.length > 0) {
+      message = board.acceptsBoardLessBuild
+        ? `This version's manifest.json has more than one ${expectedChipFamily} build with no "board" field, so this page can't tell which one is the T-Deck Plus's — refusing to guess which image to write. Use a newer release.`
+        : `This version's manifest.json doesn't say which board its ${expectedChipFamily} image is for (no "board" field) — it predates the Heltec V4, and every release from before board-specific images is a T-Deck Plus image. Pick the LilyGo T-Deck Plus to flash this version, or use a newer release for the ${board.label}.`;
+    } else if (declaredBoards.length > 0) {
+      message = `This version doesn't publish an image for the ${board.label} — its manifest only has: ${declaredBoards.join(", ")}. Pick that board, or a different version.`;
+    } else {
+      message = `This version's manifest.json has a ${expectedChipFamily} build whose "board" field is missing or empty, so this page can't tell which board its image is for — refusing to guess. Use a newer release.`;
+    }
+    return { ok: false, message };
   }
 
-  const build = boardBuilds[0];
+  const build = boardBuilds.length > 0 ? boardBuilds[0] : legacyBuild;
   if (!Array.isArray(build.parts) || build.parts.length === 0) {
     return {
       ok: false,
@@ -174,16 +221,19 @@ export function resolveFreshInstall(manifest, expectedChipFamily, expectedBoard)
     }
     parts.push({ path: part.path, offset: part.offset });
   }
-  return { ok: true, parts };
+  // The board-qualified build wins when a manifest carries both shapes, and
+  // then the legacy descriptor rule must stay off: the selected image is the
+  // one that declares its board, so it has to carry that board's slug.
+  return { ok: true, parts, legacyBoardLess: boardBuilds.length === 0 };
 }
 
 /**
  * The `{path, offset}` parts for `expectedChipFamily` + `expectedBoard`, or
  * `null` if the manifest can't be resolved to exactly that (see
  * `resolveFreshInstall` for the reasons). Mirrors `isValidUpdateMeta`'s
- * fail-closed contract: a malformed, board-less, or wrong-board manifest
- * refuses to guess a flash address rather than writing to whatever `offset`
- * happens to parse.
+ * fail-closed contract: a malformed, wrong-board, or board-less-but-not-
+ * T-Deck-Plus manifest refuses to guess a flash address rather than writing
+ * to whatever `offset` happens to parse.
  */
 export function resolveFreshInstallParts(manifest, expectedChipFamily, expectedBoard) {
   const resolved = resolveFreshInstall(manifest, expectedChipFamily, expectedBoard);

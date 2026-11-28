@@ -53,7 +53,11 @@
 //     esp-app-descriptor.js) and require it to equal the selected board's
 //     static slug (`tdeck-plus` / `heltec-v4`) — the same slug
 //     xtask/src/app_desc.rs's `verify-app-desc` checks at build and release
-//     time. Missing magic and mismatch both fail closed;
+//     time. Missing magic and mismatch both fail closed. The one exception is
+//     a board-less (pre-per-board) release for the T-Deck Plus: its images
+//     predate the slug and carry ESP-IDF's `"1"` fallback, so a non-board-slug
+//     version is accepted only on that path — and a known board slug still has
+//     to match (see esp-app-descriptor.js);
 //   - require the app image to fit the `factory` partition it targets
 //     (site/partition-layout.js): `espflash` once compared against the
 //     chip's 16 MB flash instead, wrote a 6.8 MB app into the 6 MiB
@@ -544,7 +548,8 @@ async function runFreshFlash() {
     const manifest = await manifestResponse.json();
     // Picks the build for the selected board AND the connected device's chip
     // family, failing closed (with a user-facing reason) if the manifest is
-    // board-less, board-mismatched, or malformed — see flash-manifest.js.
+    // board-mismatched or malformed — a board-less build is the pre-per-board
+    // shape and resolves for the T-Deck Plus only; see flash-manifest.js.
     const resolved = resolveFreshInstall(manifest, EXPECTED_CHIP_FAMILY, board);
     if (!resolved.ok) {
       throw new Error(resolved.message);
@@ -581,18 +586,31 @@ async function runFreshFlash() {
       );
     }
 
-    const descriptor = verifyBoardSlug(merged.bytes, board, [
-      MERGED_IMAGE_DESC_OFFSET,
-      APP_IMAGE_DESC_OFFSET,
-    ]);
+    const descriptor = verifyBoardSlug(
+      merged.bytes,
+      board,
+      [MERGED_IMAGE_DESC_OFFSET, APP_IMAGE_DESC_OFFSET],
+      // Board-less manifest → pre-per-board T-Deck Plus release; its image
+      // predates the board slug, so its descriptor cannot equal one. See
+      // esp-app-descriptor.js's `allowPreSlugLegacy` rule.
+      { allowPreSlugLegacy: resolved.legacyBoardLess }
+    );
     if (!descriptor.ok) {
       throw new Error(descriptor.message);
     }
-    logToConsole(
-      `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
-        16
-      )} matches the selected ${board}.`
-    );
+    if (descriptor.preSlugLegacy) {
+      logToConsole(
+        `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+          16
+        )} is a pre-slug value, not a board slug. This version's manifest has no per-board entry, which can only mean the T-Deck Plus (those releases predate the Heltec V4) — accepting it for the T-Deck Plus.`
+      );
+    } else {
+      logToConsole(
+        `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+          16
+        )} matches the selected ${board}.`
+      );
+    }
 
     const fit = verifyMergedImageAppFits(merged.bytes);
     if (!fit.ok) {

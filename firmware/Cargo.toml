@@ -69,7 +69,14 @@ diagnostics = ["firmware-core/diagnostics"]
 # path works but inherits the repo's OCTAL sdkconfig and the probe prints a
 # warning saying the PSRAM result is then meaningless:
 #   firmware/scripts/build-heltec-probe.sh
-heltec-probe = ["firmware-core/heltec-probe"]
+#
+# It also selects the Heltec board target (`board-heltec-v4`): the probe runs
+# on a Heltec V4 and its image carries the `heltec-v4` descriptor, so compiling
+# it against the default T-Deck board table would be a mislabelled build — the
+# class this project's app-descriptor gates exist to stop. `main.rs` has a
+# compile_error! guard for that state; enabling the board feature here makes
+# the coherent build the only one reachable from `--features heltec-probe`.
+heltec-probe = ["firmware-core/heltec-probe", "board-heltec-v4"]
 # ── Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit board target (ADR-0016 slice d) ─
 # Non-default: the T-Deck Plus remains the default target. This feature only
 # changes the single `board_pins::BOARD` selection (plus the measured FEM/panel

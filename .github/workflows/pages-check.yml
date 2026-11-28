@@ -73,9 +73,10 @@ jobs:
         # is the Fresh-install counterpart to upgrade-gate.js above: it decides
         # WHICH BOARD's build and which bytes get written to which flash
         # address from manifest.json, and fails closed on anything
-        # malformed/unexpected — including a manifest that carries no `board`
-        # field at all (never assumed to be the default board) — see
-        # docs/adr/0011-unified-esptool-js-flasher.md.
+        # malformed/unexpected. A build with no `board` field is the
+        # pre-per-board release shape and resolves for the T-Deck Plus only
+        # (those releases predate the Heltec V4); it is refused for the
+        # Heltec V4 — see docs/adr/0011-unified-esptool-js-flasher.md.
         run: node site/flash-manifest.test.mjs
 
       - name: esp-app-descriptor.js refuses a board-mismatched image before it is written
@@ -84,9 +85,12 @@ jobs:
         # board the user selected on flash.html. Both supported devices are
         # ESP32-S3 with the same USB VID/PID (303A:1001), so this descriptor is
         # the only pre-flash channel that identifies the board — and a
-        # wrong-board write is a damage path, not just a boot failure. The test
-        # also asserts the constants still match xtask/src/app_desc.rs (the
-        # build/release-time half of the same guard).
+        # wrong-board write is a damage path, not just a boot failure. A
+        # board-less pre-per-board T-Deck Plus release is the one exception:
+        # its images predate the slug and carry ESP-IDF's "1" fallback, so a
+        # non-board-slug version is accepted only there; a known board slug
+        # still has to match. The test also asserts the constants still match
+        # xtask/src/app_desc.rs (the build/release-time half of the same guard).
         run: node site/esp-app-descriptor.test.mjs
 
       - name: partition-layout.js refuses an app image bigger than the factory partition
