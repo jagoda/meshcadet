@@ -235,18 +235,20 @@
             <span class="step-number">3</span>
             <div class="step-body">
               <h3>Add a contact and start messaging</h3>
-              <p>Scan the on-device QR from a MeshCore companion app, or add
-                a contact straight from the provisioner — then send your
-                first message.</p>
+              <p>Scan the provisioner's contact QR from a MeshCore companion
+                app, or add a contact straight from the provisioner — then
+                send your first message.</p>
               <a class="learn-more" href="https://github.com/jagoda/meshcadet#what-it-does">Learn more in the project docs&nbsp;→</a>
             </div>
           </li>
         </ol>
         <p class="muted browser-note">
-          Release images are published for the T-Deck Plus today. The
-          Heltec V4 build lives in the repository and is built from source
-          (<code>firmware/scripts/build-heltec-v4.sh</code>) until a release
-          publishes that image; the flasher says so if you pick that board.
+          No published release carries a Heltec image yet. The release tooling
+          builds one image per board now, and every release so far predates
+          that change — its manifest has no per-board <code>board</code>
+          field, so the flasher refuses it for either board. Build the
+          Heltec image with <code>firmware/scripts/build-heltec-v4.sh</code>
+          until a release includes it.
         </p>
         <p class="muted browser-note">
           Flashing and provisioning run in the browser over

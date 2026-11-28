@@ -22,7 +22,10 @@
   (v0.3.2 confirmed live) stranded as an empty draft. §12 records the root
   cause and the fix (`release-please.yml` explicitly dispatches
   `release.yml` via `workflow_dispatch`, one of the documented exceptions to
-  that suppression).
+  that suppression). §7 revised (2026-11-28) — the production build is
+  board-parameterised and publishes one image pair per supported board, with
+  a per-board `board` field in `manifest.json`'s `builds[]`; see §7's
+  amendment.
 - **Deciders:** Maintainer design review
 - **Supersedes:** —
 - **Implements:** —
@@ -328,6 +331,22 @@ release create` (§11). UF2 and the raw ELF are deliberately not published
 (serial flashing only, out of scope for now). Release notes are extracted
 from the matching `CHANGELOG.md` section (§3) rather than hand-written per
 release.
+
+**Amendment (2026-11-28) — per-board images.** The build is now
+board-parameterised: `build.sh <version> <source-date-epoch> <board>` runs
+once per board (`tdeck-plus`, `heltec-v4`), and each invocation merges the
+shared bootloader and partition table with that board's app, writing
+`meshcadet-<tag>-<board>-{merged,app}.bin`. The T-Deck Plus takes the
+per-board names too; releases published before this amendment keep their
+immutable unsuffixed names, which `site/flash-manifest.js` still resolves for
+that board. `manifest.json` therefore carries one `builds[]` entry per board,
+each naming its board in a `board` field (the same static slug the app image
+writes into `esp_app_desc.version` — `xtask/src/board_slug.rs`); a manifest
+with no `board` field is a pre-amendment release, and the flasher refuses it
+rather than assuming the T-Deck Plus. Partition table and bootloader are
+shared, so `layout_hash` and `upgrade_safe` stay identical across a release's
+boards, while the per-board app assets differ. See
+`docs/release-reproducibility.md` for the per-board rebuild commands.
 
 ### 8. Reproducibility + provenance (Implemented)
 

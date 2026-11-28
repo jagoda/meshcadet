@@ -144,11 +144,14 @@ record.
   driven at 9 dBm into the KCT8103L's PA path; there is no bypass on this
   board, and driving the radio harder instead is exactly the overdrive the
   board table refuses. It is not a higher-power radio.
-- **The firmware image is not published yet.**
-  `firmware/release-container/build.sh` still builds the T-Deck Plus only, so
-  current releases carry no Heltec image and the web flasher refuses that
-  selection instead of writing nothing. Build it from source with
-  `firmware/scripts/build-heltec-v4.sh` until that follow-up lands.
+- **No published release carries a Heltec image yet.**
+  `firmware/release-container/build.sh` takes the board as an argument
+  (`tdeck-plus` or `heltec-v4`) and `.github/workflows/release.yml` runs it
+  once per board, so a release cut after that change publishes a board-named
+  image for each. Every release published so far predates it: its manifest
+  has no per-board `board` field, so the web flasher refuses it rather than
+  guessing which board an image was built for. Until one carries a Heltec
+  image, build it with `firmware/scripts/build-heltec-v4.sh`.
 - **Build it with the R2 overlay or it will refuse to start.** The repo
   default `sdkconfig.defaults` is the T-Deck's 8 MB octal PSRAM
   configuration, which on this quad-PSRAM part drives GPIO33-37 as an octal
