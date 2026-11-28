@@ -172,6 +172,7 @@ pub mod signal_meter;
 /// sibling `signal_meter`.
 pub mod battery_indicator;
 
+pub mod contact_list_portrait_promo;
 /// Promotional landing-page screenshot render rig for the contact-list
 /// screen (`site/index.html`'s screenshots gallery). See that module's own
 /// doc for why it copies the real screen's markup in full rather than a

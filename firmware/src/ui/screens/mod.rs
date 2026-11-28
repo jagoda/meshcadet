@@ -19,6 +19,15 @@
 //! here.
 
 pub mod unprovisioned;
+// The contact list has one compiled arrangement per board. Both modules export
+// the SAME wrapper/component name (`ContactListScreen` /
+// `ContactListScreenUi`), so the rest of the UI code is board-agnostic; the
+// unselected orientation's markup is never handed to `slint!{}` and therefore
+// never contributes bytes to the image (ADR-0018 D1/D2).
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod contact_list;
+#[cfg(feature = "board-heltec-v4")]
+#[path = "contact_list_portrait.rs"]
 pub mod contact_list;
 pub mod message_view;
 pub mod compose;

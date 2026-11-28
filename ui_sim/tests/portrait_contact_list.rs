@@ -10,17 +10,17 @@
 //! composition actually painted content rather than a blank rectangle.
 //!
 //! Runs in its own process (one Slint `Platform` per process — see
-//! `ui_sim/src/contact_list_promo.rs`'s module doc).
+//! `ui_sim/src/contact_list_portrait_promo.rs`'s module doc).
 
 use std::collections::HashSet;
 
-use ui_sim::contact_list_promo::{
-    ContactListPromoFrame, PromoContact, PORTRAIT_HEIGHT, PORTRAIT_WIDTH,
+use ui_sim::contact_list_portrait_promo::{
+    ContactListPortraitPromoFrame, PromoContact, HEIGHT, WIDTH,
 };
 
 #[test]
 fn portrait_contact_list_renders_at_240x320() {
-    let frame = ContactListPromoFrame::new_portrait();
+    let frame = ContactListPortraitPromoFrame::new();
     frame.set_contacts(&[
         PromoContact {
             name: "Admiral Vega",
@@ -60,10 +60,10 @@ fn portrait_contact_list_renders_at_240x320() {
     let fb = frame.render();
     assert_eq!(
         fb.len(),
-        (PORTRAIT_WIDTH * PORTRAIT_HEIGHT) as usize,
+        (WIDTH * HEIGHT) as usize,
         "portrait frame must render at 240x320"
     );
-    assert_eq!((PORTRAIT_WIDTH, PORTRAIT_HEIGHT), (240, 320));
+    assert_eq!((WIDTH, HEIGHT), (240, 320));
 
     // A blank/zero-sized composition would be one colour. The real screen
     // has the starfield backdrop, header bands, avatar circles, text and

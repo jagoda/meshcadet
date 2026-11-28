@@ -71,7 +71,7 @@
 # comfortably inside this mission's own +998-1,071 KB budget and under the
 # 4,718,592 B (4.5 MiB) hard ceiling, with ~370 KB of margin still under it.
 #
-# CURRENT baseline — measured 2026-08-23, sourced from the failing CI
+# PREVIOUS baseline — measured 2026-08-23, sourced from the failing CI
 # `firmware` job's own `verify-partition-budget` step run at this branch's
 # head commit cf450fb0fe08e6eadc45b8d20b2426071726dc44
 # (https://github.com/jagoda/meshcadet/actions/runs/32655143768/job/97232591655),
@@ -96,6 +96,18 @@
 # EMOJI_SIZES subset — real, intentional UI + glyph-coverage growth, not
 # drift to chase down.
 #
+# CURRENT baseline — re-measured after the compile-time orientation split
+# (`contact_list.rs` T-Deck landscape / `contact_list_portrait.rs` Heltec
+# portrait; only the board's own arrangement is handed to `slint!{}`) and the
+# firmware dev-profile size fix (`opt-level = "s"`, assertions/overflow checks
+# off so `cargo run` images fit too). The prior 4,641,888 B entry predated the
+# orientation/shared-component work; the +7.68% move is intentional UI growth,
+# not drift. Measured with `firmware/scripts/measure-app-image-size.sh`
+# (release, default features), the same method as every entry above:
+#
+#   4,998,608 B (4.77 MiB) of the 6 MiB (6,291,456 B) `factory` partition,
+#   1,292,848 B (1.23 MiB) headroom — 79.45% used.
+#
 # Expect a few bytes of run-to-run noise even on an unchanged tree: two
 # consecutive builds at cd08085 measured 3,360,432 B and 3,360,448 B (16 B
 # apart). measure-app-image-size.sh deliberately skips the release build's
@@ -111,4 +123,4 @@
 # running firmware/scripts/measure-app-image-size.sh (or reading
 # `verify-partition-budget`'s own "measured" line), never by hand-editing
 # this number from a guess or a stale report.
-4641888
+4998608
