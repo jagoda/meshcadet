@@ -87,10 +87,10 @@ pub const BOARD: BoardVariant = BoardVariant::TDeckPlus;
 /// - panel TFT kit: ST7789 + CHSC6x, no bare OLED at 0x3C/0x3D on 17/18.
 ///
 /// The FEM part (KCT8103L, V4.3) is a runtime fact in the board model; this
-/// slice uses the measured value to resolve the CTX (GPIO5) role, and the
-/// radio is held in [`crate::radio::TxPath::Fem`] with `FemMode::RxOnly` so
-/// the LNA can receive while no code path can key the PA. See that type and
-/// [`TX_PATH`].
+/// build uses the measured value to resolve the CTX (GPIO5) role. The radio is
+/// given [`crate::radio::TxPath::Fem`] with `FemMode::Pa22`, and
+/// [`crate::radio::Radio::transmit`] sequences CTX around every keyed TX. See
+/// that type and [`TX_PATH`].
 #[cfg(feature = "board-heltec-v4")]
 pub const BOARD: BoardVariant = BoardVariant::HeltecV4 {
     memory: MemoryVariant::R2,
@@ -116,18 +116,18 @@ pub const FEM: FemKind = FemKind::Kct8103L;
 /// [`crate::radio::TxPath::Direct`] preserves the existing behaviour exactly.
 ///
 /// The Heltec V4 has a KCT8103L FEM with **no TX bypass** — every TX is a
-/// PA-path TX and needs the full sequencing/gain clamp that slice (d3) owns.
-/// This slice therefore hands the radio `FemMode::RxOnly`: the FEM is powered
-/// and its LNA path selected, but `Radio::transmit` refuses before it touches
-/// the SPI bus (see `Radio::transmit`'s first statement) and CTX is never
-/// asserted. The compile-time assertion at the bottom of this file pins that
-/// this exact combination is refused.
+/// PA-path TX. The radio is therefore handed `FemMode::Pa22`, and
+/// `Radio::transmit` validates the programmed drive against the PA clamp
+/// before any SPI, raises CTX (GPIO5) for the keyed interval, and drives it low
+/// again on every exit path. The compile-time assertion at the bottom of this
+/// file pins that this exact pair accepts [`RADIO_POWER_DBM`] and refuses 22
+/// dBm requested directly at the radio.
 #[cfg(not(feature = "board-heltec-v4"))]
 pub const TX_PATH: crate::radio::TxPath = crate::radio::TxPath::Direct;
 #[cfg(feature = "board-heltec-v4")]
 pub const TX_PATH: crate::radio::TxPath = crate::radio::TxPath::Fem {
     kind: FEM,
-    mode: FemMode::RxOnly,
+    mode: FemMode::Pa22,
 };
 
 /// SX1262 drive programmed by `SetTxParams`, in dBm (1 dBm per LSB).
@@ -137,10 +137,10 @@ pub const TX_PATH: crate::radio::TxPath = crate::radio::TxPath::Fem {
 /// The Heltec's desired 22 dBm antenna output is produced through the fitted
 /// FEM's PA path, so the safe radio drive is the PA-path mapping — 9 dBm for
 /// the measured KCT8103L, 11 dBm for a GC1109 — derived through
-/// [`radio_dbm_for_antenna`] rather than retyped. That value is programmed so
-/// an accidental key could never overdrive the PA, but this build's
-/// `FemMode::RxOnly` refuses TX before any SPI transaction, so it is never
-/// keyed.
+/// [`radio_dbm_for_antenna`] rather than retyped. **This is the value written
+/// to `SetTxParams`**; the 22 dBm antenna figure must never be requested at the
+/// radio on this board. `TX_PATH`/`RADIO_POWER_DBM` are checked against each
+/// other at compile time below.
 #[cfg(not(feature = "board-heltec-v4"))]
 pub const RADIO_POWER_DBM: u8 = BOARD.profile().antenna_power_dbm;
 #[cfg(feature = "board-heltec-v4")]
@@ -253,7 +253,9 @@ pub const BOUND_ROLES: &[Role] = &[
     Role::RadioRst,
     Role::RadioBusy,
     Role::RadioDio1,
-    // FEM hold: CSD/CTX driven LOW before the LDO is driven LOW.
+    // FEM control: CSD/CTX are driven LOW while VFEM is still off, then VFEM
+    // is raised and settled before CSD goes high. CTX is handed to the radio
+    // after bring-up and only raised for a keyed TX.
     Role::FemCsd,
     Role::FemCtx,
     Role::FemLdo,
@@ -460,42 +462,114 @@ const FEM_SETTLE_MS: u32 = 5;
 #[cfg(feature = "board-heltec-v4")]
 const VEXT_SETTLE_MS: u32 = 5;
 
-/// Drivers that must stay alive for the whole run so the FEM stays in its
-/// RX-only state and the Vext rail stays enabled.
+/// How long the FEM is allowed to switch its internal TX/RX path after CTX is
+/// asserted, before the SX1262 is keyed.
+///
+/// The hardware review's documented FEM power-up minimum is **≥1 ms**
+/// (Meshtastic uses 1–5 ms; MeshCore 1 ms). This build uses the 5 ms measured
+/// value already applied to the VFEM→CSD edge, so both sequencing edges share
+/// one measured settle rather than inventing a second number. The wait happens
+/// after VFEM and CSD have been up for the whole boot; it cannot mask the
+/// "CTX before the LDO settled" hazard, which is excluded structurally because
+/// [`FemTxGate`] can only be constructed at the end of
+/// [`heltec_early_init`].
+#[cfg(feature = "board-heltec-v4")]
+const FEM_CTX_SETTLE_MS: u32 = FEM_SETTLE_MS;
+
+/// Drivers that must stay alive for the whole run so the FEM stays powered in
+/// its RX state and the Vext rail stays enabled.
+///
+/// CTX (GPIO5) deliberately lives in [`FemTxGate`] instead: it is the one FEM
+/// line the radio toggles per TX, and keeping it out of this drop-only holder
+/// makes the transition the radio's responsibility rather than a pin left in a
+/// fixed state.
 #[cfg(feature = "board-heltec-v4")]
 pub struct HeltecHold {
     /// GPIO2 — FEM CSD, held HIGH (LNA/chip enabled).
     _fem_csd: PinDriver<'static, Output>,
-    /// GPIO5 — FEM CTX, held LOW (V4.3 KCT8103L). The PA path is never keyed.
-    _fem_ctx: PinDriver<'static, Output>,
-    /// GPIO7 — FEM LDO/VFEM, held HIGH (FEM powered for the LNA).
+    /// GPIO7 — FEM LDO/VFEM, held HIGH (FEM powered for the LNA and PA).
     _fem_ldo: PinDriver<'static, Output>,
     /// GPIO36 — Vext, active LOW, held LOW (external rail enabled).
     _vext: PinDriver<'static, InputOutput>,
 }
 
-/// Power the FEM for receive only, quiesce every Vext load pin, then enable
-/// Vext.
+/// The KCT8103L TX-path control line (CTX, GPIO5), owned by the radio for the
+/// rest of the run.
 ///
-/// The order is the probe's proven sequence, extended from identify to RX:
+/// Only [`heltec_early_init`] can construct this, and only after VFEM (GPIO7)
+/// has been high and settled and CSD (GPIO2) has been asserted. That makes the
+/// review's ordering rule structural rather than a comment a future edit can
+/// violate: there is no value of this type that exists while the FEM is
+/// unpowered, so [`FemTxGate::raise`] cannot drive CTX into an unpowered part.
+///
+/// `Radio::transmit` is the only caller: it raises CTX for the keyed interval
+/// and lowers it on the way out — including every error path — leaving the FEM
+/// on the RX/LNA path (CTX low, CPS/DIO2 low) after each attempt.
+#[cfg(feature = "board-heltec-v4")]
+pub struct FemTxGate {
+    ctx: PinDriver<'static, Output>,
+}
+
+#[cfg(feature = "board-heltec-v4")]
+impl FemTxGate {
+    /// Assert CTX and wait the FEM's TX/RX switch settle before the radio is
+    /// keyed.
+    ///
+    /// The caller must only key the radio **after** this returns `Ok`; on error
+    /// it must call [`Self::lower`] and abandon the TX without issuing `SetTx`.
+    pub fn raise(&mut self) -> Result<(), EspError> {
+        self.ctx.set_high()?;
+        FreeRtos::delay_ms(FEM_CTX_SETTLE_MS);
+        log::debug!(
+            "board: FEM CTX high — PA path selected (VFEM/CSD already up), {} ms settle",
+            FEM_CTX_SETTLE_MS,
+        );
+        Ok(())
+    }
+
+    /// Drive CTX low — the PA path's safe, non-keyed level.
+    ///
+    /// Best-effort by design: this runs on TX completion and on every TX error
+    /// path, where a GPIO write failure must not replace the caller's typed
+    /// error. A failure is logged at error level because it means the PA path
+    /// may still be selected; the caller has already put the radio back in
+    /// standby by then, and no further TX is keyed from this attempt.
+    pub fn lower(&mut self) {
+        if let Err(e) = self.ctx.set_low() {
+            log::error!(
+                "board: FEM CTX low FAILED ({e:?}) — PA path may remain selected; radio is in standby"
+            );
+        }
+    }
+}
+
+/// Power the FEM, quiesce every Vext load pin, then enable Vext.
+///
+/// The order is the probe's proven sequence, extended from identify to RX/PA
+/// readiness:
 /// 1. CSD (GPIO2) and CTX (GPIO5) driven LOW first, while VFEM is still off
 ///    (the probe's back-power rule: no control line high into an unpowered
 ///    part);
 /// 2. FEM LDO/VFEM (GPIO7) HIGH, then wait [`FEM_SETTLE_MS`];
-/// 3. CSD HIGH — the FEM's chip/LNA path is enabled only after VFEM settled;
-/// 4. CTX LOW, re-asserted after CSD — the RX path is selected and the PA
-///    path is never keyed. DIO2 is left to the radio's own RF-switch control
-///    (CPS on this KCT8103L revision), so firmware does not drive GPIO5 and
-///    DIO2 against each other;
+/// 3. CSD HIGH — the FEM's chip path is enabled only after VFEM settled;
+/// 4. CTX LOW, re-asserted after CSD, then handed to the returned
+///    [`FemTxGate`]. CTX is the PA path's select line and is only raised by
+///    `Radio::transmit` for a keyed interval; the radio configures DIO2 as the
+///    RF switch (CPS on this KCT8103L revision), so firmware never drives
+///    GPIO5 and DIO2 against each other;
 /// 5. every Vext load pin becomes a floating input;
 /// 6. only then Vext (GPIO36, **active LOW**) is driven LOW and given 5 ms to
 ///    settle.
+///
+/// Returns the RX-state holder and the CTX gate separately: the holder keeps
+/// CSD/LDO/Vext alive, while the gate is moved into the radio and is the only
+/// object that can raise the PA path.
 ///
 /// GPIO46 is deliberately not touched: on this measured KCT8103L V4.3 board it
 /// is not a FEM line (the probe drives it only for its revision-identify
 /// sequence), so this build leaves the board-reserved pin alone.
 #[cfg(feature = "board-heltec-v4")]
-pub fn heltec_early_init() -> Result<HeltecHold, EspError> {
+pub fn heltec_early_init() -> Result<(HeltecHold, FemTxGate), EspError> {
     // 1. Safe pre-power state: both control lines low while VFEM is off.
     let mut fem_csd = PinDriver::output(any_pin(gpio(Role::FemCsd)))?;
     fem_csd.set_low()?;
@@ -510,8 +584,9 @@ pub fn heltec_early_init() -> Result<HeltecHold, EspError> {
     // 3. CSD HIGH only now that the FEM is powered: LNA/chip enabled.
     fem_csd.set_high()?;
 
-    // 4. CTX LOW last: RX path selected, PA path never keyed. The radio
-    //    configures DIO2 as the RF switch (CPS) during its own init.
+    // 4. CTX LOW last: RX path selected, PA path not keyed. The radio
+    //    configures DIO2 as the RF switch (CPS) during its own init and only
+    //    raises CTX for a keyed TX.
     fem_ctx.set_low()?;
 
     // 5. Quiesce every load BEFORE the rail comes up.
@@ -528,21 +603,22 @@ pub fn heltec_early_init() -> Result<HeltecHold, EspError> {
     let readback = vext.is_high();
 
     log::info!(
-        "board: Heltec V4 {} {} — FEM {:?} RX-only up (VFEM/CSD high, CTX low; PA path never keyed), \
-         Vext enabled (gpio{}=LOW readback={})",
+        "board: Heltec V4 {} {} — FEM up (VFEM/CSD high, CTX low → RX path; \
+         radio owns CTX for TX), Vext enabled (gpio{}=LOW readback={})",
         BOARD.memory().map(|m| m.to_string()).unwrap_or_default(),
         BOARD.panel().map(|p| p.to_string()).unwrap_or_default(),
-        FEM,
         gpio(Role::VextEn),
         if readback { "HIGH" } else { "LOW" },
     );
 
-    Ok(HeltecHold {
-        _fem_csd: fem_csd,
-        _fem_ctx: fem_ctx,
-        _fem_ldo: fem_ldo,
-        _vext: vext,
-    })
+    Ok((
+        HeltecHold {
+            _fem_csd: fem_csd,
+            _fem_ldo: fem_ldo,
+            _vext: vext,
+        },
+        FemTxGate { ctx: fem_ctx },
+    ))
 }
 
 /// Compare the build's declared PSRAM profile with what ESP-IDF actually
@@ -780,19 +856,36 @@ const _: () = {
         _ => panic!("the board-heltec-v4 feature must select the measured V4 R2 TFT kit"),
     }
 
-    // TX must be impossible on the Heltec build: the exact FEM/mode pair the
-    // radio actually receives (`TX_PATH`) has to refuse the drive programmed
-    // by `SetTxParams` (`RADIO_POWER_DBM`). This is deliberately derived from
-    // `TX_PATH`, not from a hard-coded `FemMode::RxOnly`: an edit that
-    // switches the board to an enabling mode (e.g. `Pa22`, which accepts this
-    // build's 9 dBm PA-safe drive) fails the build here, not on a bench with a
-    // PA attached.
+    // The Heltec build's TX pair must be VALID: the exact FEM/mode pair the
+    // radio receives (`TX_PATH`) must accept the drive programmed by
+    // `SetTxParams` (`RADIO_POWER_DBM`). This catches the case where the mode
+    // and the programmed drive disagree (e.g. `RxOnly`, or a future edit that
+    // lowers/raises the drive out of the PA clamp).
+    //
+    // The clamp must ALSO be real: requesting the board's desired *antenna*
+    // power directly at the radio has to be refused. Those are two different
+    // functions — `radio_dbm_for_antenna` subtracts the FEM gain, while
+    // `checked_radio_dbm` validates a radio drive — and this pair of checks is
+    // what stops them collapsing into one accepting everything. 22 dBm into
+    // the KCT8103L PA path is the documented way to destroy the front end.
     #[cfg(feature = "board-heltec-v4")]
     match TX_PATH {
         crate::radio::TxPath::Fem { kind, mode } => {
             match firmware_core::board::checked_radio_dbm(RADIO_POWER_DBM, kind, mode) {
+                Ok(accepted) if accepted == RADIO_POWER_DBM => {}
+                _ => panic!(
+                    "the Heltec V4 TX path must accept the PA-safe drive programmed by SetTxParams"
+                ),
+            }
+            match firmware_core::board::checked_radio_dbm(
+                BOARD.profile().antenna_power_dbm,
+                kind,
+                mode,
+            ) {
                 Err(_) => {}
-                Ok(_) => panic!("the Heltec V4 TX path must refuse TX in this slice"),
+                Ok(_) => panic!(
+                    "the Heltec V4 radio clamp is not in force: the antenna power was accepted as a radio drive"
+                ),
             }
         }
         crate::radio::TxPath::Direct => {

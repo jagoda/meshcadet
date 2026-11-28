@@ -804,11 +804,12 @@ fn run() -> anyhow::Result<()> {
     // overlay, or an R8 image on an R2 part) must refuse to boot rather than
     // run the UI against a memory map it did not plan for.
     //
-    // The returned hold owns the FEM RX-only GPIO state (VFEM/CSD high, CTX
-    // low) and the enabled Vext rail (GPIO36 active LOW) for the rest of the
-    // run.
+    // The returned hold owns the FEM RX-state GPIOs (VFEM/CSD high, CTX low)
+    // and the enabled Vext rail (GPIO36 active LOW) for the rest of the run.
+    // The CTX gate is returned separately because it moves into the radio: only
+    // `Radio::transmit` may raise the PA path, and only for a keyed TX.
     #[cfg(feature = "board-heltec-v4")]
-    let _heltec_hold = {
+    let (_heltec_hold, heltec_fem_tx) = {
         match board_pins::psram_matches_profile() {
             Ok((declared, actual)) => log::info!(
                 "board: PSRAM check OK — declared {} bytes, esp_psram reports {} bytes",
@@ -1808,15 +1809,30 @@ fn run() -> anyhow::Result<()> {
         busy,
         dio1,
         // Board-selected TX permission: T-Deck = Direct (unchanged); Heltec =
-        // FEM KCT8103L with FemMode::RxOnly, which powers the LNA path but
-        // refuses every TX in `Radio::transmit` before the first SPI byte.
+        // FEM KCT8103L with FemMode::Pa22. The radio drive is the PA-safe
+        // 9 dBm; `Radio::transmit` validates it before any SPI and sequences
+        // CTX/PA path around each keyed TX.
         board_pins::TX_PATH,
         board_pins::TCXO,
+        #[cfg(feature = "board-heltec-v4")]
+        heltec_fem_tx,
         #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         probe,
         radio_apb_lock,
     )?;
     log::info!("radio initialised");
+    // Bench-critical summary: the antenna target is NOT the radio drive. The
+    // KCT8103L PA path is mandatory on this board (no bypass), so a build that
+    // ever printed 22 here would be overdriving it.
+    #[cfg(feature = "board-heltec-v4")]
+    log::info!(
+        "radio: TX enabled — board antenna target {} dBm via {:?} {:?}, SetTxParams={} dBm (PA clamp); \
+         an antenna must be fitted before transmitting",
+        board_pins::BOARD.profile().antenna_power_dbm,
+        board_pins::FEM,
+        firmware_core::board::FemMode::Pa22,
+        radio::TX_POWER_DBM,
+    );
 
     // Arm continuous RX before the dispatcher exists so a frame that arrives
     // during the remaining bring-up is demodulated rather than missed. The

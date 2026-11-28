@@ -3607,6 +3607,53 @@ mod tests {
         );
     }
 
+    /// The Heltec V4.3 production TX pair: 22 dBm at the antenna through the
+    /// KCT8103L PA. This pair must be **usable**, not refused: the converter
+    /// maps it to the PA-safe 9 dBm drive, the validator accepts that drive,
+    /// and the validator still refuses the 22 dBm antenna figure requested
+    /// directly at the radio. Those last two facts are what keep the converter
+    /// load-bearing rather than a decorative second name for the same number.
+    #[test]
+    fn pa22_kct8103l_is_the_usable_production_power_pair() {
+        for profile in [HELTEC_V4_R2_PROFILE, HELTEC_V4_R8_PROFILE] {
+            assert_eq!(profile.antenna_power_dbm, 22);
+            let converted = profile
+                .radio_dbm_for_antenna(FemKind::Kct8103L, FemMode::Pa22)
+                .expect("Pa22 + KCT8103L is the production pair and must map to a radio drive");
+            assert_eq!(converted, 9, "22 - 13 dB KCT8103L gain");
+            assert_ne!(converted, profile.antenna_power_dbm);
+
+            // Every radio drive up to the clamp is usable; one dB more is not.
+            for dbm in 0..=9u8 {
+                assert_eq!(
+                    profile.checked_radio_dbm(dbm, FemKind::Kct8103L, FemMode::Pa22),
+                    Ok(dbm),
+                    "KCT8103L / Pa22 must accept {dbm} dBm at the radio"
+                );
+            }
+            for dbm in 10..=22u8 {
+                assert!(
+                    profile
+                        .checked_radio_dbm(dbm, FemKind::Kct8103L, FemMode::Pa22)
+                        .is_err(),
+                    "KCT8103L / Pa22 must refuse {dbm} dBm at the radio"
+                );
+            }
+
+            // Requesting the antenna figure directly at the radio still fails
+            // validation: the converter and the validator remain distinct.
+            assert_eq!(
+                profile.checked_radio_dbm(22, FemKind::Kct8103L, FemMode::Pa22),
+                Err(RadioClampError::ExceedsClamp {
+                    requested: 22,
+                    clamp_dbm: 9,
+                    kind: FemKind::Kct8103L,
+                    mode: FemMode::Pa22,
+                })
+            );
+        }
+    }
+
     #[test]
     fn checked_radio_dbm_accepts_bypass_and_clamps_each_pa22_path() {
         for &kind in &[FemKind::Gc1109, FemKind::Kct8103L] {

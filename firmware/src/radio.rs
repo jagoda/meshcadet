@@ -64,6 +64,8 @@
 //! Source references: SX1262 datasheet rev 2.1 (Semtech), MeshCore
 //! `src/helpers/SX126XLT.cpp` @ dee3e26a.
 
+#[cfg(feature = "board-heltec-v4")]
+use crate::board_pins::FemTxGate;
 use esp_idf_hal::{
     delay::{FreeRtos, TickType},
     gpio::{Input, InterruptType, Output, PinDriver},
@@ -144,11 +146,14 @@ pub const SYNC_WORD_LO: u8 = 0x24;
 /// PA config for +22 dBm on SX1262 HP PA path.
 pub const PA_DUTY_CYCLE: u8 = 0x04;
 pub const PA_HP_MAX: u8 = 0x07;
-/// Desired output at the antenna, in dBm, from the selected board profile.
-/// This is **not** the value the radio is necessarily driven at: a board with
-/// an external FEM derives the PA-safe radio drive from it at compile time
-/// (`crate::board_pins::RADIO_POWER_DBM`). The T-Deck's direct path has no
-/// FEM, so its radio drive equals this value (22).
+/// The SX1262 drive this build programs with `SetTxParams`, in dBm.
+///
+/// This is **not** the board's antenna power. On the T-Deck (direct path, no
+/// FEM) the two happen to be equal: 22 dBm. On the Heltec it is **9 dBm** —
+/// `radio_dbm_for_antenna(22, Kct8103L, Pa22)` — and the FEM's 13 dB PA gain
+/// supplies the rest. Writing the 22 dBm antenna figure here on that board is
+/// the documented way to destroy the PA input; `checked_radio_dbm` refuses it
+/// before any SPI and `board_pins` rejects it at compile time.
 pub const TX_POWER_DBM: u8 = crate::board_pins::RADIO_POWER_DBM;
 /// `SetTxParams` power code, in dBm (1 dBm per LSB: 22 = 0x16, 9 = 0x09).
 pub const TX_POWER: u8 = TX_POWER_DBM;
@@ -279,6 +284,16 @@ const TX_CLAMP_CONFIG_MASK: u8 = 0x1E;
 /// Left at the reset default (0x00 = IRQ), DIO2 sits low, so the external switch
 /// stays on its default (PA/TX) leg: TX radiates fine but the LNA/RX leg is never
 /// connected and the PHY hears nothing — the exact "0 RxDone / 0 CrcErr" symptom.
+///
+/// The Heltec V4.3 KCT8103L uses the same command for a different line: CTX is
+/// GPIO5 (driven by [`crate::board_pins::FemTxGate`]) and **DIO2 drives CPS**,
+/// the RF path select. So TX needs both CTX=1 and CPS=1, and RX needs CTX=0 with
+/// CPS=0 — exactly what this hardware RF-switch control produces (`HIGH` in TX,
+/// `LOW` in RX). Nothing else in this firmware claims DIO2: it is an SX1262 pad,
+/// not an ESP32 GPIO, and the only GPIO-side FEM claims on this part are
+/// `FemCsd` (GPIO2), `FemLdo` (GPIO7) and `FemCtx` (GPIO5). On a GC1109 the
+/// same pad is CTX instead, which is why the board table gates `FemCps` to
+/// GC1109 only and reserves GPIO46 on the KCT8103L.
 const DIO2_AS_RF_SWITCH: u8 = 0x01;
 
 /// SX1262 LoRa sync word register address (two bytes at 0x0740–0x0741).
@@ -555,7 +570,8 @@ fn tx_timeout_steps(airtime_ms: u32) -> u32 {
 /// compile-time board fact. The T-Deck has no FEM, so `Direct` preserves its
 /// existing behaviour byte-for-byte. The Heltec build carries the FEM kind and
 /// mode into [`checked_radio_dbm`], which refuses TX entirely while the mode is
-/// [`FemMode::Disabled`] or [`FemMode::RxOnly`] — see `Radio::transmit`.
+/// [`FemMode::Disabled`] or [`FemMode::RxOnly`] and accepts `Pa22` only at the
+/// PA-safe drive — see `Radio::transmit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxPath {
     /// No external FEM: the SX1262's own PA is the whole TX path.
@@ -583,6 +599,12 @@ pub struct Radio<'d> {
     /// TX permission for this board build — checked before any TX SPI
     /// transaction. See [`TxPath`].
     tx_path: TxPath,
+    /// KCT8103L TX-path control (CTX, GPIO5). Raised only for the keyed
+    /// interval of one `transmit` and lowered on every exit path; see
+    /// [`crate::board_pins::FemTxGate`] and [`Radio::end_fem_tx`]. The
+    /// Heltec build only — the T-Deck has no FEM control line.
+    #[cfg(feature = "board-heltec-v4")]
+    fem_tx: FemTxGate,
     /// SX1262 reference-oscillator supply from the board profile.
     tcxo_voltage: TcxoVoltage,
     /// `true` while the radio is armed in continuous RX (SetRx 0xFFFFFF).
@@ -611,6 +633,7 @@ impl<'d> Radio<'d> {
         dio1: PinDriver<'d, Input>,
         tx_path: TxPath,
         tcxo_voltage: TcxoVoltage,
+        #[cfg(feature = "board-heltec-v4")] fem_tx: FemTxGate,
         #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))] probe: PinDriver<'d, Output>,
         apb_lock: crate::pm::ApbFreqMaxLock,
     ) -> Result<Self, RadioError> {
@@ -622,6 +645,8 @@ impl<'d> Radio<'d> {
             dio1,
             tx_path,
             tcxo_voltage,
+            #[cfg(feature = "board-heltec-v4")]
+            fem_tx,
             #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
             probe,
             in_continuous_rx: false,
@@ -647,21 +672,90 @@ impl<'d> Radio<'d> {
     /// PA transmitting indefinitely. If the host-side wait still times out, the
     /// radio is actively returned to standby before [`RadioError::TxTimeout`]
     /// is returned — see `abort_tx`.
+    ///
+    /// # Antenna safety — read before enabling TX on a board
+    ///
+    /// **Firmware cannot detect whether an antenna is attached.** Do not enable
+    /// TX by default on a board whose antenna has not been verified: the
+    /// SX1262 still reports TxDone, and the PA dissipates the reflected power
+    /// instead of radiating it. On the Heltec V4.3 the KCT8103L PA path has no
+    /// TX bypass, so every TX is a PA-path TX. The 9 dBm radio drive derived by
+    /// `radio_dbm_for_antenna(22, Kct8103L, Pa22)` and validated against
+    /// `checked_radio_dbm` is what keeps the PA's input inside its rating;
+    /// requesting 22 dBm directly at the radio on this path is refused because
+    /// it is the documented way to destroy the front end.
+    ///
+    /// # Brownout caveat
+    ///
+    /// The Heltec's battery ADC is stubbed (the divider has not been measured),
+    /// so a voltage-based TX guard is not possible yet. High-power TX can brown
+    /// out on a weak cell — the hardware review measured ~750 mA peaks on the
+    /// 28 dBm boost path and ~400 mA at 22 dBm — and a brownout resets the SoC
+    /// mid-frame, which is also a flash write hazard. This is a known gap to
+    /// close when the battery path is brought up; no threshold is invented
+    /// here. Run the Heltec from a supply that can carry the PA until then.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<u32, RadioError> {
-        // TX permission is checked BEFORE any SPI transaction (and therefore
-        // before SetTx / PA keying). `FemMode::Disabled` and `FemMode::RxOnly`
-        // refuse even 0 dBm; an unknown FEM resolves to Disabled inside
-        // `checked_radio_dbm`. The T-Deck's `Direct` path is unchanged.
+        // 1. TX permission is checked BEFORE any SPI transaction and before
+        //    CTX is raised, so a refusal never keys the PA. `FemMode::Disabled`
+        //    and `FemMode::RxOnly` refuse even 0 dBm; an unknown FEM resolves
+        //    to Disabled inside `checked_radio_dbm`. The T-Deck's `Direct` path
+        //    is unchanged.
         match self.tx_path {
             TxPath::Direct => {}
             #[cfg(feature = "board-heltec-v4")]
             TxPath::Fem { kind, mode } => {
-                checked_radio_dbm(TX_POWER_DBM, kind, mode).map_err(RadioError::TxRefused)?;
+                if let Err(error) = checked_radio_dbm(TX_POWER_DBM, kind, mode) {
+                    // Refused: no SPI has run and CTX was never raised. Drive
+                    // the safe level anyway so "refused" has the same FEM
+                    // postcondition as every other outcome, even if an earlier
+                    // attempt's cleanup did not complete.
+                    self.fem_tx.lower();
+                    return Err(RadioError::TxRefused(error));
+                }
             }
         }
         let n = frame.len().min(255) as u8;
         let airtime = crate::dispatcher::lora_airtime_ms(n as usize);
 
+        // 2. Prepare the whole TX with the PA path still deselected. Every `?`
+        //    in `prepare_tx` exits with CTX low, so there is nothing to unwind.
+        self.prepare_tx(n, frame)?;
+
+        // 3. Select the FEM PA path for the keyed interval only. VFEM and CSD
+        //    have been up since `board_pins::heltec_early_init`; `FemTxGate`
+        //    cannot exist before that sequence completes, so CTX cannot be
+        //    raised into an unpowered FEM.
+        #[cfg(feature = "board-heltec-v4")]
+        if let Err(e) = self.fem_tx.raise() {
+            self.fem_tx.lower();
+            log::error!(
+                "radio: FEM CTX could not be raised ({e:?}) — TX abandoned before SetTx with the PA path deselected"
+            );
+            return Err(RadioError::FemControl);
+        }
+
+        // 4. Key the radio and wait for TxDone. Every `?`/early return inside
+        //    `key_and_wait` returns here, to step 5 — no path from CTX-high
+        //    back to the caller bypasses the single cleanup call below.
+        let result = self.key_and_wait(airtime);
+
+        // 5. SINGLE exit funnel for the CTX-high interval: success, timeout,
+        //    SPI error and every other `?` all leave through here, which stops
+        //    the radio, drives CTX low (ADR-0017 D3 steps 4→5) and re-arms RX.
+        #[cfg(feature = "board-heltec-v4")]
+        self.end_fem_tx();
+
+        result
+    }
+
+    /// Program the payload, packet parameters and TX IRQ mask, with the PA path
+    /// still deselected.
+    ///
+    /// Split out of [`Self::transmit`] so the whole CTX-high interval is the
+    /// single `key_and_wait` call between [`crate::board_pins::FemTxGate::raise`]
+    /// and [`Self::end_fem_tx`]: a `?` here cannot strand CTX high because CTX
+    /// has not been raised yet.
+    fn prepare_tx(&mut self, n: u8, frame: &[u8]) -> Result<(), RadioError> {
         self.wait_not_busy()?;
         // Set payload length in packet params (field index 2 = PayloadLength)
         self.set_packet_params(n)?;
@@ -685,12 +779,24 @@ impl<'d> Radio<'d> {
         ])?;
         self.clear_irq(0xFFFF)?;
 
+        // SetTx takes the radio out of continuous RX, so clear the armed flag —
+        // `ensure_continuous_rx` re-arms it after this TX (on the Heltec build
+        // `end_fem_tx` re-arms it immediately; the T-Deck's next `try_receive`
+        // does so exactly as before).
+        self.in_continuous_rx = false;
+        Ok(())
+    }
+
+    /// Issue `SetTx` with the finite hardware timeout and wait for TxDone.
+    ///
+    /// On the Heltec build this is the entire interval in which CTX (and, via
+    /// DIO2/CPS, the FEM's PA path) is selected. Its caller is the single
+    /// cleanup funnel in [`Self::transmit`]; this function deliberately returns
+    /// every outcome through that caller rather than lowering CTX itself.
+    fn key_and_wait(&mut self, airtime: u32) -> Result<u32, RadioError> {
         // SetTx with a FINITE hardware timeout — never 0 ("no timeout"): see
         // `tx_timeout_steps` for the derivation and for why a missed TxDone IRQ
-        // must not be able to leave the PA on. This takes the radio out of
-        // continuous RX, so clear the armed flag — `ensure_continuous_rx`
-        // re-arms it on the next `try_receive`, immediately after this TX.
-        self.in_continuous_rx = false;
+        // must not be able to leave the PA on.
         let hw_timeout_steps = tx_timeout_steps(airtime);
         self.wait_not_busy()?;
         self.write_cmd(&[
@@ -724,6 +830,32 @@ impl<'d> Radio<'d> {
         }
         self.clear_irq(IRQ_TX_DONE)?;
         Ok(airtime)
+    }
+
+    /// Leave the Heltec FEM in its safe, RX-selected state after a TX attempt.
+    ///
+    /// The order is ADR-0017 D3's, applied to the TX error paths as well:
+    /// 1. **stop the radio** (D3 step 4) — [`Self::abort_tx`] issues
+    ///    `SetStandby(XOSC)`, which is the SX1262's only abort. On a successful
+    ///    TX the radio has already returned to standby, so this is an
+    ///    idempotent re-assert of a defined state, not a second abort.
+    /// 2. **CTX low** (D3 step 5) — only now, with the radio in standby and
+    ///    DIO2/CPS low, is the PA path deselected.
+    /// 3. **return to RX** — re-arm continuous RX, best-effort. A failure here
+    ///    is logged and retried by the next `try_receive`; it must not turn a
+    ///    completed TX into an error.
+    ///
+    /// Called unconditionally for every `key_and_wait` outcome, including the
+    /// finite-timeout abort and any SPI error after `SetTx` was issued.
+    #[cfg(feature = "board-heltec-v4")]
+    fn end_fem_tx(&mut self) {
+        self.abort_tx();
+        self.fem_tx.lower();
+        if let Err(e) = self.ensure_continuous_rx() {
+            log::warn!(
+                "radio: TX cleanup — re-arming continuous RX failed ({e:?}); next poll retries"
+            );
+        }
     }
 
     // ── Receive ──────────────────────────────────────────────────────────────
@@ -1020,19 +1152,23 @@ impl<'d> Radio<'d> {
         ])?;
         self.wait_not_busy()?;
 
-        // 11. Route DIO2 to the external antenna RF switch (SetDIO2AsRfSwitchCtrl,
-        //    opcode 0x9D, data 0x01). The T-Deck Plus has no discrete RXEN/TXEN/LNA
-        //    GPIO (see utilities.h); the SX1262's DIO2 drives the board's antenna
-        //    SPDT switch and must be put under radio control so it auto-toggles the
-        //    LNA path into circuit during RX. Without this the switch idles on its
-        //    PA leg, leaving the receiver deaf at the PHY. Mirrors stock RadioLib
-        //    SX126x::begin() → setDio2AsRfSwitch(true), issued in STDBY.
+        // 11. Route DIO2 to the external RF switch (SetDIO2AsRfSwitchCtrl,
+        //    opcode 0x9D, data 0x01). Two boards, one command, two meanings:
+        //    the T-Deck Plus has no discrete RXEN/TXEN/LNA GPIO (see utilities.h)
+        //    and its antenna SPDT needs DIO2 under radio control; the Heltec
+        //    V4.3 KCT8103L has CTX on GPIO5 and takes **CPS from DIO2**, so this
+        //    is what makes CPS follow TX/RX (`HIGH` in TX → PA path, `LOW` in
+        //    RX → LNA path). Nothing else claims DIO2 — it is a radio pad, not
+        //    a GPIO, and this is the only writer. The command is issued in
+        //    STDBY while CTX is still low; CTX is only raised later by
+        //    `transmit`, after this configuration. Mirrors stock RadioLib
+        //    SX126x::begin() → setDio2AsRfSwitch(true).
         self.write_cmd(&[CMD_SET_DIO2_AS_RF_SWITCH_CTRL, DIO2_AS_RF_SWITCH])?;
         self.wait_not_busy()?;
 
         log::info!(
             "radio: SX1262 configured — 910.525 MHz / 62.5 kHz / SF7 / CR4/5 / \
-             SetTxParams=+{} dBm / DIO2 RF-switch on",
+             SetTxParams=+{} dBm / DIO2 RF-switch on (CPS on KCT8103L)",
             TX_POWER_DBM,
         );
         Ok(())
@@ -1191,6 +1327,11 @@ pub enum RadioError {
     /// disabled, unknown, or the requested power exceeds its clamp.
     #[cfg(feature = "board-heltec-v4")]
     TxRefused(RadioClampError),
+    /// The Heltec FEM TX-path gate (CTX) could not be driven, so the TX was
+    /// abandoned before `SetTx` with the PA path deselected. A GPIO fault, not
+    /// an SPI one — kept distinct so the log names the failing side.
+    #[cfg(feature = "board-heltec-v4")]
+    FemControl,
 }
 
 impl core::fmt::Display for RadioError {
