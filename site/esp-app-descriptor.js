@@ -21,13 +21,28 @@
 // first-segment header) and at 0x10020 in a merged image (the `factory` app
 // partition starts at 0x10000, firmware/partitions.csv).
 //
+// PRE-SLUG RELEASES (backwards compatibility, on purpose): the static board
+// slug landed after every release through v0.8.0 was published, so those
+// images carry ESP-IDF's fallback `version` ("1"), not a board slug. A
+// manifest with no `board` field can only be the T-Deck Plus's (see
+// site/flash-manifest.js — those releases predate the Heltec V4), so the
+// Fresh path accepts a readable descriptor whose version is not a known board
+// slug, but ONLY for that board-less T-Deck release shape. This is a stated
+// compatibility rule, not a skip: a known board slug stays authoritative (a
+// `heltec-v4` descriptor on a T-Deck selection is refused whether the
+// manifest is board-qualified or board-less), every board-qualified manifest
+// still requires its exact slug, and a missing/unreadable descriptor is
+// always a refusal.
+//
 // Vendored esptool-js (site/vendor/esptool-js.js) has no descriptor parser at
 // all, hence the hand-rolled read below.
 //
-// DOM-free and dependency-free on purpose: this is the decision that decides
-// whether flash.js writes a board-mismatched image, so it gets plain-`node`
-// test coverage independent of a browser — same pattern as
-// site/upgrade-gate.js and site/flash-manifest.js.
+// DOM-free and free of third-party dependencies on purpose: this is the
+// decision that decides whether flash.js writes a board-mismatched image, so
+// it gets plain-`node` test coverage independent of a browser — same pattern
+// as site/upgrade-gate.js and site/flash-manifest.js.
+
+import { BOARD_SLUGS } from "./flash-manifest.js";
 
 // Mirrors xtask/src/app_desc.rs's APP_DESC_MAGIC. The drift between the two
 // is guarded by esp-app-descriptor.test.mjs, which reads that file and
@@ -136,23 +151,51 @@ export function readAppDescriptor(bytes, offsets = DEFAULT_DESC_OFFSETS) {
  * Verify that the image's `esp_app_desc_t.version` is `expectedSlug` — the
  * selected board's slug.
  *
- * Returns `{ ok: true, offset, version, projectName }` or
+ * Returns `{ ok: true, offset, version, projectName }` (plus
+ * `preSlugLegacy: true` on the compatibility path below) or
  * `{ ok: false, message }`. A missing/unreadable descriptor is a refusal (not
  * "unknown board, proceed"): the whole point is to reject anything this page
  * can't positively identify. `offsets` is the caller's image-kind hint — the
  * Fresh path (merged image) tries 0x10020 first, the Upgrade path (app-only
  * image) only 0x20.
+ *
+ * `options.allowPreSlugLegacy` is the ONE compatibility exception, and only
+ * the Fresh path sets it: a board-less manifest is a pre-per-board release,
+ * which can only be a T-Deck Plus image, and the images those releases
+ * published predate the board slug (their `version` is ESP-IDF's "1"
+ * fallback). For that shape and the T-Deck Plus only, a readable version
+ * that is NOT a known board slug is accepted. A known board slug must still
+ * equal the selection, so a Heltec image cannot slip through a board-less
+ * manifest; every board-qualified manifest keeps the exact-slug rule.
  */
-export function verifyBoardSlug(bytes, expectedSlug, offsets = DEFAULT_DESC_OFFSETS) {
+export function verifyBoardSlug(bytes, expectedSlug, offsets = DEFAULT_DESC_OFFSETS, options = {}) {
   const desc = readAppDescriptor(bytes, offsets);
   if (!desc.ok) {
     return desc;
   }
-  if (desc.version !== expectedSlug) {
+  if (desc.version === expectedSlug) {
+    return desc;
+  }
+  const isKnownBoardSlug = BOARD_SLUGS.includes(desc.version);
+  if (
+    options.allowPreSlugLegacy === true &&
+    expectedSlug === "tdeck-plus" &&
+    !isKnownBoardSlug
+  ) {
+    // Pre-slug image, board-less manifest, T-Deck Plus: the descriptor cannot
+    // name a board because none existed when this image was built. That is a
+    // positive identification of "older than the board slug" — and the
+    // Heltec V4 did not exist then — not a failed match.
+    return { ...desc, preSlugLegacy: true };
+  }
+  if (isKnownBoardSlug) {
     return {
       ok: false,
       message: `The downloaded image carries the board slug "${desc.version}", not the selected "${expectedSlug}" — refusing to write a wrong-board image. On the wrong board this isn't a boot failure, it drives SPI/I2C onto power-rail and FEM-control pins that must not be driven.`,
     };
   }
-  return desc;
+  return {
+    ok: false,
+    message: `The downloaded image carries "${desc.version}", which is not a board slug — it predates the per-board firmware, so this page can't match it to the selected "${expectedSlug}". A pre-slug image is accepted only for the T-Deck Plus from a board-less pre-per-board release — refusing to write it.`,
+  };
 }

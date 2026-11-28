@@ -35,7 +35,8 @@
 // one is exactly the wrong-board write this page exists to prevent. This
 // module only picks the manifest's declared build; the image bytes are
 // verified independently (descriptor + partition fit) before anything is
-// written.
+// written — the descriptor gate accepts a pre-slug version only for the
+// `legacyBoardLess` result below (see site/esp-app-descriptor.js).
 
 /** Escape a literal string for embedding in a RegExp source. */
 function escapeRegExp(text) {
@@ -116,8 +117,12 @@ function mergedAssetRe(board) {
  * Resolve the Fresh-install parts for the selected board, with the reason for
  * a refusal.
  *
- * Returns `{ ok: true, parts }` or `{ ok: false, message }` — `message` is
- * user-facing and printed verbatim by flash.js. Fails closed on: no board
+ * Returns `{ ok: true, parts, legacyBoardLess }` or `{ ok: false, message }`
+ * — `message` is user-facing and printed verbatim by flash.js.
+ * `legacyBoardLess` is true when `parts` came from the board-less build of a
+ * pre-per-board release; flash.js passes it to the descriptor gate so a
+ * pre-slug image (one that carries no board slug at all) is accepted for the
+ * T-Deck Plus only. Fails closed on: no board
  * selection, a manifest whose shape isn't the one release.yml emits, no build
  * for the connected device's chip family, a board-less build for a board that
  * cannot be a pre-board image (the Heltec V4), no build for the SELECTED
@@ -216,7 +221,10 @@ export function resolveFreshInstall(manifest, expectedChipFamily, expectedBoard)
     }
     parts.push({ path: part.path, offset: part.offset });
   }
-  return { ok: true, parts };
+  // The board-qualified build wins when a manifest carries both shapes, and
+  // then the legacy descriptor rule must stay off: the selected image is the
+  // one that declares its board, so it has to carry that board's slug.
+  return { ok: true, parts, legacyBoardLess: boardBuilds.length === 0 };
 }
 
 /**

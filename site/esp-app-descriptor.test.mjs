@@ -24,6 +24,7 @@ import {
   readAppDescriptor,
   verifyBoardSlug,
 } from "./esp-app-descriptor.js";
+import { resolveFreshInstall } from "./flash-manifest.js";
 
 let checks = 0;
 function ok(actual, label) {
@@ -161,6 +162,123 @@ function syntheticImage(descOffset, version, { projectName = "meshcadet-firmware
   // missing descriptor must be a refusal here too (flash.js relies on it).
   const result = readAppDescriptor(new Uint8Array(0x10));
   eq(result.ok, false, "readAppDescriptor fails closed on a too-short image");
+}
+
+// ── Legacy pre-slug images: accepted only for a board-less T-Deck release ─
+//
+// The real v0.1.0 manifest (a published, immutable release): one ESP32-S3
+// build, no `board` field, one unsuffixed merged part. Its image carries
+// ESP-IDF's "1" version fallback because the static board slug landed after
+// v0.8.0 was published. This block is the exact end-to-end decision flash.js
+// makes for that release: manifest → parts → descriptor gate → proceeds.
+const LEGACY_V010_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.1.0",
+  builds: [
+    {
+      chipFamily: "ESP32-S3",
+      parts: [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
+    },
+  ],
+};
+const LEGACY_DESC_OFFSETS = [MERGED_IMAGE_DESC_OFFSET, APP_IMAGE_DESC_OFFSET];
+const LEGACY_TDECK = resolveFreshInstall(LEGACY_V010_MANIFEST, "ESP32-S3", "tdeck-plus");
+
+{
+  ok(LEGACY_TDECK.ok, "the real v0.1.0 board-less manifest resolves for the T-Deck Plus");
+  eq(
+    LEGACY_TDECK.parts,
+    [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
+    "v0.1.0 resolves to its merged image at offset 0"
+  );
+  eq(LEGACY_TDECK.legacyBoardLess, true, "v0.1.0 is reported as the board-less legacy shape");
+
+  const mergedImage = syntheticImage(MERGED_IMAGE_DESC_OFFSET, "1", {
+    projectName: "libespidf",
+  });
+  const descriptor = verifyBoardSlug(mergedImage, "tdeck-plus", LEGACY_DESC_OFFSETS, {
+    allowPreSlugLegacy: LEGACY_TDECK.legacyBoardLess,
+  });
+  ok(descriptor.ok, "the real v0.1.0 pre-slug descriptor is accepted for the T-Deck Plus");
+  eq(descriptor.preSlugLegacy, true, "the legacy descriptor path is reported, not passed off as a slug match");
+  eq(descriptor.version, "1", "reads the real published image's version value");
+  eq(descriptor.offset, MERGED_IMAGE_DESC_OFFSET, "read the merged image's descriptor offset");
+}
+
+{
+  // A known board slug stays authoritative even on the legacy path: the
+  // Heltec V4 did not exist when board-less manifests were published, so a
+  // Heltec image behind one is a tampered/corrupted release, not a legacy one.
+  const result = verifyBoardSlug(
+    syntheticImage(MERGED_IMAGE_DESC_OFFSET, "heltec-v4"),
+    "tdeck-plus",
+    LEGACY_DESC_OFFSETS,
+    { allowPreSlugLegacy: LEGACY_TDECK.legacyBoardLess }
+  );
+  eq(result.ok, false, "refuses a Heltec-slugged image even with the legacy descriptor rule enabled");
+  ok(
+    result.message.includes('"heltec-v4"') && result.message.includes('"tdeck-plus"'),
+    "legacy slug refusal names both the image's slug and the selected slug"
+  );
+  ok(
+    result.message.includes("refusing to write a wrong-board image"),
+    "legacy slug refusal says it is refusing to write"
+  );
+}
+
+{
+  // Only a board-less manifest may use the exception; the real v0.1.0
+  // manifest is still refused for the Heltec before any descriptor is read.
+  const resolved = resolveFreshInstall(LEGACY_V010_MANIFEST, "ESP32-S3", "heltec-v4");
+  eq(resolved.ok, false, "refuses the board-less v0.1.0 manifest for the Heltec V4");
+  ok(resolved.message.includes('no "board" field'), "Heltec legacy refusal names the missing board field");
+  ok(
+    resolved.message.includes("T-Deck Plus"),
+    "Heltec legacy refusal points at the only board the release has"
+  );
+}
+
+{
+  // A board-qualified manifest keeps the exact-slug rule: a pre-slug value is
+  // not accepted just because it is not a board slug.
+  const result = verifyBoardSlug(
+    syntheticImage(MERGED_IMAGE_DESC_OFFSET, "1"),
+    "tdeck-plus",
+    LEGACY_DESC_OFFSETS
+  );
+  eq(result.ok, false, "refuses a pre-slug descriptor for a board-qualified manifest");
+  ok(result.message.includes("not a board slug"), "pre-slug refusal explains the value is not a slug");
+  ok(
+    result.message.includes("accepted only for the T-Deck Plus"),
+    "pre-slug refusal states the only shape that accepts it"
+  );
+}
+
+{
+  // The exception is T-Deck-only even if a caller passes it for Heltec.
+  const result = verifyBoardSlug(
+    syntheticImage(MERGED_IMAGE_DESC_OFFSET, "1"),
+    "heltec-v4",
+    LEGACY_DESC_OFFSETS,
+    { allowPreSlugLegacy: true }
+  );
+  eq(result.ok, false, "refuses a pre-slug descriptor for the Heltec V4 even with the legacy flag set");
+}
+
+{
+  // Missing/unreadable descriptors are still refusals on the legacy path.
+  const result = verifyBoardSlug(
+    new Uint8Array(MERGED_IMAGE_DESC_OFFSET + 256),
+    "tdeck-plus",
+    LEGACY_DESC_OFFSETS,
+    { allowPreSlugLegacy: LEGACY_TDECK.legacyBoardLess }
+  );
+  eq(result.ok, false, "refuses a missing descriptor on the legacy path");
+  ok(result.message.includes("No ESP app descriptor"), "legacy missing-descriptor message names the descriptor");
+  ok(
+    result.message.includes("Refusing to write"),
+    "legacy missing-descriptor message says it is refusing to write"
+  );
 }
 
 // ── Drift guard: the constants mirror xtask/src/app_desc.rs ───────────────

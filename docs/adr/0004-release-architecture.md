@@ -344,7 +344,10 @@ each naming its board in a `board` field (the same static slug the app image
 writes into `esp_app_desc.version` — `xtask/src/board_slug.rs`). A manifest
 with no `board` field is a pre-amendment release, which predates the Heltec V4
 entirely, so `site/flash-manifest.js` treats it as a T-Deck Plus image (and
-refuses it for the Heltec V4). Partition table and bootloader are shared, so
+refuses it for the Heltec V4). Those images also predate the static board
+slug, so `site/esp-app-descriptor.js` accepts their pre-slug
+`esp_app_desc.version` only on that board-less T-Deck path; a known board
+slug is still authoritative. Partition table and bootloader are shared, so
 `layout_hash` and `upgrade_safe` stay identical across a release's boards,
 while the per-board app assets differ. See `docs/release-reproducibility.md`
 for the per-board rebuild commands.

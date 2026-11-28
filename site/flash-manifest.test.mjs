@@ -125,6 +125,37 @@ eq(
 );
 
 eq(
+  resolveFreshInstall(OLDEST_PUBLISHED_MANIFEST, CHIP, "tdeck-plus").legacyBoardLess,
+  true,
+  "reports a board-less (pre-per-board) build to the descriptor gate"
+);
+
+eq(
+  resolveFreshInstall(TDECK_MANIFEST, CHIP, "tdeck-plus").legacyBoardLess,
+  false,
+  "a board-qualified manifest is not treated as the legacy shape"
+);
+
+eq(
+  resolveFreshInstall(
+    {
+      ...TDECK_MANIFEST,
+      builds: [
+        {
+          chipFamily: CHIP,
+          parts: [{ path: "meshcadet-v0.1.0-merged.bin", offset: 0 }],
+        },
+        TDECK_BUILD,
+      ],
+    },
+    CHIP,
+    "tdeck-plus"
+  ).legacyBoardLess,
+  false,
+  "a board-qualified build wins over a board-less sibling, so the legacy descriptor rule stays off"
+);
+
+eq(
   resolveFreshInstallParts(
     {
       ...OLDEST_PUBLISHED_MANIFEST,

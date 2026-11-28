@@ -101,7 +101,11 @@ all three in sync.
   (`magic 0xABCD5432`, `version[32]` at `+0x10`) at `0x20` of an app image or
   `0x10020` of a merged image, and the board-slug comparison both flash paths
   run against the selected board (`tdeck-plus` / `heltec-v4`). Fails closed
-  on a missing magic or a mismatched slug. The vendored esptool-js has no
+  on a missing magic or a mismatched slug. The one compatibility exception is
+  a board-less (pre-per-board) release for the T-Deck Plus: its images
+  predate the slug and carry ESP-IDF's `"1"` fallback, so a version that is
+  not a known board slug is accepted only on that path — a known board slug
+  still has to match the selection. The vendored esptool-js has no
   descriptor parser, and `esptool image_info` only inspects offset 0 of a
   merged bin (the bootloader), which is why this slices the image itself.
   Tested under plain `node` via `esp-app-descriptor.test.mjs`, run by
