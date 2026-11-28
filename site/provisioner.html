@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Provision MeshCadet — device status and provisioning over Web Serial</title>
-  <meta name="description" content="Connect a MeshCadet T-Deck Plus over USB, read its live provisioning status, identity, and MeshCore contact QR, manage contacts/channels/room servers/notification defaults/device name, set the admin PIN, and export or clear conversation history — straight from your browser, no toolchain install required. Everything runs client-side; nothing is uploaded." />
+  <meta name="description" content="Connect a MeshCadet device — LilyGo T-Deck Plus or Heltec WiFi LoRa 32 V4 R2 + TFT kit — over USB, read its live provisioning status, identity, and MeshCore contact QR, manage contacts/channels/room servers/notification defaults/device name, set the admin PIN, and export or clear conversation history — straight from your browser, no toolchain install required. Everything runs client-side; nothing is uploaded." />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -53,12 +53,13 @@
           <p class="eyebrow">Mission Control // Web Provisioner</p>
           <h1>Provision Mesh<span>Cadet</span></h1>
           <p class="tagline">
-            Connect a T-Deck Plus over USB to read its live provisioning
-            status and identity, scan a MeshCore contact QR, manage contacts,
-            channels, room servers, notification defaults, and the device
-            name, set the admin PIN, and export or clear conversation
-            history — straight from your browser. Everything below runs
-            entirely client-side; nothing is sent to a server.
+            Connect a MeshCadet device over USB — either supported board,
+            the T-Deck Plus or the Heltec V4 R2 + TFT kit — to read its live
+            provisioning status and identity, scan a MeshCore contact QR,
+            manage contacts, channels, room servers, notification defaults,
+            and the device name, set the admin PIN, and export or clear
+            conversation history — straight from your browser. Everything
+            below runs entirely client-side; nothing is sent to a server.
           </p>
         </div>
       </div>
@@ -81,10 +82,13 @@
         </div>
 
         <div class="flash-panel" id="connect-panel">
-          <h2>1. Connect your T-Deck Plus</h2>
+          <h2>1. Connect your device</h2>
           <p>
-            Plug the T-Deck Plus into this computer with a USB-C cable, then
-            click Connect and choose its port from the browser's picker.
+            Plug the device into this computer with a USB-C cable, then click
+            Connect and choose its port from the browser's picker. This page
+            does not need to know which board it is: provisioning is the same
+            wire protocol on both, and nothing here depends on the screen,
+            keyboard, or radio module a given board carries.
           </p>
           <div class="cta-row">
             <button id="connect-button" class="btn btn-primary" type="button">Connect</button>
@@ -538,8 +542,8 @@
     <div class="wrap footer-inner">
       <p>
         Licensed <a href="https://github.com/jagoda/meshcadet/blob/main/LICENSE" target="_blank" rel="noopener">GPLv3</a>.
-        MeshCore, MeshCadet, T-Deck, LILYGO, ESP32, Espressif, LoRa, and
-        Semtech are trademarks of their respective owners; use here is
+        MeshCore, MeshCadet, T-Deck, LILYGO, Heltec, ESP32, Espressif, LoRa,
+        and Semtech are trademarks of their respective owners; use here is
         nominative and implies no affiliation or endorsement.
       </p>
       <p class="footer-links">

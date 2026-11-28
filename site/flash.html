@@ -101,11 +101,47 @@
               </span>
             </label>
           </div>
+          <h3 id="which-board">Which board do I have?</h3>
+          <p>
+            Look at the device itself. Nothing the USB connection reports
+            tells the two apart — and neither does this page.
+          </p>
+          <ul class="board-id-list">
+            <li>
+              <strong>T-Deck Plus</strong> — a sealed, landscape handheld.
+              The screen is wider than it is tall, and a physical QWERTY
+              keyboard plus a trackball sit directly below it.
+            </li>
+            <li>
+              <strong>Heltec WiFi LoRa 32 V4 R2 + TFT kit</strong> — a small
+              module with its antenna at the top. The screen is taller than
+              it is wide, and there is no keyboard of any kind: every letter
+              is typed on the touch screen. The TFT/touch display is a
+              separate kit you fit to the module yourself.
+            </li>
+          </ul>
           <p class="muted">
-            <strong>Not sure which one you have?</strong> The T-Deck Plus is
-            the landscape one with a physical keyboard and trackball. The
-            Heltec V4 is the portrait one — antenna at the top, touch only,
-            no keyboard.
+            Orientation settles it on its own: <strong>wider than tall is the
+            T-Deck Plus</strong>, <strong>taller than wide is the
+            Heltec</strong>.
+          </p>
+          <p class="muted">
+            <strong>Release availability.</strong> Today's releases publish
+            images for the T-Deck Plus only. The Heltec build is in the
+            repository and builds from source
+            (<code>firmware/scripts/build-heltec-v4.sh</code>), but no release
+            asset carries it yet. Selecting the Heltec here still behaves
+            correctly — the page checks the release before writing anything —
+            but it will refuse with "This version doesn't publish an image for
+            the Heltec V4 R2 + TFT kit" instead of installing.
+          </p>
+          <p class="note-box">
+            What the Heltec build does not give you: no battery level (its
+            voltage divider was never measured), notifications are visual
+            only (the kit has no I2S speaker), and GPS runs on the shared
+            driver but is unverified on this board. Transmit is 22&nbsp;dBm at
+            the antenna through the module's FEM — fit an antenna first,
+            because the firmware cannot detect whether one is attached.
           </p>
           <p id="board-required-note" class="note-box">
             Select your board above to enable the install buttons.
@@ -246,8 +282,8 @@
     <div class="wrap footer-inner">
       <p>
         Licensed <a href="https://github.com/jagoda/meshcadet/blob/main/LICENSE" target="_blank" rel="noopener">GPLv3</a>.
-        MeshCore, MeshCadet, T-Deck, LILYGO, ESP32, Espressif, LoRa, and
-        Semtech are trademarks of their respective owners; use here is
+        MeshCore, MeshCadet, T-Deck, LILYGO, Heltec, ESP32, Espressif, LoRa,
+        and Semtech are trademarks of their respective owners; use here is
         nominative and implies no affiliation or endorsement.
       </p>
       <p class="footer-links">
