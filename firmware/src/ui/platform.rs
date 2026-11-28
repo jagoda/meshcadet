@@ -210,6 +210,20 @@ impl TDeckWindowAdapter {
         self.window.request_redraw();
     }
 
+    /// Resize the Slint logical window to the incoming frame.
+    ///
+    /// ADR-0018 D5 step 3: after a rotation the window's size must be set to
+    /// the incoming frame's logical size. `MinimalSoftwareWindow::set_size`
+    /// dispatches a `Resized` event, which updates the root `WindowItem`'s
+    /// geometry and re-lays out the live screen; the next `render_if_needed`
+    /// then paints the full cold frame. Calling it with the current size is a
+    /// no-op in practice, so callers rely on
+    /// `UiRuntime::apply_orientation`'s early return rather than a check here.
+    pub fn set_logical_size(&self, width: u32, height: u32) {
+        self.window
+            .set_size(PhysicalSize::new(width, height));
+    }
+
     /// `true` if Slint still has at least one animation in flight as of the
     /// last `render_if_needed` call that actually drew a frame.
     ///
@@ -255,7 +269,12 @@ impl TDeckWindowAdapter {
     /// - [`firmware_core::ui::chsc6x::TouchTransformStage::Driver`] (Heltec V4
     ///   TFT kit, CHSC6x): the driver already applied the board's
     ///   `Chsc6xTransform`, so the point arrives in logical screen space and is
-    ///   only clamped to the logical frame here.
+    ///   only clamped to the ACTIVE logical frame here. The driver's rotation
+    ///   follows the display's frame through
+    ///   [`crate::ui::touch::Chsc6xTouchDriver::set_ui_orientation`]; in
+    ///   landscape that is the `[IN-TREE]` `Deg270` formula, in portrait the
+    ///   explicitly unverified `Deg180` constant (see
+    ///   `firmware_core::ui::chsc6x::CHSC6X_PORTRAIT_UI_ROTATION`).
     ///
     /// Returns the logical `(x, y)` that was dispatched (useful for diagnostics).
     pub fn dispatch_touch(&self, ev: TouchEvent) -> (i32, i32) {
@@ -267,12 +286,14 @@ impl TDeckWindowAdapter {
         // stage of THIS board owns the mapping — never both, and never a
         // silent default guessed here.
         //
-        // The ST7789V2 is configured `Rotation::Deg90` (mipidsi), yielding a
-        // 320 × 240 landscape logical surface from the native 240 × 320
-        // portrait panel, which is the frame the point is clamped into.
+        // The ST7789 logical frame follows the active orientation: landscape
+        // 320 x 240 (T-Deck always; Heltec except Compose) or portrait
+        // 240 x 320 (Heltec default). Read it from the window rather than a
+        // compile-time constant so the clamp follows `set_logical_size`.
+        let logical = self.window.size();
         let (lx, ly) = TOUCH_TRANSFORM_STAGE.to_logical(
             (ev.point.x, ev.point.y),
-            (DISPLAY_WIDTH as u16, DISPLAY_HEIGHT as u16),
+            (logical.width as u16, logical.height as u16),
         );
 
         let pos = PhysicalPosition::new(lx, ly);

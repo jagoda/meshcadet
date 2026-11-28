@@ -57,6 +57,8 @@ use std::rc::Rc;
 
 use esp_idf_hal::i2c::I2cDriver;
 
+use firmware_core::ui::orientation::Orientation;
+
 #[cfg(feature = "board-heltec-v4")]
 use esp_idf_hal::delay::FreeRtos;
 #[cfg(feature = "board-heltec-v4")]
@@ -178,6 +180,19 @@ impl<'d> TouchDriver<'d> {
         };
         log::info!("GT911 touch controller found at I2C 0x{:02X}", addr);
         Ok(TouchDriver { i2c, addr, last: None, last_update_ms: 0 })
+    }
+
+    /// The T-Deck has one fixed landscape frame; the GT911's raw→logical
+    /// transform lives at the platform stage (`TouchTransformStage::Platform`)
+    /// and is a compile-time constant there. This method exists only so
+    /// `UiRuntime::apply_orientation` can call the same plumbing on both
+    /// boards; the policy never requests another orientation here.
+    pub fn set_ui_orientation(&mut self, orientation: Orientation) {
+        debug_assert_eq!(
+            orientation,
+            Orientation::Landscape,
+            "T-Deck touch is fixed to the landscape frame"
+        );
     }
 
     /// Write a 2-byte register address (big-endian) then read `n` bytes.
@@ -339,12 +354,15 @@ use firmware_core::ui::touch::silence_implies_release;
 /// address probe and the reset pulse. Polling matches upstream's ~8 ms period
 /// (the UI task's awake tick is 8 ms on this board — see `ui_task::UI_TICK_MS`).
 ///
-/// # Rotation is UNVERIFIED
+/// # Rotation follows the active orientation, and portrait is UNVERIFIED
 ///
-/// The transform uses [`firmware_core::ui::chsc6x::CHSC6X_UI_ROTATION`] as it
-/// currently stands (`Deg270`), deliberately untouched by this slice. The
-/// four-corner tap check that proves orientation is a later task; until then a
-/// correctly-decoded contact may still be mapped to the wrong corner.
+/// The transform starts on the landscape `[IN-TREE]` value
+/// (`CHSC6X_LANDSCAPE_UI_ROTATION = Deg270`) and
+/// [`Self::set_ui_orientation`] switches it with the display's frame. The
+/// landscape four-corner tap test has been run; the portrait formula
+/// (`CHSC6X_PORTRAIT_UI_ROTATION`, currently `Deg180`) has **not**. Until a
+/// portrait four-corner tap test passes, a correctly-decoded contact may still
+/// map to the wrong corner in portrait.
 #[cfg(feature = "board-heltec-v4")]
 pub type TouchDriver<'d> = Chsc6xTouchDriver<'d>;
 
@@ -423,6 +441,22 @@ impl<'d> Chsc6xTouchDriver<'d> {
             #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
             diag_summary_logged: false,
         })
+    }
+
+    /// Follow the display's active frame with the raw→logical transform.
+    ///
+    /// Landscape selects the `[IN-TREE]`, hardware-verified `Deg270` formula
+    /// (identical to what this driver shipped with). Portrait selects
+    /// `CHSC6X_PORTRAIT_UI_ROTATION` (`Deg180`), which is **not verified** —
+    /// see that constant's doc. One four-corner tap test in portrait decides
+    /// whether it stays `Deg180` or becomes `Deg0`; nothing else changes.
+    pub fn set_ui_orientation(&mut self, orientation: Orientation) {
+        self.transform = firmware_core::ui::chsc6x::Chsc6xTransform::for_orientation(orientation);
+        log::info!(
+            "CHSC6x touch transform -> {:?} ({:?} logical)",
+            self.transform.rotation,
+            orientation
+        );
     }
 
     /// One 16-byte status burst, then the debouncer/transform.

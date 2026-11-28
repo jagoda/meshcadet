@@ -112,19 +112,34 @@ pub const PANEL: &PanelProfile = match BOARD.panel_profile() {
     None => panic!("the selected board has no ST7789 panel profile"),
 };
 
-/// The active logical (post-rotation) frame that every flush window is
-/// derived from and validated against.
+/// The active logical (post-rotation) frame a flush window is derived from and
+/// validated against.
 ///
-/// Both shipped profiles are `PanelRotation::Deg90` over a 240x320 native
-/// panel, i.e. 320x240. ADR-0018 D5's rotation leg makes the frame a per-frame
-/// fact on the Heltec; when that lands this is the value the flush path has to
-/// re-derive from the ACTIVE frame rather than the boot default.
-const FRAME_SIZE: (u16, u16) = PANEL.logical_size();
+/// Both shipped panels boot at `Deg90` over a 240x320 native panel, i.e.
+/// 320x240, and the T-Deck keeps that frame forever. The Heltec switches to
+/// portrait (240x320) at boot and back to landscape for Compose, so the flush
+/// path reads the frame from the display wrapper's `frame_size` field — set by
+/// [`TDeckDisplay::set_rotation`]/[`HeltecDisplay::set_rotation`] — rather than
+/// this boot-time default. This constant remains the value the constructor
+/// starts from and the width the line buffer is sized for (the widest frame).
+const BOOT_FRAME_SIZE: (u16, u16) = PANEL.logical_size();
 
-/// Display width in pixels (landscape, post-rotation logical frame).
-pub const DISPLAY_WIDTH: u32 = FRAME_SIZE.0 as u32;
-/// Display height in pixels (landscape, post-rotation logical frame).
-pub const DISPLAY_HEIGHT: u32 = FRAME_SIZE.1 as u32;
+/// The logical frame a given rotation produces from [`PANEL`]'s native
+/// geometry.
+const fn logical_size_for_rotation(rotation: PanelRotation) -> (u16, u16) {
+    if rotation.swaps_axes() {
+        (PANEL.native_height, PANEL.native_width)
+    } else {
+        (PANEL.native_width, PANEL.native_height)
+    }
+}
+
+/// Display width in pixels (boot frame, post-rotation logical). This is the
+/// WIDEST frame either panel can produce, so the line buffer is sized from it
+/// even after a portrait switch.
+pub const DISPLAY_WIDTH: u32 = BOOT_FRAME_SIZE.0 as u32;
+/// Display height in pixels (boot frame, post-rotation logical).
+pub const DISPLAY_HEIGHT: u32 = BOOT_FRAME_SIZE.1 as u32;
 /// Panel SPI clock, from the board profile (40 MHz on both shipped panels).
 pub const DISPLAY_BAUD_HZ: u32 = PANEL.spi_baud_hz;
 
@@ -203,6 +218,7 @@ pub type TDeckDisplayInner<'d> = mipidsi::Display<
 /// (see [`TDeckDisplay::flush_line_range`]'s "Zero-alloc flush path").
 fn flush_line(
     display: &mut TDeckDisplayInner<'_>,
+    frame_size: (u16, u16),
     line_y: u16,
     x_start: u16,
     pixels: impl ExactSizeIterator<Item = Rgb565>,
@@ -222,7 +238,7 @@ fn flush_line(
     // `None` = nothing to address (an empty span): the same no-op the previous
     // `fill_contiguous` path took, where an empty area's intersection with the
     // bounding box had no `bottom_right` and the driver wrote nothing.
-    let Some(window) = line_window(FRAME_SIZE, line_y, x_start, len) else {
+    let Some(window) = line_window(frame_size, line_y, x_start, len) else {
         return Ok(());
     };
     // The failure mode `set_pixels` introduces is exactly the one this
@@ -231,12 +247,12 @@ fn flush_line(
     // builds keep the (compiled-out) assertion's frame derivation as the
     // backstop, per ADR-0018 D5.
     debug_assert!(
-        window.is_in_frame(FRAME_SIZE.0, FRAME_SIZE.1),
+        window.is_in_frame(frame_size.0, frame_size.1),
         "flush_line_range: window {window:?} is outside the {}x{} active frame \
          (line {line_y}, x {x_start}, len {len}) — set_pixels does not clip, \
          so this would address pixels outside the frame",
-        FRAME_SIZE.0,
-        FRAME_SIZE.1,
+        frame_size.0,
+        frame_size.1,
     );
     display
         .set_pixels(window.sx, window.sy, window.ex, window.ey, pixels)
@@ -247,6 +263,9 @@ fn flush_line(
 pub struct TDeckDisplay<'d> {
     inner: TDeckDisplayInner<'d>,
     backlight: LedcDriver<'d>,
+    /// Active logical frame — the boot frame on this board and, by policy,
+    /// never anything else (see `TDeckDisplay::set_rotation`).
+    frame_size: (u16, u16),
 }
 
 impl<'d> TDeckDisplay<'d> {
@@ -384,7 +403,11 @@ impl<'d> TDeckDisplay<'d> {
             .set_duty(backlight.get_max_duty())
             .map_err(|e| anyhow::anyhow!("backlight set_duty failed: {:?}", e))?;
 
-        Ok(TDeckDisplay { inner: display, backlight })
+        Ok(TDeckDisplay {
+            inner: display,
+            backlight,
+            frame_size: BOOT_FRAME_SIZE,
+        })
     }
 
     /// Maximum brightness percentage accepted by [`Self::set_brightness`]
@@ -517,6 +540,13 @@ impl<'d> TDeckDisplay<'d> {
 
     /// Flush a partial horizontal strip to the display.
     ///
+    /// See the module doc's "Flush window" section for the three invariants
+    /// this path depends on: `mipidsi` leaves `size()`/`orientation()` stale
+    /// after `set_rotation`, the flush must therefore stay on `set_pixels`
+    /// (never `fill_contiguous`), and the offset arithmetic is safe only
+    /// because `display_offset == (0, 0)` (the `const` assert beside
+    /// [`Self::new`]).
+    ///
     /// `line_y`: Y coordinate of the line (0 = top).
     /// `x_start`: leftmost pixel column of `pixels` (0-based).
     /// `pixels`: RGB565 iterator, left to right; its own reported `len()` is
@@ -570,7 +600,53 @@ impl<'d> TDeckDisplay<'d> {
         x_start: u16,
         pixels: impl ExactSizeIterator<Item = Rgb565>,
     ) -> anyhow::Result<()> {
-        flush_line(&mut self.inner, line_y, x_start, pixels)
+        flush_line(&mut self.inner, self.frame_size, line_y, x_start, pixels)
+    }
+
+    /// Switch the panel's MADCTL rotation and the active logical frame.
+    ///
+    /// **The T-Deck has exactly one frame and must never be rotated at runtime.**
+    /// This method exists so both display types share the plumbing API, but its
+    /// contract here is fixed-frame: a request for any rotation other than the
+    /// boot one is an error, and the orientation policy
+    /// (`firmware_core::ui::orientation`) never produces one. `UiRuntime`
+    /// additionally debug-asserts that no rotation was requested on this board.
+    ///
+    /// # ADR-0018 D5 invariants this method must not break
+    ///
+    /// 1. `mipidsi::Display::set_orientation` updates only the driver's own
+    ///    MADCTL copy and writes command 0x36. `OriginDimensions::size()` and
+    ///    `orientation()` keep returning the BUILD-TIME values afterwards —
+    ///    they are stale, not updated. Never derive the flush frame from them.
+    /// 2. The flush path must use `set_pixels`, which applies no clipping.
+    ///    `fill_contiguous` intersects with that stale box and silently drops
+    ///    pixels after a switch. Do not change [`Self::flush_line_range`]
+    ///    back to `fill_contiguous`.
+    /// 3. The `set_pixels` window is in logical coordinates only because
+    ///    `display_offset == (0, 0)`; the `const` assert beside [`Self::new`]
+    ///    pins that. Do not weaken it to make a future panel build.
+    pub fn set_rotation(&mut self, rotation: PanelRotation) -> anyhow::Result<()> {
+        debug_assert_eq!(
+            rotation, PANEL.rotation,
+            "TDeckDisplay has one fixed landscape frame; set_rotation is a \
+             programming error here"
+        );
+        if rotation != PANEL.rotation {
+            anyhow::bail!(
+                "TDeckDisplay is fixed at {:?}; refusing rotation to {:?}",
+                PANEL.rotation,
+                rotation
+            );
+        }
+        // Same frame: update the wrapper's bookkeeping through the same
+        // `set_orientation` API the Heltec uses. The policy path never reaches
+        // here on this board at all; this branch exists so the plumbing API is
+        // identical on both display types.
+        self.inner
+            .set_orientation(mipidsi_orientation(rotation))
+            .map_err(|e| anyhow::anyhow!("display set_orientation failed: {:?}", e))?;
+        self.frame_size = logical_size_for_rotation(rotation);
+        Ok(())
     }
 }
 
@@ -601,6 +677,9 @@ impl<'d> TDeckDisplay<'d> {
 pub struct HeltecDisplay<'d> {
     inner: TDeckDisplayInner<'d>,
     backlight: PinDriver<'d, Output>,
+    /// Active logical frame — starts at the profile's boot rotation and
+    /// changes only through [`Self::set_rotation`] at a navigation boundary.
+    frame_size: (u16, u16),
 }
 
 const _: () = assert!(
@@ -667,6 +746,7 @@ impl<'d> HeltecDisplay<'d> {
         Ok(Self {
             inner: display,
             backlight,
+            frame_size: BOOT_FRAME_SIZE,
         })
     }
 
@@ -730,14 +810,35 @@ impl<'d> HeltecDisplay<'d> {
     /// Flush a partial horizontal strip to the panel. Identical window
     /// arithmetic to [`TDeckDisplay::flush_line_range`] — both delegate to
     /// `flush_line`, the one place the `set_pixels` window is computed and
-    /// checked against `FRAME_SIZE`.
+    /// checked against the ACTIVE frame.
     pub fn flush_line_range(
         &mut self,
         line_y: u16,
         x_start: u16,
         pixels: impl ExactSizeIterator<Item = Rgb565>,
     ) -> anyhow::Result<()> {
-        flush_line(&mut self.inner, line_y, x_start, pixels)
+        flush_line(&mut self.inner, self.frame_size, line_y, x_start, pixels)
+    }
+
+    /// Switch the panel's MADCTL rotation and the active logical frame.
+    ///
+    /// This is the Heltec's runtime-rotation entry point (ADR-0018 D1/D5):
+    /// called at a navigation boundary with the incoming screen's frame, after
+    /// the outgoing screen is torn down and before the incoming one paints.
+    ///
+    /// It uses `mipidsi::Display::set_orientation`, which writes only MADCTL.
+    /// The three invariants are the same as
+    /// [`TDeckDisplay::set_rotation`]'s doc: `size()`/`orientation()` stay
+    /// stale, the flush path must remain `set_pixels`, and the offset
+    /// arithmetic is valid only because `display_offset == (0, 0)`. The
+    /// wrapper tracks the active frame itself, so the flush path never reads
+    /// the driver's stale box.
+    pub fn set_rotation(&mut self, rotation: PanelRotation) -> anyhow::Result<()> {
+        self.inner
+            .set_orientation(mipidsi_orientation(rotation))
+            .map_err(|e| anyhow::anyhow!("display set_orientation failed: {:?}", e))?;
+        self.frame_size = logical_size_for_rotation(rotation);
+        Ok(())
     }
 }
 

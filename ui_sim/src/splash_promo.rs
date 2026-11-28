@@ -38,8 +38,9 @@ slint::slint! {
     // for why a copy (not an import) is used here.
 
     export component SplashScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // `SpaceBackdrop` no longer carries a default `source` (production
