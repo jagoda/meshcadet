@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// settings_row.slint — one row of a settings/admin list, shared by every
+// device frame's settings composition.
+//
+// # Why this is its own file
+//
+// Same second-device argument `contact_row.slint` / `message_bubble.slint` /
+// `status_bar.slint` make in full: a PORTRAIT 240x320 touch-only frame is
+// being added beside the landscape 320x240 T-Deck Plus, and the two frames are
+// TRANSPOSES rather than scales. In the landscape T-Deck's 320px width a row
+// reads as "label ......... control" on ONE line; at 240px wide the same row
+// has to STACK (label above value/control) or the label and a stepper's
+// `−  30s  +` cluster fight for the same 240px. Rather than fork the row
+// markup, the STRUCTURE lives here once with an `stacked` switch, and each
+// orientation's screen picks the arrangement and the numbers. Every dimension
+// below defaults to today's verified T-Deck value, so a screen that overrides
+// nothing renders byte-for-byte as before.
+//
+// # What the admin menu actually had: four rows, one shape
+//
+// `admin_menu.rs` declared FOUR separate components — `StepperRow`,
+// `InfoRow`, `NavRow`, `ToggleRow` — for what is one row shape with four
+// trailing affordances. Side by side they are the same markup:
+//
+//   - the same `height: 40px` band over a `selected ? surface-raised :
+//     transparent` fill (the tappable two also brighten on hover);
+//   - the same 1px bottom separator;
+//   - the same label `Text` (14px, `Theme.text-primary`, `horizontal-stretch:
+//     1.0`) on the left;
+//   - a `HorizontalLayout` with the same 12px/12px insets and 8px spacing;
+//   - and then, on the right, exactly one of: a value `Text` (`InfoRow`), a
+//     `›` chevron (`NavRow`), the 44x24 pill switch (`ToggleRow`), or
+//     `− display +` (`StepperRow`).
+//
+// So this component is that one shape, with the trailing affordance selected
+// by `kind`. The four components' genuine differences are properties, never
+// branches: `hoverable` (only the tappable kinds highlight on hover — the
+// stepper and info rows deliberately do not), `value-font-size` (the battery
+// `InfoRow` overrides its value down to `Theme.size-meta` for the long
+// HIL-capture state vector — see `admin_menu.rs`'s comment on that row), and
+// the stepper's `min-value`/`max-value` bounds gates.
+//
+// # Inline vs stacked, and why it is a property here
+//
+// `stacked: false` (the default, and today's T-Deck look) keeps the single
+// `HorizontalLayout` line: label on the left, taking all the slack
+// (`horizontal-stretch: 1.0`), control right after it. `stacked: true` swaps
+// that for a `VerticalLayout` of [label][control row], with the control row
+// right-aligned under the label — the 240px-wide arrangement. Both branches
+// compose the SAME `SettingsControl` sub-component, so a row's affordance
+// (pill switch, stepper, chevron, value) is declared once and can never
+// diverge between the two arrangements.
+//
+// This is deliberately the one place where an arrangement lives INSIDE a
+// shared component rather than in the screen: a settings row's two
+// arrangements differ only in which side of a stack its two halves land on,
+// the halves themselves are identical, and the screen-level alternative would
+// be two near-identical 60-line row bodies per row kind. `ContactRow` /
+// `MessageBubble` / `StatusBar` keep arrangement in the screen because there
+// the *halves themselves* move (avatar/inline timestamps, gutters, slabs).
+import { Theme } from "theme.slint";
+
+// The trailing affordance. Declared once, used by BOTH arrangements below.
+component SettingsControl {
+    // "info" = plain value text; "nav" = chevron; "toggle" = pill switch;
+    // "stepper" = `− value +`.
+    in property <string> kind: "info";
+
+    // `info` / `stepper` display text (Rust-formatted — same "format on the
+    // Rust side, pass a plain string" convention as `screen_sleep_display`,
+    // `battery_display`, … see `admin_menu.rs`'s module doc).
+    in property <string> value;
+    // Raw value for the stepper's bound gating. The visible text is `value`.
+    in property <int>    int-value: 0;
+    in property <int>    min-value: 0;
+    in property <int>    max-value: 120;
+    in property <bool>   toggle-value: false;
+
+    // ── Info value text ────────────────────────────────────────────────────
+    in property <length> value-font-size: Theme.size-meta;
+    in property <color>  value-color: Theme.text-secondary;
+
+    // ── Nav chevron ────────────────────────────────────────────────────────
+    in property <string> nav-glyph: "›";
+    in property <length> nav-glyph-size: Theme.icon-sm;
+    in property <color>  nav-glyph-color: Theme.text-secondary;
+
+    // ── Toggle pill ────────────────────────────────────────────────────────
+    in property <length> toggle-width: 44px;
+    in property <length> toggle-height: 24px;
+    in property <length> toggle-knob-size: 18px;
+    in property <length> toggle-knob-inset: 3px;
+    in property <color>  toggle-on-fill: Theme.brand-signal;
+    in property <color>  toggle-off-fill: Theme.surface-alt;
+    in property <color>  toggle-knob-fill: Theme.text-primary;
+
+    // ── Stepper ────────────────────────────────────────────────────────────
+    in property <length> stepper-button-size: 28px;
+    in property <length> stepper-button-font-size: Theme.icon-sm;
+    in property <length> stepper-value-width: 54px;
+    in property <length> stepper-value-font-size: Theme.size-body-lg;
+    in property <color>  stepper-value-color: Theme.text-primary;
+    in property <color>  stepper-button-fill: Theme.surface-raised;
+    in property <color>  stepper-button-hover-fill: Theme.surface-alt;
+    in property <string> decrement-glyph: "−";
+    in property <string> increment-glyph: "+";
+    in property <color>  stepper-enabled-color: Theme.brand-signal;
+    in property <color>  stepper-disabled-color: Theme.text-muted;
+    callback decremented;
+    callback incremented;
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        if kind == "info" : Text {
+            text: value;
+            font-size: value-font-size;
+            color: value-color;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+
+        if kind == "nav" : Text {
+            text: nav-glyph;
+            font-size: nav-glyph-size;
+            color: nav-glyph-color;
+            vertical-alignment: center;
+        }
+
+        // Pill-shaped switch — the knob animates between the two ends (an
+        // `x` transition on existing state, never an infinite loop: this UI's
+        // animation language, same as `compose.rs`'s smooth transitions).
+        if kind == "toggle" : Rectangle {
+            width: toggle-width;
+            height: toggle-height;
+            border-radius: toggle-height * 0.5;
+            background: toggle-value ? toggle-on-fill : toggle-off-fill;
+            y: (parent.height - self.height) / 2;
+
+            Rectangle {
+                width: toggle-knob-size;
+                height: toggle-knob-size;
+                border-radius: toggle-knob-size * 0.5;
+                background: toggle-knob-fill;
+                y: toggle-knob-inset;
+                x: toggle-value ? parent.width - self.width - toggle-knob-inset : toggle-knob-inset;
+                animate x { duration: 120ms; }
+            }
+        }
+
+        if kind == "stepper" : HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                width: stepper-button-size;
+                height: stepper-button-size;
+                border-radius: stepper-button-size * 0.5;
+                background: dec_touch.has-hover ? stepper-button-hover-fill : stepper-button-fill;
+                Text {
+                    text: decrement-glyph;
+                    font-size: stepper-button-font-size;
+                    font-weight: 600;
+                    color: int-value <= min-value ? stepper-disabled-color : stepper-enabled-color;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                dec_touch := TouchArea {
+                    enabled: int-value > min-value;
+                    clicked => { root.decremented(); }
+                }
+            }
+
+            Text {
+                text: value;
+                font-size: stepper-value-font-size;
+                color: stepper-value-color;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: stepper-value-width;
+            }
+
+            Rectangle {
+                width: stepper-button-size;
+                height: stepper-button-size;
+                border-radius: stepper-button-size * 0.5;
+                background: inc_touch.has-hover ? stepper-button-hover-fill : stepper-button-fill;
+                Text {
+                    text: increment-glyph;
+                    font-size: stepper-button-font-size;
+                    font-weight: 600;
+                    color: int-value >= max-value ? stepper-disabled-color : stepper-enabled-color;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                inc_touch := TouchArea {
+                    enabled: int-value < max-value;
+                    clicked => { root.incremented(); }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsRow {
+    // ── Content ────────────────────────────────────────────────────────────
+    in property <string> label;
+    // "info" (label + value, not tappable) | "nav" (label + chevron,
+    // tappable) | "toggle" (label + pill switch, tappable) | "stepper"
+    // (label + `− value +`). Default is the plainest row — see this file's
+    // module doc for how the four used to be separate components.
+    in property <string> kind: "info";
+    in property <string> value;
+    in property <int>    int-value: 0;
+    in property <int>    min-value: 0;
+    in property <int>    max-value: 120;
+    in property <bool>   toggle-value: false;
+    // Trackball row highlight (see `admin_menu.rs`'s `selected_index`).
+    in property <bool>   selected: false;
+    // Whether the row brightens under hover. `true` on the tappable kinds
+    // (`nav`/`toggle`), `false` on `info`/`stepper` — which is exactly what
+    // the four pre-extraction components did, so neither behaviour is a
+    // regression of the other.
+    in property <bool>   hoverable: true;
+
+    // ── Arrangement ────────────────────────────────────────────────────────
+    // `false` (default) = one line, label left / control right = today's
+    // T-Deck landscape row. `true` = label on top, control row underneath
+    // right-aligned = the 240px-wide portrait row. See this file's module
+    // doc.
+    in property <bool>   stacked: false;
+
+    // ── Geometry — T-Deck landscape (320x240) defaults ─────────────────────
+    in property <length> row-height: 40px;
+    in property <length> row-padding-left: 12px;
+    in property <length> row-padding-right: 12px;
+    in property <length> spacing: 8px;
+    in property <length> separator-height: 1px;
+    // Only used by the stacked arrangement (the inline one is vertically
+    // centred inside `row-height` by the layout's own alignment).
+    in property <length> stacked-padding-top: 4px;
+    in property <length> stacked-padding-bottom: 4px;
+    in property <length> stacked-gap: 2px;
+
+    // ── Type scale — T-Deck defaults, all `Theme` tokens (see
+    // `theme.slint`'s PIXEL_SIZES sync invariant: a portrait frame must pick
+    // another *registered* size, never an unregistered literal) ────────────
+    in property <length> label-font-size: Theme.size-body-lg;
+    in property <int>    label-font-weight: 400;
+
+    // ── Palette roles ──────────────────────────────────────────────────────
+    in property <color>  rest-fill: transparent;
+    in property <color>  hover-fill: Theme.surface-raised;
+    in property <color>  selected-fill: Theme.surface-raised;
+    in property <color>  label-color: Theme.text-primary;
+    in property <color>  separator-color: Theme.surface-raised;
+
+    callback tapped;
+    callback decremented;
+    callback incremented;
+
+    height: row-height;
+
+    Rectangle {
+        // Honour order: selected > hover > rest, same as every other row in
+        // this UI (see `contact_row.slint`).
+        background: selected ? selected-fill : ((hoverable && row_touch.has-hover) ? hover-fill : rest-fill);
+
+        // Bottom separator
+        Rectangle {
+            y: parent.height - separator-height;
+            height: separator-height;
+            width: parent.width;
+            background: separator-color;
+        }
+
+        // Whole-row hit target for the tappable kinds. Declared BEFORE the
+        // content layouts, i.e. underneath them: the stepper's `−`/`+`
+        // buttons are their own `TouchArea`s inside the control cluster and
+        // must win the hit test, while a nav/toggle row's labels and pills
+        // are not touch targets at all, so their taps fall through to this.
+        row_touch := TouchArea {
+            clicked => { root.tapped(); }
+        }
+
+        // ── Inline arrangement (today's T-Deck look) ───────────────────────
+        if !stacked : HorizontalLayout {
+            padding-left: root.row-padding-left;
+            padding-right: root.row-padding-right;
+            spacing: root.spacing;
+
+            Text {
+                text: label;
+                font-size: label-font-size;
+                font-weight: label-font-weight;
+                color: label-color;
+                vertical-alignment: center;
+                horizontal-stretch: 1.0;
+            }
+
+            SettingsControl {
+                kind: root.kind;
+                value: root.value;
+                int-value: root.int-value;
+                min-value: root.min-value;
+                max-value: root.max-value;
+                toggle-value: root.toggle-value;
+                decremented => { root.decremented(); }
+                incremented => { root.incremented(); }
+            }
+        }
+
+        // ── Stacked arrangement (portrait: 240px wide) ─────────────────────
+        // Label on its own line, then the same control cluster right-aligned
+        // beneath it, so a stepper's `−  300s  +` never competes with the
+        // label for horizontal space.
+        if stacked : VerticalLayout {
+            padding-left: root.row-padding-left;
+            padding-right: root.row-padding-right;
+            padding-top: root.stacked-padding-top;
+            padding-bottom: root.stacked-padding-bottom;
+            spacing: root.stacked-gap;
+
+            Text {
+                text: label;
+                font-size: label-font-size;
+                font-weight: label-font-weight;
+                color: label-color;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                SettingsControl {
+                    kind: root.kind;
+                    value: root.value;
+                    int-value: root.int-value;
+                    min-value: root.min-value;
+                    max-value: root.max-value;
+                    toggle-value: root.toggle-value;
+                    decremented => { root.decremented(); }
+                    incremented => { root.incremented(); }
+                }
+            }
+        }
+    }
+}

@@ -54,9 +54,12 @@
 //!   settled-value write is what triggers the `animate` transition. Nothing
 //!   else ever touches `reveal_opacity`, so live `digits_entered` updates
 //!   (dot fills) never re-fire it.
-//! - **NumPadButton hover:** the existing `has-hover` background swap now
+//! - **Keypad key hover:** the existing `has-hover` background swap now
 //!   gets a short `animate` (100ms ease-out), matching the hover-feedback
 //!   convention already applied to `contact_list.rs`/`message_view.rs` rows.
+//!   (Both this file and `lock.rs` used to carry their own copy of that
+//!   key component; it now lives in `ui/keypad.slint` — see this screen's
+//!   numpad comment below.)
 //!
 //! # Outer-space theme (per-screen spec row 6: "Crescent moon +
 //! lock motif; Cadet peeking")
@@ -89,48 +92,9 @@
 
 slint::slint! {
     import { Theme } from "../theme.slint";
-    import { CrescentMoon, CadetPeeking, SpaceBackdrop } from "../motifs.slint";
-
-    component PinDot {
-        in property <bool> filled;
-        width: 18px;
-        height: 18px;
-        Rectangle {
-            border-radius: 9px;
-            background: filled ? Theme.brand-signal : Theme.surface-raised;
-            width: 18px;
-            height: 18px;
-        }
-    }
-
-    component NumPadButton {
-        in property <string> label;
-        in property <bool>   enabled: true;
-        callback clicked;
-
-        // 36px keys keep the 4-row pad within the 320x240 panel. With a 44px
-        // key the pad's laid-out height (title 36 + dots 28 + numpad 200 = 264)
-        // exceeded the 240px window and the bottom row (⌫ 0 ✓) was clipped
-        // off-screen.  See the height budget on PinEntryScreenUi below.
-        height: 36px;
-        Rectangle {
-            background: btn_touch.has-hover ? Theme.select : Theme.surface;
-            animate background { duration: 100ms; easing: ease-out; }
-            border-radius: 8px;
-            Text {
-                text: label;
-                font-size: Theme.icon-lg; // 20px
-                font-weight: 600;
-                color: enabled ? Theme.text-primary : Theme.text-muted;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            btn_touch := TouchArea {
-                enabled: enabled;
-                clicked => { root.clicked(); }
-            }
-        }
-    }
+    import { Keypad } from "../keypad.slint";
+    import { PinDots } from "../pin_dots.slint";
+    import { CrescentMoon, SpaceBackdrop } from "../motifs.slint";
 
     export component PinEntryScreenUi inherits Window {
         width: 320px;
@@ -223,54 +187,29 @@ slint::slint! {
             }
 
             // ── Dot row ─────────────────────────────────────────────────────
-            Rectangle {
-                height: 28px;
-                background: Theme.bg-space;
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 16px;
-                    padding-top: 5px;
-                    PinDot { filled: digits_entered >= 1; }
-                    PinDot { filled: digits_entered >= 2; }
-                    PinDot { filled: digits_entered >= 3; }
-                    PinDot { filled: digits_entered >= 4; }
-                }
-                // Cadet peeking motif (see module doc's "Outer-space theme"
-                // section) — declared after the dot layout so it paints on
-                // top; parked at the row's right edge, clear of the centered
-                // dots (roughly x=100..220 of 320).
-                CadetPeeking {
-                    width: 24px;
-                    height: 24px;
-                    x: parent.width - self.width - 6px;
-                    y: parent.height - self.height;
-                }
+            // Shared `PinDots` (`ui/pin_dots.slint`) — the same four-dot
+            // progress row `lock.rs` renders (this screen has no lockout, so
+            // it never sets `reject`). Every dimension it needs defaults to
+            // what was hard-coded here.
+            PinDots {
+                count: digits_entered;
             }
 
             // ── Numpad ──────────────────────────────────────────────────────
-            GridLayout {
-                spacing: 4px;
-                padding: 5px;
-
-                NumPadButton { col: 0; row: 0; label: "1"; clicked => { root.digit_pressed(1); } }
-                NumPadButton { col: 1; row: 0; label: "2"; clicked => { root.digit_pressed(2); } }
-                NumPadButton { col: 2; row: 0; label: "3"; clicked => { root.digit_pressed(3); } }
-
-                NumPadButton { col: 0; row: 1; label: "4"; clicked => { root.digit_pressed(4); } }
-                NumPadButton { col: 1; row: 1; label: "5"; clicked => { root.digit_pressed(5); } }
-                NumPadButton { col: 2; row: 1; label: "6"; clicked => { root.digit_pressed(6); } }
-
-                NumPadButton { col: 0; row: 2; label: "7"; clicked => { root.digit_pressed(7); } }
-                NumPadButton { col: 1; row: 2; label: "8"; clicked => { root.digit_pressed(8); } }
-                NumPadButton { col: 2; row: 2; label: "9"; clicked => { root.digit_pressed(9); } }
-
-                NumPadButton { col: 0; row: 3; label: "⌫"; clicked => { root.backspace_pressed(); } }
-                NumPadButton { col: 1; row: 3; label: "0"; clicked => { root.digit_pressed(0); } }
-                NumPadButton {
-                    col: 2; row: 3; label: "✓";
-                    enabled: digits_entered == 4;
-                    clicked => { root.confirm_pressed(); }
-                }
+            // Shared `Keypad` (`ui/keypad.slint`) — the SAME 3x4 numeric pad
+            // `lock.rs` renders, extracted so a portrait frame can compose it
+            // with different key geometry instead of forking this markup.
+            // Every value it needs defaults to what was hard-coded here, so
+            // this screen renders byte-identically; the height-budget
+            // rationale that used to live on the `NumPadButton` component
+            // above now lives in that file's module doc. The confirm key's
+            // "all four digits entered" gating stays here — it is this
+            // screen's PIN state, not pad structure.
+            Keypad {
+                confirm-enabled: digits_entered == 4;
+                digit_pressed(d) => { root.digit_pressed(d); }
+                backspace_pressed => { root.backspace_pressed(); }
+                confirm_pressed => { root.confirm_pressed(); }
             }
         }
     }

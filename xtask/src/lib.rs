@@ -126,7 +126,9 @@ pub mod wire_vectors;
 
 /// Repo-relative directory holding the shared Slint component layer
 /// (`theme.slint`, `motifs.slint`, `signal_meter.slint`,
-/// `battery_indicator.slint`, `contact_row.slint`, `message_bubble.slint`).
+/// `battery_indicator.slint`, `contact_row.slint`, `message_bubble.slint`,
+/// `status_bar.slint`, `settings_row.slint`, `keypad.slint`,
+/// `pin_dots.slint`).
 /// Scanned by [`check`] in addition to `firmware/src/ui/screens`.
 ///
 /// Deliberately a direct child of `firmware/src/ui/` (NOT `ui/screens/`): that
