@@ -40,6 +40,13 @@ use ui_sim::message_view_portrait_promo::{
     framebuffer_to_rgb_image, MessageViewPortraitPromoFrame, PromoMessage,
 };
 use ui_sim::pin_entry_portrait_promo::PinEntryPortraitPromoFrame;
+use ui_sim::splash_portrait_promo::SplashPortraitPromoFrame;
+use ui_sim::unprovisioned_portrait_promo::UnprovisionedPortraitPromoFrame;
+
+/// Device public key shown on the unprovisioned capture — 64 hex characters,
+/// the real `set_pubkey_hex` payload shape, so the reviewed frame shows the
+/// wrapped key in full rather than a shortened placeholder.
+const PROMO_PUBKEY_HEX: &str = "3f9a2c7d81b4e60a5d3c9f27b8e14a6c0d5f9b3e7a2c8d14f60b9e3a5c7d2f81";
 
 /// Every screen this binary can render, in help-message order.
 const SCREENS: &[&str] = &[
@@ -48,6 +55,8 @@ const SCREENS: &[&str] = &[
     "gps_status",
     "pin_entry",
     "lock",
+    "splash",
+    "unprovisioned",
 ];
 
 fn main() {
@@ -215,6 +224,45 @@ fn main() {
                 ),
                 ui_sim::admin_menu_portrait_promo::WIDTH,
                 ui_sim::admin_menu_portrait_promo::HEIGHT,
+            )
+        }
+        "splash" => {
+            let frame = SplashPortraitPromoFrame::new();
+            // Deliberately LONGER than any real payload the boot path can
+            // pass `set_version`: dev builds pass a bare short SHA
+            // (`21c8b09`) and a release passes `MESHCADET_RELEASE_VERSION`
+            // (e.g. `0.9.0`). Showing a worst case here makes the reviewed
+            // frame the tightest the version line can be. Rendered as the
+            // "static-complete" first frame — see the rig's doc.
+            frame.set_version("v1.2.3 (a1b2c3d)");
+            // Settle the 450ms mascot bob-in and the 200ms entry fade.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::splash_portrait_promo::WIDTH,
+                    ui_sim::splash_portrait_promo::HEIGHT,
+                ),
+                ui_sim::splash_portrait_promo::WIDTH,
+                ui_sim::splash_portrait_promo::HEIGHT,
+            )
+        }
+        "unprovisioned" => {
+            let frame = UnprovisionedPortraitPromoFrame::new();
+            frame.set_pubkey_hex(PROMO_PUBKEY_HEX);
+            // Settle the 1200ms glow-in, the 450ms bob and the 200ms fade —
+            // the capture must show the settled composition.
+            std::thread::sleep(std::time::Duration::from_millis(1300));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::unprovisioned_portrait_promo::WIDTH,
+                    ui_sim::unprovisioned_portrait_promo::HEIGHT,
+                ),
+                ui_sim::unprovisioned_portrait_promo::WIDTH,
+                ui_sim::unprovisioned_portrait_promo::HEIGHT,
             )
         }
         other => {

@@ -51,6 +51,15 @@ mod tests {
     const MIN_MS: u64 = 1600;
     const MAX_MS: u64 = 2400;
 
+    // Portrait (Heltec 240x320) twins of the two constants above — mirrors of
+    // `UiRuntime`'s `#[cfg(feature = "board-heltec-v4")]` values. This crate
+    // has no board feature, so both envelopes are pinned here; see
+    // `screens::splash_portrait`'s "Re-timing" section for why the portrait
+    // pair is larger (a 1300 ms ripple cycle, then the same 450 ms settled
+    // hold the landscape pair keeps after its 1150 ms cycle).
+    const PORTRAIT_MIN_MS: u64 = 1750;
+    const PORTRAIT_MAX_MS: u64 = 2500;
+
     #[test]
     fn animation_not_started_never_dismisses_below_max() {
         assert!(!splash_should_dismiss(0, None, MIN_MS, MAX_MS));
@@ -131,6 +140,9 @@ mod tests {
     fn min_and_max_stay_within_the_acceptance_envelope() {
         // Animation timeline total, from `screens::splash`'s module doc.
         const SPLASH_ANIMATION_TOTAL_MS: u64 = 1150;
+        // Portrait twin, from `screens::splash_portrait`'s "Re-timing" table
+        // (ring 1 1000 ms, ring 2 +300 ms delay / 1000 ms).
+        const PORTRAIT_SPLASH_ANIMATION_TOTAL_MS: u64 = 1300;
         assert!(
             MIN_MS >= SPLASH_ANIMATION_TOTAL_MS,
             "SPLASH_MIN_MS must stay >= the one-shot animation's total \
@@ -143,6 +155,31 @@ mod tests {
         assert!(
             MAX_MS <= 2500,
             "SPLASH_MAX_MS must stay within the ~2-2.5 s acceptance budget",
+        );
+        assert!(
+            PORTRAIT_MIN_MS >= PORTRAIT_SPLASH_ANIMATION_TOTAL_MS,
+            "the portrait SPLASH_MIN_MS must stay >= the portrait ripple's total \
+             duration or the splash can dismiss mid-animation",
+        );
+        assert!(
+            PORTRAIT_MIN_MS < PORTRAIT_MAX_MS,
+            "the portrait defensive cap must sit above the portrait floor"
+        );
+        assert!(
+            PORTRAIT_MAX_MS <= 2500,
+            "the portrait SPLASH_MAX_MS must stay within the ~2-2.5 s \
+             acceptance budget",
+        );
+        // The portrait composition re-times the ring rather than re-scaling
+        // it (the frame-relative expansion rate is what is held constant), so
+        // its cycle is longer than the landscape one. Pin that direction: a
+        // future edit that "fixes" the portrait pair back onto the landscape
+        // numbers without re-checking the ring duration would otherwise pass
+        // the three assertions above.
+        assert!(
+            PORTRAIT_SPLASH_ANIMATION_TOTAL_MS > SPLASH_ANIMATION_TOTAL_MS,
+            "the portrait ripple cycle is deliberately longer than the \
+             landscape one (see screens::splash_portrait's Re-timing section)",
         );
     }
 }

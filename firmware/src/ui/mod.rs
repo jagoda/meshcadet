@@ -1297,7 +1297,18 @@ impl<'d> UiRuntime<'d> {
     /// `SPLASH_MAX_MS` cap below still uses) — those two clocks are now the
     /// same instant only when `mark_app_ready()` happens to fire by the
     /// splash's very first tick.
+    ///
+    /// PORTRAIT (Heltec): 1750 ms. The portrait composition's ripple cycle is
+    /// 1300 ms, not the landscape 1150 ms — the ring duration stretches
+    /// 850 -> 1000 ms so its frame-relative expansion rate matches the
+    /// landscape's (see `screens::splash_portrait`'s "Re-timing" section) —
+    /// and this floor keeps the SAME 450 ms settled hold after the last ring
+    /// finishes (1750 - 1300). Measured from the same animation clock as the
+    /// landscape value.
+    #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_MIN_MS: u64 = 1600;
+    #[cfg(feature = "board-heltec-v4")]
+    const SPLASH_MIN_MS: u64 = 1750;
     /// Hard cap on splash duration, independent of `mark_app_ready()`,
     /// measured from the splash's first `step()` tick (`splash_started_ms`).
     /// Defensive: if boot never reaches `mark_app_ready()` at all (so the
@@ -1310,7 +1321,18 @@ impl<'d> UiRuntime<'d> {
     /// between the two as before the change) so the defensive cap still sits
     /// comfortably above the new floor while the worst case stays inside the
     /// "~2-2.5 s max" acceptance budget.
+    ///
+    /// PORTRAIT (Heltec): 2500 ms, moved with the portrait floor above — a
+    /// 750 ms cap-above-floor margin (the landscape pair's is 800 ms), still
+    /// the documented "~2-2.5 s max" envelope's ceiling. The cap can only
+    /// ever cut the settled hold short for a boot that marks the app ready
+    /// within 1200 ms (2500 - 1300); past that point it may also truncate the
+    /// ripple, exactly as the landscape pair's 2400 - 1150 = 1250 ms window
+    /// does.
+    #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_MAX_MS: u64 = 2400;
+    #[cfg(feature = "board-heltec-v4")]
+    const SPLASH_MAX_MS: u64 = 2500;
 
     /// Wall-clock duration of the splash ripple's ONE FIRST animation cycle —
     /// ring 2 (the later-staggered of the two) finishes its first pass at
@@ -1328,8 +1350,13 @@ impl<'d> UiRuntime<'d> {
     /// reasoning as `SPLASH_MIN_MS`/`SPLASH_MAX_MS` above: that test exercises
     /// the pure `splash_should_dismiss` function without a concrete
     /// `UiRuntime<'d>` in scope. Keep both in sync with the `.slint` markup's
-    /// `850ms` / `300ms delay` / `850ms` ring timings if either ever changes.
+    /// ring timings if either ever changes (landscape `screens::splash`:
+    /// 850 ms / 300 ms delay / 850 ms; portrait
+    /// `screens::splash_portrait`: 1000 ms / 300 ms delay / 1000 ms).
+    #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_RIPPLE_TOTAL_MS: u64 = 1150;
+    #[cfg(feature = "board-heltec-v4")]
+    const SPLASH_RIPPLE_TOTAL_MS: u64 = 1300;
 
     /// Sleep granularity of `run_splash_ripple`'s dedicated render loop.
     /// ~60 fps — comfortably finer than the eye can distinguish from

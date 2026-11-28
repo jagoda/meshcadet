@@ -18,6 +18,16 @@
 //! abstraction was replaced outright by `ActiveScreen` and is not reinstated
 //! here.
 
+// The unprovisioned screen has one compiled arrangement per board, same
+// pattern as the contact list below: the portrait composition draws the
+// shared full-window backdrop + motifs instead of the landscape 320px header
+// strip/corner offsets, and only the selected module is handed to `slint!{}`
+// (ADR-0018 D1/D2). Both export `UnprovisionedScreen` /
+// `UnprovisionedScreenUi`.
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod unprovisioned;
+#[cfg(feature = "board-heltec-v4")]
+#[path = "unprovisioned_portrait.rs"]
 pub mod unprovisioned;
 // The contact list has one compiled arrangement per board. Both modules export
 // the SAME wrapper/component name (`ContactListScreen` /
@@ -79,6 +89,17 @@ pub mod gps_status;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "gps_status_portrait.rs"]
 pub mod gps_status;
+// Splash is the other board-split screen: the landscape composition is built
+// around a 320x240 backdrop, a 320x72 `PlanetHorizon` at a fixed `y: 198px`,
+// and a 320-wide logo/choreography; the portrait one has its own 240x72
+// horizon asset and a re-timed ripple (see the two modules' docs). Only the
+// selected module's markup is handed to `slint!{}` (ADR-0018 D1/D2), so the
+// T-Deck binary never contains the portrait arrangement. Both export
+// `SplashScreen` / `SplashScreenUi`.
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod splash;
+#[cfg(feature = "board-heltec-v4")]
+#[path = "splash_portrait.rs"]
 pub mod splash;
 #[cfg(not(feature = "board-heltec-v4"))]
 pub mod lock;
