@@ -214,9 +214,9 @@ const LOCK_IMPORT_WITHOUT_BACKDROP: Substitution = Substitution {
     why: "lock_screen omits the SpaceBackdrop layer by design (proven by \
           list_pane_backdrop/splash_lineart); see its module doc",
     firmware: &[
-        "import { CrescentMoon, CadetPeeking, SpaceBackdrop } from \"../../firmware/src/ui/motifs.slint\";",
+        "import { CrescentMoon, SpaceBackdrop } from \"../../firmware/src/ui/motifs.slint\";",
     ],
-    rig: &["import { CrescentMoon, CadetPeeking } from \"../../firmware/src/ui/motifs.slint\";"],
+    rig: &["import { CrescentMoon } from \"../../firmware/src/ui/motifs.slint\";"],
 };
 
 const LOCK_BACKDROP_OMITTED: Substitution = Substitution {

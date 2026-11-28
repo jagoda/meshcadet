@@ -123,15 +123,19 @@ OSS-appropriate sample data (space-mission callsigns, no PII, no internal
 vernacular), not a narrow proof. Same real `theme.slint`/`motifs.slint`
 relative-path imports as every rig above.
 
-One deliberate refinement of "verbatim": `contact_list_promo` and
-`message_view_promo` do not re-declare their row/bubble markup at all. They
-`import` the SHARED components from `firmware/src/ui/contact_row.slint` and
-`firmware/src/ui/message_bubble.slint` — the same files the real screens
-import. That is strictly stronger than a copy: the rig and the firmware
-screen cannot disagree about row/bubble structure, and
-`xtask`'s `verify-screen-markup-drift` guard keeps comparing everything the
-screen still declares inline (tab bar, header, list, bottom bar) under its
-documented firmware→rig import-path rewrite.
+One deliberate refinement of "verbatim": the rigs do not re-declare any
+markup that has been extracted into the shared component layer. They `import`,
+from the same `firmware/src/ui/*.slint` files the real screens import:
+`contact_row.slint` / `message_bubble.slint` (rows and bubbles),
+`status_bar.slint` (the header band and its signal/battery cluster — the
+`contact_list_promo` tab bar keeps its own band and composes only
+`StatusIndicators`), and `keypad.slint` (the lock screen's numeric pad) and `pin_dots.slint` (its
+four-dot PIN progress row). That
+is strictly stronger than a copy: the rig and the firmware screen cannot
+disagree about that structure, and `xtask`'s `verify-screen-markup-drift`
+guard keeps comparing everything the screen still declares inline (tab bar,
+header, list, bottom bar, settings rows) under its documented firmware→rig
+import-path rewrite.
 
 ```sh
 cargo run -p ui_sim --bin contact_list_promo_render  # site/assets/screenshot-contacts.png

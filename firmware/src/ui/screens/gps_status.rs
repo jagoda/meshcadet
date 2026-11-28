@@ -106,9 +106,8 @@
 
 slint::slint! {
     import { Theme } from "../theme.slint";
+    import { StatusBar } from "../status_bar.slint";
     import { RingedPlanetCorner, Comet, SpaceBackdrop } from "../motifs.slint";
-    import { SignalMeter } from "../signal_meter.slint";
-    import { BatteryIndicator } from "../battery_indicator.slint";
 
     component StatusRow {
         in property <string> label;
@@ -242,14 +241,15 @@ slint::slint! {
         in property <string> time_sync_label_text: "Time sync";
         // Repeater signal-meter reading (ADR-0010): 0 = direct-only,
         // 1..=5 = bars. Pushed by `GpsStatusScreen::set_signal_level`
-        // (`UiRuntime::set_signal_level` in `ui/mod.rs`); see
-        // `SignalMeter`'s embedding below.
+        // (`UiRuntime::set_signal_level` in `ui/mod.rs`); feeds the shared
+        // `StatusBar` header's `StatusIndicators` cluster below.
         in property <int> signal_level: 0;
         // Coarse battery-level bucket (`meshcadet-battery-soc-filtering` /
         // `meshcadet-battery-glanceable-indicator`): 0 = Unknown, 1 =
         // Charging, 2..=4 = Low/Partial/Full. Pushed by
         // `GpsStatusScreen::set_battery_level` (`UiRuntime::set_battery_level`
-        // in `ui/mod.rs`); see `BatteryIndicator`'s embedding below.
+        // in `ui/mod.rs`); feeds the same `StatusBar` header's
+        // `StatusIndicators` cluster below.
         in property <int> battery_level: 0;
         // Shared full-window starfield texture, set once by Rust right after
         // construction (`ui::backdrop_asset::shared_backdrop_image()`) — see
@@ -275,121 +275,34 @@ slint::slint! {
             opacity: reveal_opacity;
 
             // ── Header bar ──────────────────────────────────────────────────
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-                HorizontalLayout {
-                    // Equalized 4px/8px -> 6px/6px (header-icon-edge-
-                    // alignment mission) — see `message_view.rs`'s header
-                    // for the shared-inset convention this mirrors.
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-
-                    Rectangle {
-                        width: 44px; height: 36px;
-                        Text {
-                            text: "‹";
-                            font-size: Theme.size-display; // 22px
-                            color: Theme.brand-signal;
-                            // Flush left (was `center`) so the glyph sits at
-                            // the slab's own left edge — the header's true
-                            // outer edge once `padding-left` above is
-                            // applied — instead of ~22px in from it.
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                        }
-                        TouchArea { clicked => { root.back_pressed(); } }
-                    }
-
-                    // Split into two Text elements (mono-glyph-legibility
-                    // mission) so the 📍 glyph can carry its own color
-                    // (`Theme.ok` — green, this mission's "location" choice)
-                    // WITHOUT recoloring "GPS Status", which stays
-                    // `Theme.text-primary` to match every other screen's
-                    // header-title convention. A single merged Text/color
-                    // pair (the previous shape) would have made the whole
-                    // title green instead of just the icon — Slint has no
-                    // per-run color, so this is the only way to color one
-                    // glyph inside what used to be one string. `alignment:
-                    // center` + `horizontal-stretch: 1.0` on the wrapping
-                    // layout reproduce the prior Text's own centering.
-                    HorizontalLayout {
-                        horizontal-stretch: 1.0;
-                        alignment: center;
-                        spacing: 4px;
-
-                        Text {
-                            text: "📍";
-                            // BUG FIX:
-                            // was 15px. 15 is a valid PIXEL_SIZES entry but is
-                            // NOT in `EMOJI_SIZES` (`gen_emoji_font.c`), so the
-                            // 📍 glyph rasterised as an empty (blank) bitmap at
-                            // this size — the exact "silent blank icon" failure
-                            // mode this file's own SYNC INVARIANT comments
-                            // document, caught by the host glyph-coverage
-                            // harness (`xtask`). `Theme.size-body-lg` (14px) IS
-                            // in EMOJI_SIZES and matches the header-title
-                            // convention used elsewhere (e.g. message_view.rs's
-                            // contact-name header, also 14px).
-                            font-size: Theme.size-body-lg;
-                            font-weight: 600;
-                            color: Theme.ok;
-                            vertical-alignment: center;
-                        }
-
-                        Text {
-                            text: "GPS Status";
-                            font-size: Theme.size-body-lg;
-                            font-weight: 600;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    // Balance the back button's width so the title stays
-                    // centered — same 44px spacer as before. The
-                    // `SignalMeter` (ADR-0010) nests INSIDE it, right-aligned
-                    // with a small margin, rather than adding a new flow
-                    // sibling: nesting keeps the spacer's own reserved width
-                    // (and so the title's centering) byte-identical, and this
-                    // is the one operational-screen header with an otherwise
-                    // completely empty top-right corner — no existing motif
-                    // or touch target to avoid here (unlike message_view.rs's
-                    // header, which already carries a static `Comet` in this
-                    // same zone). `BatteryIndicator`
-                    // (`meshcadet-battery-glanceable-indicator`) nests
-                    // immediately to the SignalMeter's LEFT, inside the same
-                    // 44px spacer — this screen's top-right corner has 44px
-                    // of reserved width and the meter+nub only needs ~24px of
-                    // it, so both widgets fit with no spacer resize needed
-                    // (unlike `message_view.rs`, whose spacer this same
-                    // change DOES widen — see that screen's own comment for
-                    // why).
-                    Rectangle {
-                        width: 44px; height: 36px;
-                        // Flush right (was a 4px baked-in margin) — the
-                        // uniform 6px edge inset now comes solely from the
-                        // header's own `padding-right` above, matching every
-                        // other in-scope screen's convention (header-icon-
-                        // edge-alignment mission).
-                        SignalMeter {
-                            signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
-                            // Left of the SignalMeter (16px) with a 3px gap.
-                            x: parent.width - 16px - 3px - 14px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment rationale that used
+            // to live in comments here now lives in that component's module
+            // doc. The two numbers that are NOT the component's defaults are
+            // the ones this screen genuinely differs on: `battery-leading`
+            // (this header was written before the battery indicator existed
+            // and puts the METER flush right with the battery to its left)
+            // and the 3px gap inside that pair.
+            StatusBar {
+                title: "GPS Status";
+                // Split title: a green 📍 plus text — Slint has no per-run
+                // color, so the glyph is its own element. `Theme.ok` is this
+                // mission's "location" color (see module doc). `📍` at
+                // `Theme.size-body-lg` is both an EMOJI_SIZES entry and the
+                // header-title convention — never the old 15px, which
+                // rasterised as a blank glyph.
+                title-icon: "📍";
+                title-icon-color: Theme.ok;
+                back-width: 44px;
+                trailing-width: 44px;
+                battery-leading: true;
+                indicator-gap: 3px;
+                signal-level: root.signal_level;
+                battery-level: root.battery_level;
+                back_pressed => { root.back_pressed(); }
             }
 
             // ── Status rows (read-only — no controls) ────────────────────────

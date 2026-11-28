@@ -295,9 +295,10 @@ all three in sync.
   `assets/screenshot-{splash,contacts,groups,messages,compose}.png` are a
   different kind of generated asset: 320x240 host-sim renders of the REAL
   production screens (`firmware/src/ui/screens/{splash,contact_list,
-  message_view,compose}.rs`'s markup, mounted verbatim — the contact-list rows
-  and message bubbles come from the shared `firmware/src/ui/contact_row.slint`
-  / `message_bubble.slint` components, the same files the real screens import),
+  message_view,compose}.rs`'s markup, mounted verbatim — the contact-list rows,
+  message bubbles and header bands come from the shared
+  `firmware/src/ui/{contact_row,message_bubble,status_bar}.slint` components,
+  the same files the real screens import),
   seeded with
   tasteful sample data, produced by `ui_sim`'s render rigs — `splash_promo`,
   `contact_list_promo` (rendered twice, via `contact_list_promo_render` for

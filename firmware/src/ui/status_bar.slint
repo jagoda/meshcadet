@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// status_bar.slint — the top-of-screen band and its right-hand status
+// cluster, shared by every *titled* screen's composition.
+//
+// # Why this is its own file
+//
+// Same second-device argument `contact_row.slint` / `message_bubble.slint`
+// make in full: a PORTRAIT 240x320 touch-only frame is being added beside the
+// landscape 320x240 T-Deck Plus, and the two frames are TRANSPOSES rather than
+// scales. The band's STRUCTURE therefore lives here, once, and each
+// orientation's screen decides the NUMBERS. Every dimension below defaults to
+// today's verified T-Deck value, so a screen that overrides nothing renders
+// byte-for-byte as before.
+//
+// # What the four (five) screens actually share — and what they don't
+//
+// Read the sources (`contact_list.rs`, `message_view.rs`, `compose.rs`,
+// `admin_menu.rs`, `gps_status.rs`) and the answer is two separate things:
+//
+//   1. **The right-hand status cluster** — `SignalMeter` + `BatteryIndicator`
+//      in one small box, vertically centred in the 36px band. FIVE screens
+//      carry it and every one of them had its own hand-copied pair of
+//      `Rectangle`/`x:`/`y:` expressions. That is [`StatusIndicators`]:
+//      including `contact_list.rs`, whose band is a TAB BAR rather than a
+//      title bar (see below), which is why the cluster is its own exported
+//      component rather than markup private to [`StatusBar`].
+//   2. **The band itself** — a 36px `Theme.surface` strip holding a leading
+//      back-chevron slot, a centred (or left-reading) title, and a trailing
+//      slot that both reserves width to balance the back button and hosts the
+//      cluster inside it. FOUR screens use that shape: `message_view.rs`,
+//      `compose.rs`, `admin_menu.rs`, `gps_status.rs`.
+//
+// `contact_list.rs` deliberately does NOT use [`StatusBar`]: its band is two
+// stretched tab touch targets with unread badges, active-tab underlines, a
+// gear button and a `Starfield` strip behind them, with no title and no
+// leading slab. Forcing that through the same component would need
+// `show-title`/`children`/`show-starfield` flags that no other screen uses —
+// i.e. inventing a structure the screens don't have — so it keeps its own
+// band and composes only [`StatusIndicators`]. That is the one place this
+// extraction stops short, and it is deliberate.
+//
+// # The genuine per-screen differences, kept as properties (not branches)
+//
+// The four titled bands differ in real, load-bearing ways; each is a property
+// whose default is the value the reference screens use:
+//
+//   - **Leading slab width** — 44px on `compose`/`admin_menu`/`gps_status`,
+//     64px on `message_view` (widened in lockstep with its balancing trailing
+//     spacer so the centred title stays centred). `back-width`.
+//   - **Trailing slab width** — matches the leading slab on every screen,
+//     because its job is to balance it: 44px / 64px. `trailing-width`.
+//   - **Title alignment** — centred on `message_view`/`admin_menu`/
+//     `gps_status`, left-reading on `compose` ("To: <name>" is a label+value
+//     line, not a page title — see that screen's own header doc).
+//     `title-centered`.
+//   - **Title size** — 14px (`Theme.size-body-lg`) on `message_view`/
+//     `gps_status`, 15px (`Theme.size-subtitle`) on `admin_menu`/
+//     `compose`. `title-font-size`.
+//   - **An optional coloured leading glyph** — `gps_status` splits its title
+//     into a green 📍 plus text (`Slint has no per-run color`, see that
+//     screen's comment). `title-icon` / `title-icon-color`, empty by default.
+//   - **Indicator order, gap and edge inset** — `message_view`/`compose`/
+//     `contact_list` put the battery flush right with the meter to its left
+//     and a 2px gap; `gps_status` puts the METER flush right with the battery
+//     to its left and a 3px gap (it was written first and never normalised).
+//     `battery-leading` / `indicator-gap` / `indicator-edge-inset` keep all
+//     three byte-identical instead of "fixing" any of them — this is a
+//     refactor, not a redesign.
+//   - **A corner motif** — `admin_menu` paints `RingedPlanetCorner` in its
+//     otherwise-empty trailing corner, behind the balance spacer. Selected by
+//     the same `string`-selector idiom `gps_status.rs`'s own `StatusRow` uses
+//     for its `icon-kind` property: `corner-motif: "none" | "planet"`.
+//   - **The notify comet** — `message_view` overlays `CometOnNotify` on the
+//     band's bottom 14px; `contact_list` does too (but not through this
+//     component). `show-comet` is `false` by default so a plain band carries
+//     no invisible-but-present animated node.
+//
+// Everything else — the band height, `Theme.surface` fill, the 6px/6px edge
+// insets and 4px child spacing the `header-icon-edge-alignment` pass
+// standardised — is a property too, defaulted to that standard value.
+import { Theme } from "theme.slint";
+import { SignalMeter } from "signal_meter.slint";
+import { BatteryIndicator } from "battery_indicator.slint";
+import { RingedPlanetCorner, CometOnNotify } from "motifs.slint";
+
+// The signal-meter + battery-indicator pair as ONE unit.
+//
+// Both widgets scale as fractions of their own box (`signal_meter.slint` /
+// `battery_indicator.slint` docs), so the cluster is defined by the two
+// widgets' boxes plus the gap between them and how much space they reserve at
+// the right edge of whatever box they are placed in — the same four numbers
+// every embedding screen had been open-coding into its own `x:` expressions.
+//
+// `battery-leading` exists because the order genuinely differs between
+// screens (see this file's module doc); `battery-leading: false` is the
+// majority order (battery flush right, meter to its left) and is what
+// `message_view.rs`/`compose.rs`/`contact_list.rs` already render.
+export component StatusIndicators {
+    in property <int>    signal-level: 0;
+    in property <int>    battery-level: 0;
+    in property <bool>   show-signal: true;
+    in property <bool>   show-battery: true;
+    in property <length> signal-width: 16px;
+    in property <length> signal-height: 14px;
+    in property <length> battery-width: 14px;
+    in property <length> battery-height: 9px;
+    // Gap between the two widgets.
+    in property <length> gap: 2px;
+    // `true` puts the BATTERY on the left and the SIGNAL METER flush right —
+    // `gps_status.rs`'s order. See this file's module doc.
+    in property <bool>   battery-leading: false;
+
+    // Exactly the pair's own footprint, so a caller positions the cluster by
+    // one `x:` expression (`parent.width - self.width - inset`) rather than
+    // two widget-specific ones.
+    width: (show-battery ? battery-width : 0px)
+         + (show-signal ? signal-width : 0px)
+         + ((show-battery && show-signal) ? gap : 0px);
+
+    if show-signal : SignalMeter {
+        signal-level: root.signal-level;
+        width: signal-width;
+        height: signal-height;
+        x: (root.battery-leading && root.show-battery) ? root.battery-width + root.gap : 0px;
+        y: (parent.height - self.height) / 2;
+    }
+
+    if show-battery : BatteryIndicator {
+        battery-level: root.battery-level;
+        width: battery-width;
+        height: battery-height;
+        x: root.battery-leading ? 0px : root.signal-width + root.gap;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+// The band itself. See this file's module doc for which screen sets what.
+export component StatusBar {
+    // ── Content ────────────────────────────────────────────────────────────
+    in property <string> title;
+    // Optional leading glyph inside the title (e.g. `gps_status`'s green
+    // 📍). Empty = no glyph element at all, which is every other screen.
+    in property <string> title-icon: "";
+    in property <color>  title-icon-color: Theme.ok;
+
+    // ── Band geometry / chrome (T-Deck landscape defaults) ─────────────────
+    in property <length> bar-height: 36px;
+    in property <color>  fill: Theme.surface;
+    in property <length> bar-padding-left: 6px;
+    in property <length> bar-padding-right: 6px;
+    in property <length> spacing: 4px;
+
+    // ── Leading back affordance ────────────────────────────────────────────
+    // The whole slab is the touch target (a `TouchArea` explicitly filling
+    // it, the pattern `contact_row.slint`/`HeaderIconButton` established, so
+    // the hit target is never zero-sized and the click cannot be swallowed
+    // by header z-order).
+    in property <bool>   show-back: true;
+    in property <length> back-width: 44px;
+    in property <string> back-glyph: "‹";
+    in property <length> back-glyph-size: Theme.size-display;
+    in property <color>  back-glyph-color: Theme.brand-signal;
+    // The box the glyph is laid out in — which is ALSO the width of the
+    // hover highlight, so the highlight can hug the glyph instead of the full
+    // slab. It defaults to the whole slab, i.e. the shape `compose`/
+    // `admin_menu`/`gps_status` had; `message_view.rs` widened its slab to
+    // 64px for title-balance reasons and did not want a 64px-wide highlight
+    // behind a ~10px glyph, so it sets this back down to `back-glyph-size +
+    // 12px` — exactly its `HeaderIconButton`'s old `min(parent.width,
+    // icon_size + 12px)` hug.
+    //
+    // NOTE (why this is a property and not a derived width): the glyph's
+    // horizontal position is a function of THIS box's width, not of the slab
+    // — under the project's registered bitmap-font setup `Text` centres its
+    // run inside an implicitly-sized box whatever `horizontal-alignment`
+    // says, and the golden framebuffers were captured with that behaviour.
+    // Keeping the box width explicit is therefore what keeps `gps_status`'s
+    // 44px-slab chevron and `message_view`'s 34px-hug chevron each where they
+    // were.
+    in property <length> back-highlight-width: back-width;
+    in property <color>  back-highlight-fill: transparent;
+    callback back_pressed;
+
+    // ── Title ──────────────────────────────────────────────────────────────
+    // `true` = centred across the band (the trailing slab balances the
+    // leading one); `false` = left-reading, `compose.rs`'s "To: <name>".
+    in property <bool>   title-centered: true;
+    in property <length> title-font-size: Theme.size-body-lg;
+    in property <int>    title-font-weight: 600;
+    in property <color>  title-color: Theme.text-primary;
+    in property <length> title-icon-gap: 4px;
+
+    // ── Trailing slab + status cluster ─────────────────────────────────────
+    // Matches `back-width` on every screen that centres its title — that is
+    // what makes the centring true. A screen with no indicators still wants
+    // the slab (`admin_menu.rs`'s empty balance spacer).
+    in property <length> trailing-width: 44px;
+    in property <bool>   show-signal: true;
+    in property <bool>   show-battery: true;
+    in property <int>    signal-level: 0;
+    in property <int>    battery-level: 0;
+    in property <length> signal-width: 16px;
+    in property <length> signal-height: 14px;
+    in property <length> battery-width: 14px;
+    in property <length> battery-height: 9px;
+    in property <length> indicator-gap: 2px;
+    // Space between the cluster and the slab's right edge. Zero on every
+    // `StatusBar` caller today (`message_view`/`compose`/`gps_status` pin the
+    // pair flush to the slab — the 6px screen-edge inset comes from the
+    // bar's own `bar-padding-right` above). `contact_list.rs` does not use
+    // this component (its band is a tab bar, see the module doc); it places
+    // `StatusIndicators` itself in its own 38px slot with a 6px inset.
+    in property <length> indicator-edge-inset: 0px;
+    // See `StatusIndicators.battery-leading`.
+    in property <bool>   battery-leading: false;
+
+    // ── Decorations ────────────────────────────────────────────────────────
+    // `"none"` (default) or `"planet"` — `RingedPlanetCorner` in the
+    // trailing corner, the same selector idiom `gps_status.rs`'s `StatusRow`
+    // uses for its `icon-kind`.
+    in property <string> corner-motif: "none";
+    // The retriggerable notify sweep, laid across the band's bottom 14px.
+    // Off by default: only `message_view.rs` uses `StatusBar` with it on.
+    in property <bool>   show-comet: false;
+    in property <bool>   comet-play: false;
+
+    height: bar-height;
+
+    Rectangle {
+        background: fill;
+
+        // Declared before the layout below so it paints behind the title and
+        // the cluster, exactly as `admin_menu.rs` had it.
+        if corner-motif == "planet" : RingedPlanetCorner {
+            x: parent.width - 28px - 4px;
+            y: (parent.height - self.height) / 2;
+            width: 28px;
+            height: 28px;
+        }
+
+        HorizontalLayout {
+            padding-left: root.bar-padding-left;
+            padding-right: root.bar-padding-right;
+            spacing: root.spacing;
+
+            if show-back : Rectangle {
+                width: back-width;
+                height: bar-height;
+
+                Rectangle {
+                    x: 0px;
+                    width: min(parent.width, back-highlight-width);
+                    height: parent.height;
+                    background: back_touch.has-hover ? back-highlight-fill : transparent;
+                    animate background { duration: 120ms; easing: ease-out; }
+                    Text {
+                        text: back-glyph;
+                        font-size: back-glyph-size;
+                        color: back-glyph-color;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                    }
+                }
+
+                back_touch := TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    clicked => { root.back_pressed(); }
+                }
+            }
+
+            // Title. One `HorizontalLayout` regardless of whether there is a
+            // glyph: with `alignment: center` and the single title `Text` at
+            // its own intrinsic width, a centred title lands exactly where
+            // the pre-extraction `Text { horizontal-stretch: 1.0;
+            // horizontal-alignment: center; }` put it, and `alignment: start`
+            // reproduces `compose.rs`'s left-reading "To: <name>" line. The
+            // glyph case is `gps_status.rs`'s original two-`Text` layout.
+            HorizontalLayout {
+                horizontal-stretch: 1.0;
+                alignment: title-centered ? center : start;
+                spacing: title-icon-gap;
+
+                if title-icon != "" : Text {
+                    text: title-icon;
+                    font-size: title-font-size;
+                    font-weight: title-font-weight;
+                    color: title-icon-color;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: title;
+                    font-size: title-font-size;
+                    font-weight: title-font-weight;
+                    color: title-color;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: trailing-width;
+                height: bar-height;
+
+                StatusIndicators {
+                    height: parent.height;
+                    x: parent.width - self.width - root.indicator-edge-inset;
+                    y: (parent.height - self.height) / 2;
+                    signal-level: root.signal-level;
+                    battery-level: root.battery-level;
+                    show-signal: root.show-signal;
+                    show-battery: root.show-battery;
+                    signal-width: root.signal-width;
+                    signal-height: root.signal-height;
+                    battery-width: root.battery-width;
+                    battery-height: root.battery-height;
+                    gap: root.indicator-gap;
+                    battery-leading: root.battery-leading;
+                }
+            }
+        }
+
+        // Same position convention as every other in-band comet: the bottom
+        // 14px strip, declared last so it draws on top of the band content.
+        if show-comet : CometOnNotify {
+            x: 0px;
+            y: parent.height - 14px;
+            play: root.comet-play;
+        }
+    }
+}

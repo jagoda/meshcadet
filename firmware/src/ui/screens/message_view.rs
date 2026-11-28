@@ -141,10 +141,9 @@
 
 slint::slint! {
     import { Theme } from "../theme.slint";
+    import { StatusBar } from "../status_bar.slint";
     import { MessageBubble } from "../message_bubble.slint";
-    import { CometOnNotify, RocketOnSend, SpaceBackdrop } from "../motifs.slint";
-    import { SignalMeter } from "../signal_meter.slint";
-    import { BatteryIndicator } from "../battery_indicator.slint";
+    import { RocketOnSend, SpaceBackdrop } from "../motifs.slint";
 
     struct MessageEntry {
         text:           string,
@@ -166,51 +165,6 @@ slint::slint! {
     // that used to be hard-coded here, so this screen still renders
     // byte-identically (proven by the `ui_sim` golden-framebuffer gate with
     // no golden update).
-
-    // Header icon button — forwarded `clicked` on a TouchArea that fills its
-    // parent (mirrors the proven ContactRow pattern).  Replaces the inline raw
-    // header TouchArea whose click did not complete on hardware.
-    //
-    // # Edge alignment (header-icon-edge-alignment mission)
-    //
-    // `root`'s own width is the full leading balance slab (64px here) — that
-    // width has to stay put so the centered title's balance math holds (see
-    // this screen's header `HorizontalLayout` below). The GLYPH, though,
-    // renders flush against the slab's own left edge (`horizontal-alignment:
-    // left`, moved off the prior `center`) so it sits at the header's true
-    // outer edge once `padding-left` is applied, not ~32px in from it. The
-    // hover highlight is deliberately NOT the same width as the touch
-    // target: a `parent.width`-wide highlight would visibly extend well past
-    // the now-flush-left glyph into dead space, so the highlight Rectangle
-    // is sized to hug the glyph (`icon_size` plus a small breathing margin)
-    // while `touch` still spans the FULL slab beneath it, unchanged — same
-    // physical tap target as before, just a tighter visible highlight.
-    component HeaderIconButton {
-        in property <string> icon;
-        in property <color>  icon_color: Theme.text-secondary;
-        in property <length> icon_size: Theme.size-title;
-        callback clicked;
-
-        Rectangle {
-            x: 0px;
-            width: min(parent.width, icon_size + 12px);
-            height: parent.height;
-            background: touch.has-hover ? Theme.surface-raised : transparent;
-            animate background { duration: 120ms; easing: ease-out; }
-            Text {
-                text: icon;
-                font-size: icon_size;
-                color: icon_color;
-                horizontal-alignment: left;
-                vertical-alignment: center;
-            }
-        }
-        touch := TouchArea {
-            width: parent.width;
-            height: parent.height;
-            clicked => { root.clicked(); }
-        }
-    }
 
     export component MessageViewScreenUi inherits Window {
         width: 320px;
@@ -323,99 +277,37 @@ slint::slint! {
             opacity: content_opacity;
 
             // ── Header bar ──────────────────────────────────────────────────
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-
-                HorizontalLayout {
-                    // Equalized 4px/8px -> 6px/6px (header-icon-edge-
-                    // alignment mission): a shared single-digit inset used
-                    // as the edge-alignment convention on every in-scope
-                    // header (see the leading/trailing pinning below), which
-                    // as a side effect also exact-balances the centered
-                    // title — the old 4/8 asymmetry left it ~4px off true
-                    // center (68px reserved left vs 72px reserved right).
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-
-                    // Back button
-                    HeaderIconButton {
-                        // 64px (was 44px) — widened in lockstep with the
-                        // balancing spacer below so the centered title stays
-                        // centered; see that spacer's own comment for why the
-                        // width grew.
-                        width: 64px;
-                        icon: "‹";
-                        icon_size: Theme.size-display;
-                        icon_color: Theme.brand-signal;
-                        clicked => { root.back_pressed(); }
-                    }
-
-                    Text {
-                        text: contact_name;
-                        font-size: Theme.size-body-lg;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        horizontal-stretch: 1.0;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    // Balance the back button's width so the title stays
-                    // centered on the full header. Without this,
-                    // the title only centers in the space beside the back
-                    // button, landing right of true screen center — the
-                    // same fix `gps_status.rs`'s header already carries.
-                    //
-                    // The `SignalMeter` (ADR-0010) nests INSIDE this spacer
-                    // (same "don't touch the spacer's own reserved width"
-                    // reasoning as `gps_status.rs`'s identical placement).
-                    //
-                    // # Edge alignment (header-icon-edge-alignment mission)
-                    //
-                    // The pair now pins to the spacer's RIGHT edge instead of
-                    // its left — `BatteryIndicator` flush at `x: width -
-                    // self.width` (so its own right edge sits exactly at the
-                    // spacer's, and thus the header's, right edge once
-                    // `padding-right: 6px` is applied above), `SignalMeter`
-                    // immediately to its left with the same 2px gap the pair
-                    // has always used. This was previously left-pinned to
-                    // stay clear of the static `Comet` motif that used to
-                    // occupy this spacer's top-right corner; that motif was
-                    // dropped 2026-08-17 (see this file's module doc), which
-                    // is what freed this edge for the pair to move to. The
-                    // spacer stays 64px wide (unchanged, still balances the
-                    // back button's width for title centering) — only the
-                    // pair's position within it moved.
-                    Rectangle {
-                        width: 64px; height: 36px;
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
-                            x: parent.width - self.width; // flush to the spacer's (and header's) right edge
-                            y: (parent.height - self.height) / 2;
-                        }
-                        SignalMeter {
-                            signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width - 14px - 2px; // battery's width + 2px gap, left of it
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
-
-                // Comet-on-notify sweep — same shared asset, animated,
-                // sweeping the header's bottom 14px band exactly like
-                // `contact_list.rs`'s header comet. See `notify_trigger`'s
-                // doc above for the firing rule.
-                CometOnNotify {
-                    x: 0px;
-                    y: parent.height - 14px;
-                    play: root.notify_trigger;
-                }
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment/balancing-spacer
+            // rationale that used to live in comments here (and the
+            // `HeaderIconButton` component it fed) now lives in that
+            // component's module doc.
+            //
+            // This screen's own choices: a 64px leading slab (widened in
+            // lockstep with the 64px trailing balance spacer so the centred
+            // title stays centred — every other band here is 44px), a
+            // hover highlight that hugs the glyph rather than the whole
+            // slab, and the notify comet. The
+            // `SignalMeter`/`BatteryIndicator` pair lives inside the
+            // trailing spacer's 64px column, pinned to its right edge,
+            // which is where it already was.
+            StatusBar {
+                title: contact_name;
+                back-width: 64px;
+                trailing-width: 64px;
+                // `message_view`'s chevron sits in a glyph-hugging box
+                // (`HeaderIconButton`'s old `min(parent.width, icon_size +
+                // 12px)`), not the full 64px slab — see that property's doc.
+                back-highlight-width: 34px;
+                back-highlight-fill: Theme.surface-raised;
+                show-comet: true;
+                comet-play: root.notify_trigger;
+                signal-level: root.signal_level;
+                battery-level: root.battery_level;
+                back_pressed => { root.back_pressed(); }
             }
 
             // ── Message list ──────────────────────────────────────────────────

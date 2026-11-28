@@ -164,8 +164,7 @@
 slint::slint! {
     import { Theme } from "../theme.slint";
     import { RocketOnSend, SpaceBackdrop } from "../motifs.slint";
-    import { SignalMeter } from "../signal_meter.slint";
-    import { BatteryIndicator } from "../battery_indicator.slint";
+    import { StatusBar } from "../status_bar.slint";
 
     // ── Emoji picker overlay ──────────────────────────────────────────────────
 
@@ -514,88 +513,30 @@ slint::slint! {
 
         VerticalLayout {
             // ── Header bar ─────────────────────────────────────────────────
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-                HorizontalLayout {
-                    // Equalized 4px/8px -> 6px/6px (header-icon-edge-
-                    // alignment mission) — see `message_view.rs`'s header
-                    // for the shared-inset convention this mirrors.
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-                    Rectangle {
-                        width: 44px; height: 36px;
-                        // Flush left (was `center`) so the glyph sits at the
-                        // slab's own left edge, the header's true outer edge
-                        // once `padding-left` above is applied.
-                        Text { text: "‹"; font-size: Theme.size-display; color: Theme.brand-signal;
-                               horizontal-alignment: left; vertical-alignment: center; }
-                        back_touch := TouchArea {
-                            width: parent.width;
-                            height: parent.height;
-                            clicked => { root.back_pressed(); }
-                        }
-                    }
-                    Text {
-                        text: "To: " + to_name;
-                        font-size: Theme.size-body; color: Theme.text-primary;
-                        horizontal-stretch: 1.0;
-                        // BUG FIX:
-                        // vertical-alignment was unset, so Slint's Text default
-                        // (top) rendered this flush against the top edge of the
-                        // 36px header bar instead of centered in it — the sibling
-                        // back-chevron Text above sets vertical-alignment: center
-                        // explicitly; this one never did. horizontal-alignment is
-                        // set to `left` explicitly (matching the prior default)
-                        // rather than `center` like message_view.rs/gps_status.rs's
-                        // page-title Text: those headers center a static title
-                        // across the full bar (with a balancing spacer Rectangle),
-                        // but "To: <name>" is a label+value line, not a title, and
-                        // this file's own doc comment above already
-                        // establishes left-reading as this header's intended
-                        // layout — see the ASCII diagram at the top of this file.
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                    }
-
-                    // `SignalMeter` + `BatteryIndicator` (ADR-0010 /
-                    // `meshcadet-battery-glanceable-indicator`) — this header
-                    // has no existing trailing spacer to nest into (unlike
-                    // `gps_status.rs`/`message_view.rs`, whose centered
-                    // titles already carry one for balance; "To: <name>"
-                    // here is left-reading, not centered, so there is
-                    // nothing to balance). One flow child at the end
-                    // reserves just enough width for the pair (36px, was
-                    // 26px before the battery indicator landed); the "To:
-                    // <name>" Text above simply gets `horizontal-stretch:
-                    // 1.0`'s remaining space minus this reservation — it
-                    // stays left-aligned and un-clipped for every
-                    // contact/channel name this header has ever shown.
-                    //
-                    // Flush right (was a 2px baked-in left-pin margin) — the
-                    // uniform 6px edge inset now comes solely from the
-                    // header's own `padding-right` above, matching every
-                    // other in-scope screen's convention (header-icon-
-                    // edge-alignment mission).
-                    Rectangle {
-                        width: 36px; height: 36px;
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
-                            x: parent.width - self.width;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        SignalMeter {
-                            signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width - 14px - 2px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment rationale that used
+            // to live in comments here now lives in that component's module
+            // doc.
+            //
+            // This screen's own choices: the "To: <name>" line is a
+            // label+value header rather than a page title, so it reads
+            // left-aligned (`title-centered: false`) at `Theme.size-body` /
+            // weight 400 instead of the title convention's 14px/600; and its
+            // trailing 36px slot is sized for the indicator pair alone —
+            // there is no centred title here for a wider spacer to balance.
+            StatusBar {
+                title: "To: " + to_name;
+                title-centered: false;
+                title-font-size: Theme.size-body;
+                title-font-weight: 400;
+                back-width: 44px;
+                trailing-width: 36px;
+                signal-level: root.signal_level;
+                battery-level: root.battery_level;
+                back_pressed => { root.back_pressed(); }
             }
 
             // ── Autocomplete bar (appears when typing :shortcode) ───────────

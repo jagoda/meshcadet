@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// pin_dots.slint — the filled-dot PIN progress row, shared by the PIN-entry
+// screen and the lock screen.
+//
+// # Why this is its own file (the fourth component, and why it made the cut)
+//
+// `pin_entry.rs` and `lock.rs` each declared their own `PinDot` component AND
+// their own 28px dot-row band around four of them — byte-identical in both
+// files, except that the lock screen's dot carries one extra `reject` state
+// (the transient wrong-PIN cue, `meshcadet-lock-firmware-ui`). That is the
+// same "one shape, two copies" situation `status_bar.slint` /
+// `settings_row.slint` / `keypad.slint` were extracted for, and — unlike, say,
+// the screens' title bands — the two copies had not diverged at all, so the
+// extraction is a straight de-duplication rather than a parameterisation of
+// two different designs.
+//
+// The state derivation stays in the screens, per this component layer's
+// convention: the caller passes the digits-entered COUNT (both screens gate
+// each dot on `digits_entered >= n`, which is what `count` means here) and the
+// reject pulse flag, and the row decides nothing about PIN semantics.
+//
+// # What was duplicated, exactly
+//
+// The 28px band, the 13px dots (18px circles, `Theme.brand-signal` filled /
+// `Theme.surface-raised` empty), the 16px gap, the 5px top padding, and the
+// `CadetPeeking` mascot parked at the row's right edge — which both screens
+// carry for the same reason (the outer-space theme's per-screen mascot, see
+// their module docs), so it lives here rather than being re-composed twice.
+//
+// # Sizing
+//
+// Every dimension is a property defaulting to today's T-Deck value, so a
+// portrait frame can re-size the row without touching this markup (the same
+// rule `contact_row.slint` / `keypad.slint` follow). `reject-fill` is amber-red
+// `Theme.alert` — the cue is deliberately the ALERT token, distinct from
+// `filled`'s brand-signal, and the 120ms `background` transition is the
+// "animate an existing state change, never an infinite loop" convention every
+// other row/widget in this UI follows.
+import { Theme } from "theme.slint";
+import { CadetPeeking } from "motifs.slint";
+
+// One dot. Private to this file — callers only ever place the row.
+component PinDot {
+    in property <bool>   filled;
+    in property <bool>   reject;
+    in property <length> dot-size: 18px;
+    in property <color>  filled-fill: Theme.brand-signal;
+    in property <color>  empty-fill: Theme.surface-raised;
+    in property <color>  reject-fill: Theme.alert;
+
+    width: dot-size;
+    height: dot-size;
+
+    Rectangle {
+        border-radius: dot-size * 0.5;
+        background: reject ? reject-fill : (filled ? filled-fill : empty-fill);
+        animate background { duration: 120ms; easing: ease-out; }
+        width: dot-size;
+        height: dot-size;
+    }
+}
+
+export component PinDots {
+    // Digits entered so far, 0..=4 — dot `i` is filled iff `i < count`
+    // (the `digits_entered >= i + 1` the two screens wrote out by hand).
+    in property <int>    count: 0;
+    // Transient wrong-PIN reject cue: recolors ALL four dots together for one
+    // pulse, distinct from `count` (which dots are filled is irrelevant to a
+    // reject cue; the whole row pulses as one signal). Always false on the
+    // PIN-entry screen, which has no lockout state of its own.
+    in property <bool>   reject: false;
+
+    // ── Row geometry — T-Deck landscape (320x240) defaults ─────────────────
+    in property <int>    dot-count: 4;
+    in property <length> row-height: 28px;
+    in property <length> dot-size: 18px;
+    in property <length> dot-gap: 16px;
+    in property <length> row-padding-top: 5px;
+    in property <color>  row-fill: Theme.bg-space;
+
+    // ── Palette roles ─────────────────────────────────────────────────────
+    in property <color>  filled-fill: Theme.brand-signal;
+    in property <color>  empty-fill: Theme.surface-raised;
+    in property <color>  reject-fill: Theme.alert;
+
+    // ── Mascot ────────────────────────────────────────────────────────────
+    // Both PIN screens park the same `CadetPeeking` mascot at the row's
+    // right edge (see this file's module doc); a portrait composition can
+    // move it, resize it, or drop it.
+    in property <bool>   show-mascot: true;
+    in property <length> mascot-size: 24px;
+    in property <length> mascot-inset: 6px;
+
+    height: row-height;
+
+    Rectangle {
+        background: row-fill;
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: dot-gap;
+            padding-top: row-padding-top;
+
+            for i in dot-count : PinDot {
+                filled: i < count;
+                reject: reject;
+                dot-size: dot-size;
+                filled-fill: filled-fill;
+                empty-fill: empty-fill;
+                reject-fill: reject-fill;
+            }
+        }
+
+        // Declared after the dot layout so it paints on top — same z-order
+        // both screens had.
+        if show-mascot : CadetPeeking {
+            width: mascot-size;
+            height: mascot-size;
+            x: parent.width - self.width - mascot-inset;
+            y: parent.height - self.height;
+        }
+    }
+}
