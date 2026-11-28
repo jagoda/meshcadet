@@ -192,6 +192,23 @@ pub mod message_view_promo;
 /// committed PNG under `docs/renders/portrait-screens/`.
 pub mod message_view_portrait_promo;
 
+/// Host render rig for the PORTRAIT PIN-entry pad
+/// (`firmware/src/ui/screens/pin_entry_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS` (the
+/// committed T-Deck baseline must stay untouched), bound to the firmware by
+/// `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_pin_entry.rs`, and rendered to
+/// `docs/renders/portrait-screens/pin_entry.png`.
+pub mod pin_entry_portrait_promo;
+
+/// Host render rig for the PORTRAIT lock overlay
+/// (`firmware/src/ui/screens/lock_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS`, bound to
+/// the firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_lock.rs`, and rendered to
+/// `docs/renders/portrait-screens/lock.png`.
+pub mod lock_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;

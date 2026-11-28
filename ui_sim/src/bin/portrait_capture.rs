@@ -36,9 +36,11 @@ use std::path::PathBuf;
 use ui_sim::message_view_portrait_promo::{
     framebuffer_to_rgb_image, MessageViewPortraitPromoFrame, PromoMessage,
 };
+use ui_sim::lock_portrait_promo::LockPortraitPromoFrame;
+use ui_sim::pin_entry_portrait_promo::PinEntryPortraitPromoFrame;
 
 /// Every screen this binary can render, in help-message order.
-const SCREENS: &[&str] = &["message_view"];
+const SCREENS: &[&str] = &["message_view", "pin_entry", "lock"];
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -108,6 +110,42 @@ fn main() {
                 ),
                 ui_sim::message_view_portrait_promo::WIDTH,
                 ui_sim::message_view_portrait_promo::HEIGHT,
+            )
+        }
+        "pin_entry" => {
+            let frame = PinEntryPortraitPromoFrame::new();
+            frame.set_menu_title("Admin Menu");
+            // Half-entered PIN: shows both the filled/empty dot states and the
+            // disabled confirm key.
+            frame.set_digits_entered(2);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::pin_entry_portrait_promo::WIDTH,
+                    ui_sim::pin_entry_portrait_promo::HEIGHT,
+                ),
+                ui_sim::pin_entry_portrait_promo::WIDTH,
+                ui_sim::pin_entry_portrait_promo::HEIGHT,
+            )
+        }
+        "lock" => {
+            let frame = LockPortraitPromoFrame::new();
+            // Two waiting messages (the D5 count-only badge) and one digit
+            // entered, so both dot states are in the reviewed frame.
+            frame.set_unread_count(2);
+            frame.set_digits_entered(1);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::lock_portrait_promo::WIDTH,
+                    ui_sim::lock_portrait_promo::HEIGHT,
+                ),
+                ui_sim::lock_portrait_promo::WIDTH,
+                ui_sim::lock_portrait_promo::HEIGHT,
             )
         }
         other => {

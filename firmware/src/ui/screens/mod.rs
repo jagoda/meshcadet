@@ -50,10 +50,28 @@ pub mod compose;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "compose_heltec.rs"]
 pub mod compose;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod pin_entry;
+// Same board-feature split as the contact list and the message view: the PIN
+// pad's key box is a portrait/square-ish number on the Heltec and a wide
+// 36px-tall strip on the T-Deck, and only the selected module's markup is
+// ever handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `PinEntryScreen`/`PinEntryScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "pin_entry_portrait.rs"]
 pub mod pin_entry;
 pub mod admin_menu;
 pub mod gps_status;
 pub mod splash;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod lock;
+// Same board-feature split as the PIN pad: the lock overlay composes the same
+// shared `Keypad`/`PinDots` with the portrait frame's key box on the Heltec
+// and the landscape strip on the T-Deck, and only the selected module's markup
+// is ever handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `LockScreen`/`LockScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "lock_portrait.rs"]
 pub mod lock;
 
 pub use unprovisioned::UnprovisionedScreen;
