@@ -29,6 +29,14 @@ pub mod contact_list;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "contact_list_portrait.rs"]
 pub mod contact_list;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod message_view;
+// Same board-feature split as the contact list: the message view is a
+// landscape stack on the T-Deck and a portrait one on the Heltec, and only
+// the selected module's markup is ever handed to `slint!{}` (ADR-0018
+// D1/D2). Both export `MessageViewScreen`/`MessageViewScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "message_view_portrait.rs"]
 pub mod message_view;
 // Compose splits the same way, for the same reason plus ADR-0016 D6's
 // text-entry axis: the T-Deck's physical QWERTY is its only text path, while
@@ -42,10 +50,45 @@ pub mod compose;
 #[cfg(feature = "board-heltec-v4")]
 #[path = "compose_heltec.rs"]
 pub mod compose;
+#[cfg(not(feature = "board-heltec-v4"))]
 pub mod pin_entry;
+// Same board-feature split as the contact list and the message view: the PIN
+// pad's key box is a portrait/square-ish number on the Heltec and a wide
+// 36px-tall strip on the T-Deck, and only the selected module's markup is
+// ever handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `PinEntryScreen`/`PinEntryScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "pin_entry_portrait.rs"]
+pub mod pin_entry;
+#[cfg(not(feature = "board-heltec-v4"))]
 pub mod admin_menu;
+// ADR-0018 D7: the admin menu stays portrait on the Heltec and stacks its
+// label/value rows rather than rotating for width. Only the selected module's
+// markup is handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `AdminMenuScreen`/`AdminMenuScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "admin_menu_portrait.rs"]
+pub mod admin_menu;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod gps_status;
+// Read-only rows stack vertically on both frames, but the row numbers are
+// transposed (240px of value column vs 320px), so the same shared
+// `status_row.slint` is composed per frame. Only the selected module's markup
+// is handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `GpsStatusScreen`/`GpsStatusScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "gps_status_portrait.rs"]
 pub mod gps_status;
 pub mod splash;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod lock;
+// Same board-feature split as the PIN pad: the lock overlay composes the same
+// shared `Keypad`/`PinDots` with the portrait frame's key box on the Heltec
+// and the landscape strip on the T-Deck, and only the selected module's markup
+// is ever handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `LockScreen`/`LockScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "lock_portrait.rs"]
 pub mod lock;
 
 pub use unprovisioned::UnprovisionedScreen;

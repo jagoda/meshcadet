@@ -107,110 +107,16 @@
 slint::slint! {
     import { Theme } from "../theme.slint";
     import { StatusBar } from "../status_bar.slint";
-    import { RingedPlanetCorner, Comet, SpaceBackdrop } from "../motifs.slint";
+    import { StatusRow } from "../status_row.slint";
+    import { SpaceBackdrop } from "../motifs.slint";
 
-    component StatusRow {
-        in property <string> label;
-        in property <string> value;
-        // Optional second value line — see module doc's `StatusRow`
-        // paragraph. "" (the default) renders NO second line at all, so
-        // rows that don't opt in keep their prior layout exactly.
-        in property <string> value2: "";
-        // Optional per-row motif badge — see module doc's "Outer-space
-        // theme" section. Selects which shared `ui/motifs.slint` component
-        // (if any) fills the icon column; "none" (the default) reserves NO
-        // icon column, so rows that don't opt in keep their prior
-        // layout exactly.
-        in property <string> icon-kind: "none"; // "none" | "planet" | "comet"
-        // Row height override — see module doc's `StatusRow` paragraph.
-        // 48px (the default) is the previous hardcoded literal, unchanged
-        // for every row that doesn't opt into a taller `value2` line.
-        in property <length> row-height: 48px;
-
-        height: row-height;
-
-        Rectangle {
-            background: transparent;
-
-            // Bottom separator
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 8px;
-
-                if icon-kind == "planet" : Rectangle {
-                    width: 22px;
-                    RingedPlanetCorner {
-                        width: 22px;
-                        height: 22px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-
-                if icon-kind == "comet" : Rectangle {
-                    width: 22px;
-                    Comet {
-                        width: 22px;
-                        height: 11px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-
-                VerticalLayout {
-                    horizontal-stretch: 1.0;
-                    // 1px (was 2px): frees just enough vertical room for the
-                    // Time-sync row's third (`value2`) line to fit inside
-                    // this screen's fixed 240px height without pushing
-                    // anything below it off-screen — see `row-height`'s doc.
-                    // Harmless for every other row: measured against the
-                    // real theme/fonts via `ui_sim::gps_status_rows`, this
-                    // only ever *adds* headroom to their existing (already
-                    // comfortable) margins.
-                    spacing: 1px;
-
-                    Text {
-                        text: label;
-                        // BUG FIX: was
-                        // 12px, not a member of `PIXEL_SIZES` in
-                        // `gen_emoji_font.c` — the Slint software renderer snaps
-                        // an unregistered size to the nearest registered one
-                        // (11 or 13) and rescales the glyph metrics, producing
-                        // garbled text. `Theme.size-body` (13px) IS registered.
-                        font-size: Theme.size-body;
-                        color: Theme.text-secondary;
-                    }
-
-                    Text {
-                        text: value;
-                        font-size: Theme.size-subtitle; // 15px
-                        color: Theme.text-primary;
-                    }
-
-                    // Second value line — see `value2`'s doc above. Styled
-                    // like a secondary caption (smaller, dimmer) rather than
-                    // matching `value`'s primary styling: it's supplementary
-                    // ("how long ago"), the row above it is the fact that
-                    // matters ("what the wall clock actually reads"). Same
-                    // size/color pairing `message_view.rs` uses for its own
-                    // timestamp caption.
-                    if value2 != "" : Text {
-                        text: value2;
-                        font-size: Theme.size-caption; // 9px
-                        color: Theme.text-secondary;
-                    }
-                }
-            }
-        }
-    }
+    // Each row below is the shared `StatusRow` (`ui/status_row.slint`) — the
+    // `component StatusRow` that used to be declared here moved out so a
+    // portrait frame can compose the SAME row with different numbers instead
+    // of forking the markup (ADR-0018 D2/D4). Every dimension defaults to
+    // this screen's pre-extraction value, so the rows render byte-identically:
+    // `ui_sim::gps_status_rows` renders the same component and its
+    // golden-framebuffer hash is unchanged by the extraction.
 
     export component GpsStatusScreenUi inherits Window {
         // Root WindowItem size comes from the platform-set logical frame

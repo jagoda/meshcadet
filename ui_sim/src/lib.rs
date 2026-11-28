@@ -183,6 +183,49 @@ pub mod contact_list_promo;
 /// screen. See `contact_list_promo`'s module doc for the shared rationale.
 pub mod message_view_promo;
 
+/// Host render rig for the PORTRAIT (Heltec 240x320) message-view
+/// composition (`firmware/src/ui/screens/message_view_portrait.rs`) — the
+/// per-board arrangement the T-Deck does not compile. Deliberately outside
+/// the golden gate's `RIGS` (the committed T-Deck baseline must stay
+/// untouched); bound to the firmware by `xtask verify-screen-markup-drift`,
+/// with its own assertions in `tests/portrait_message_view.rs` and a
+/// committed PNG under `docs/renders/portrait-screens/`.
+pub mod message_view_portrait_promo;
+
+/// Host render rig for the PORTRAIT PIN-entry pad
+/// (`firmware/src/ui/screens/pin_entry_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS` (the
+/// committed T-Deck baseline must stay untouched), bound to the firmware by
+/// `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_pin_entry.rs`, and rendered to
+/// `docs/renders/portrait-screens/pin_entry.png`.
+pub mod pin_entry_portrait_promo;
+
+/// Host render rig for the PORTRAIT lock overlay
+/// (`firmware/src/ui/screens/lock_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS`, bound to
+/// the firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_lock.rs`, and rendered to
+/// `docs/renders/portrait-screens/lock.png`.
+pub mod lock_portrait_promo;
+
+/// Host render rig for the PORTRAIT GPS status screen
+/// (`firmware/src/ui/screens/gps_status_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS`, bound to
+/// the firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_gps_status.rs`, and rendered to
+/// `docs/renders/portrait-screens/gps_status.png`.
+pub mod gps_status_portrait_promo;
+
+/// Host render rig for the PORTRAIT admin menu
+/// (`firmware/src/ui/screens/admin_menu_portrait.rs`, ADR-0018 D7's stacked
+/// rows). Same posture as `message_view_portrait_promo`: outside the golden
+/// gate's `RIGS`, bound to the firmware by
+/// `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_admin_menu.rs`, and rendered to
+/// `docs/renders/portrait-screens/admin_menu.png`.
+pub mod admin_menu_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;

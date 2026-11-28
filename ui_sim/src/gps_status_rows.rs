@@ -9,14 +9,16 @@
 //! `firmware/src/ui/screens/gps_status.rs` cannot itself be compiled on the
 //! host — the `firmware` crate cross-compiles for `xtensa-esp32s3-espidf`
 //! only (see `lib.rs`'s module doc for the full explanation). This module
-//! re-declares ONLY the previously-unproven mechanisms this theming pass and
-//! the later Time-sync row-overflow fix touch: `StatusRow`'s `icon-kind`
-//! selector, which picks between the shared `RingedPlanetCorner`
-//! ("location") and `Comet` ("signal") motifs, and (added for the
-//! row-overflow fix) `StatusRow`'s `value2`/`row-height` pair, which lets
-//! the Time-sync row grow a second, secondary-styled value line without
-//! outgrowing the 240px window — all copied verbatim from `gps_status.rs`'s
-//! real markup, not re-derived. Everything else `gps_status.rs` themes (the
+//! renders ONLY the mechanisms this theming pass and the later Time-sync
+//! row-overflow fix touch: `StatusRow`'s `icon-kind` selector, which picks
+//! between the shared `RingedPlanetCorner` ("location") and `Comet`
+//! ("signal") motifs, and (added for the row-overflow fix) `StatusRow`'s
+//! `value2`/`row-height` pair, which lets the Time-sync row grow a second,
+//! secondary-styled value line without outgrowing the 240px window. The row
+//! is no longer a hand-copy: `ui/status_row.slint` is the same component file
+//! `gps_status.rs` composes (extracted for the portrait frame, ADR-0018
+//! D2/D4), so this rig and the real screen cannot disagree about row
+//! structure. Everything else `gps_status.rs` themes (the
 //! header, the plain `Theme`-token colors/sizes on the icon-less rows) is
 //! either untouched by this pass or pure-Slint `Theme`-token idiom already
 //! proven by every other themed screen in this codebase — same
@@ -60,80 +62,12 @@ pub const TIME_SYNC_ROW_HEIGHT: u32 = 60;
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
-    import { RingedPlanetCorner, Comet } from "../../firmware/src/ui/motifs.slint";
-
-    // Verbatim copy of `gps_status.rs`'s `StatusRow` component (icon-kind
-    // selector + value2/row-height + layout) — see this file's module doc
-    // for why a copy rather than an import.
-    component StatusRow {
-        in property <string> label;
-        in property <string> value;
-        in property <string> value2: "";
-        in property <string> icon-kind: "none"; // "none" | "planet" | "comet"
-        in property <length> row-height: 48px;
-
-        height: row-height;
-
-        Rectangle {
-            background: transparent;
-
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 8px;
-
-                if icon-kind == "planet" : Rectangle {
-                    width: 22px;
-                    RingedPlanetCorner {
-                        width: 22px;
-                        height: 22px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-
-                if icon-kind == "comet" : Rectangle {
-                    width: 22px;
-                    Comet {
-                        width: 22px;
-                        height: 11px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-
-                VerticalLayout {
-                    horizontal-stretch: 1.0;
-                    spacing: 1px;
-
-                    Text {
-                        text: label;
-                        font-size: Theme.size-body;
-                        color: Theme.text-secondary;
-                    }
-
-                    Text {
-                        text: value;
-                        font-size: Theme.size-subtitle;
-                        color: Theme.text-primary;
-                    }
-
-                    if value2 != "" : Text {
-                        text: value2;
-                        font-size: Theme.size-caption;
-                        color: Theme.text-secondary;
-                    }
-                }
-            }
-        }
-    }
+    // The row itself is the SHARED component `gps_status.rs` composes — not a
+    // copy. Extracting it (`ui/status_row.slint`) was pixel-identical for this
+    // rig: the committed golden hash for the `gps_status_rows` rig did not
+    // move, which is the proof the T-Deck's row rendering is unchanged
+    // (ADR-0018 D3's acceptance criterion).
+    import { StatusRow } from "../../firmware/src/ui/status_row.slint";
 
     export component GpsStatusRowsUi inherits Window {
         width: 320px;

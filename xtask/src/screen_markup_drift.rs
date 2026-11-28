@@ -160,6 +160,34 @@ const CONTACT_LIST_SUBS: &[&Substitution] = &[&BACKDROP_PROPERTY_OMITTED, &BACKD
 
 const MESSAGE_VIEW_SUBS: &[&Substitution] = &[&BACKDROP_PROPERTY_OMITTED, &BACKDROP_LITERAL_BOUND];
 
+// ── message_view_portrait.rs -> message_view_portrait_promo.rs ──────────
+
+/// The portrait compositions bind the full-window backdrop with an explicit
+/// frame-sized box (240x320) rather than inheriting `SpaceBackdrop`'s
+/// landscape 320x240 default, so the rig's literal is bound inside that
+/// multi-line block instead of on one line.
+const PORTRAIT_BACKDROP_LITERAL_BOUND: Substitution = Substitution {
+    why: "real screen receives a Rust-shared backdrop Image; the single-consumer \
+          host-sim rig binds the same asset literal directly",
+    firmware: &[
+        "SpaceBackdrop {",
+        "source: backdrop_image;",
+        "width: parent.width;",
+        "height: parent.height;",
+        "}",
+    ],
+    rig: &[
+        "SpaceBackdrop {",
+        "source: @image-url(\"../../firmware/assets/space/starfield_full.png\");",
+        "width: parent.width;",
+        "height: parent.height;",
+        "}",
+    ],
+};
+
+const PORTRAIT_BACKDROP_SUBS: &[&Substitution] =
+    &[&BACKDROP_PROPERTY_OMITTED, &PORTRAIT_BACKDROP_LITERAL_BOUND];
+
 // ── compose.rs -> compose_promo.rs ───────────────────────────────────────
 
 /// `meshcadet-emoji-picker-color-cells` swapped the real screen's
@@ -298,6 +326,31 @@ const BINDINGS: &[Binding] = &[
         screen: "message_view.rs",
         rig: "message_view_promo.rs",
         substitutions: MESSAGE_VIEW_SUBS,
+    },
+    Binding {
+        screen: "message_view_portrait.rs",
+        rig: "message_view_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
+    },
+    Binding {
+        screen: "pin_entry_portrait.rs",
+        rig: "pin_entry_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
+    },
+    Binding {
+        screen: "lock_portrait.rs",
+        rig: "lock_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
+    },
+    Binding {
+        screen: "gps_status_portrait.rs",
+        rig: "gps_status_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
+    },
+    Binding {
+        screen: "admin_menu_portrait.rs",
+        rig: "admin_menu_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
     },
     Binding {
         screen: "compose.rs",
