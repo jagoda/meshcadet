@@ -33,6 +33,8 @@
 use std::io::Write as _;
 use std::sync::Once;
 
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::board::FemMode;
 use firmware_core::board_diag::{format_boot_diagnostic, FemState};
 
 /// The board variant this firmware build targets.
@@ -44,16 +46,26 @@ const COMPILED_BOARD: firmware_core::board::BoardVariant = crate::board_pins::BO
 
 /// Runtime-detected FEM part + requested mode.
 ///
-/// `None` for the T-Deck Plus, which has no external FEM. A board seam that
-/// adds a FEM-capable board passes `Some(FemState::new(kind, requested_mode))`
-/// once its GPIO2 probe has run.
+/// `None` for the T-Deck Plus, which has no external FEM. On the Heltec build
+/// this is the measured KCT8103L in the mode the radio actually receives
+/// (`FemMode::Pa22`), so the boot block cannot claim "no FEM" on a board whose
+/// PA path is live.
+#[cfg(not(feature = "board-heltec-v4"))]
 const COMPILED_FEM: Option<FemState> = None;
+#[cfg(feature = "board-heltec-v4")]
+const COMPILED_FEM: Option<FemState> = Some(FemState::new(crate::board_pins::FEM, FemMode::Pa22));
 
-/// Requested radio TX dBm to validate against the FEM path, if applicable.
+/// Radio TX dBm to validate against the FEM path, if applicable.
 ///
 /// `None` on the T-Deck: [`firmware_core::board::BoardProfile::has_fem_pa_path`]
-/// is false, so the block prints `tx_dbm=none`.
+/// is false, so the block prints `tx_dbm=none`. On the Heltec this is the value
+/// actually programmed by `SetTxParams` (9 dBm for the KCT8103L), so the block
+/// prints `requested=9 resolved=9` — the clamp's output, not its 22 dBm input
+/// target.
+#[cfg(not(feature = "board-heltec-v4"))]
 const REQUESTED_TX_DBM: Option<u8> = None;
+#[cfg(feature = "board-heltec-v4")]
+const REQUESTED_TX_DBM: Option<u8> = Some(crate::radio::TX_POWER_DBM);
 
 /// Print the board/pin diagnostic block once, best-effort.
 ///

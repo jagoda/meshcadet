@@ -28,9 +28,13 @@
 #   bash scripts/build-heltec-v4.sh            # build only
 #   bash scripts/build-heltec-v4.sh --flash    # build, flash, then monitor
 #
-# This slice is UI bring-up + RX only. TX is refused in `Radio::transmit` before
-# any SPI transaction (FEM KCT8103L held in FemMode::RxOnly: LNA on, CTX low,
-# PA path never keyed), so a flashed build cannot key the PA.
+# This build ENABLES TX. The FEM is a KCT8103L (V4.3) with no TX bypass, so
+# every TX is a PA-path TX at the clamped 9 dBm SX1262 drive (22 dBm at the
+# antenna). Radio::transmit raises CTX for the keyed interval and drives it low
+# again on every exit path. **Do not transmit without an antenna fitted**: the
+# firmware cannot detect one, and the PA dissipates the reflected power. A
+# voltage-based TX guard is not possible yet (battery ADC stubbed), so a weak
+# cell can brown out during TX.
 
 set -euo pipefail
 
