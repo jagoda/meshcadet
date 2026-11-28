@@ -126,14 +126,14 @@
             Heltec</strong>.
           </p>
           <p class="muted">
-            <strong>Release availability.</strong> Today's releases publish
-            images for the T-Deck Plus only. The Heltec build is in the
-            repository and builds from source
-            (<code>firmware/scripts/build-heltec-v4.sh</code>), but no release
-            asset carries it yet. Selecting the Heltec here still behaves
-            correctly — the page checks the release before writing anything —
-            but it will refuse with "This version doesn't publish an image for
-            the Heltec V4 R2 + TFT kit" instead of installing.
+            <strong>Release availability.</strong> No published release
+            carries a Heltec image yet. The release tooling builds one image
+            per board now, so a release cut after that change carries both —
+            but every release published so far predates it: its manifest has
+            no per-board <code>board</code> field, so this page refuses that
+            version for either board rather than guess which image to write.
+            Until a release includes the Heltec image, build it with
+            <code>firmware/scripts/build-heltec-v4.sh</code>.
           </p>
           <p class="note-box">
             What the Heltec build does not give you: no battery level (its
