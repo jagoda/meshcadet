@@ -536,6 +536,165 @@ pub fn psram_matches_profile() -> Result<(u32, u32), String> {
     Ok((declared, actual))
 }
 
+// Linker symbols that describe this build's **external-memory seam** on the
+// ESP32-S3.
+//
+// # Why these symbols matter (read before touching this block)
+//
+// The S3 has ONE 32 MB data-bus window for external memory —
+// `SOC_EXTRAM_DATA_LOW..HIGH` = `0x3c000000..0x3e000000`
+// (`components/soc/esp32s3/include/soc/soc.h:188-194`) — and the flash
+// `.rodata` mapping (DROM) lives in that *same* window. The instruction
+// window `0x42000000..` shares the same MMU *page indices*, not a separate
+// one: `SOC_MMU_LINEAR_ADDR_MASK == 0x1ffffff` with both windows 32 MB wide
+// (`components/soc/esp32s3/include/soc/ext_mem_defs.h:64-96`, and the
+// `_Static_assert(SOC_MMU_IRAM0_LINEAR_ADDRESS_LOW ==
+// SOC_MMU_DRAM0_LINEAR_ADDRESS_LOW)` at line 100).
+//
+// Consequences, all of which this build depends on:
+//
+// - `.flash.rodata` is placed not at the bottom of the window but at
+//   `DROM_LOW + ALIGN_64K(SIZEOF(.flash.text))`, because the IROM pages own
+//   the low end of the shared index space —
+//   `components/esp_system/ld/esp32s3/sections.ld.in`'s
+//   `.flash_rodata_dummy` ("Create an empty gap as big as .flash.text
+//   section").
+// - At runtime `esp_mmu_map_init` reserves exactly the same span
+//   (`components/esp_mm/esp_mmu_map.c:129-186`) and then hands out PSRAM
+//   from the **page immediately after the rodata mapping**. There is no
+//   guard page: on this board the flash `.rodata` mapping and the PSRAM heap
+//   are adjacent by construction.
+//
+// `.ext_ram.dummy` / `.ext_ram.bss` are the linker's copy of the same
+// arithmetic, so `_ext_ram_bss_start` **is** this build's PSRAM base: the
+// app carries no `#[link_section]` external-RAM statics, so
+// `_ext_ram_bss_start == _ext_ram_bss_end` and the heap begins there.
+#[cfg(feature = "board-heltec-v4")]
+extern "C" {
+    static _instruction_reserved_start: u8;
+    static _instruction_reserved_end: u8;
+    static _rodata_reserved_start: u8;
+    static _rodata_reserved_end: u8;
+    static _ext_ram_bss_start: u8;
+    static _ext_ram_bss_end: u8;
+}
+
+/// Bytes touched by each [`psram_seam_report`] probe: exactly one MMU page,
+/// which is the page the seam sits on.
+#[cfg(feature = "board-heltec-v4")]
+const PSRAM_SEAM_PROBE_BYTES: usize = 0x10000;
+
+/// Report — and actively exercise — the seam between the flash `.rodata`
+/// mapping and the PSRAM heap, at a named boot `stage`.
+///
+/// # Why
+///
+/// `board-heltec-v4` boots an image whose flash `.rodata` mapping ends within
+/// one page of the PSRAM heap's first byte (see the extern-block doc above),
+/// and a Heltec V4 R2 has only 2 MB of PSRAM — so the window's low end is
+/// shared, adjacent, and small. When something goes wrong *at* that seam the
+/// symptom is a `Double exception` whose `EXCVADDR` is the seam address itself
+/// (`0x3c4d0000` for a 33-page `.flash.text`; `0x3c4c0000` for a 32-page one —
+/// the address is a property of the *build*, not of the board), and whose
+/// register frame is the exception handler's rather than the faulting code's,
+/// because the IDF double-exception vector prints the context it was entered
+/// with. That dump is nearly uninterpretable.
+///
+/// This function makes the seam observable instead: it logs the linker's
+/// numbers, then allocates one 64 KB page from the PSRAM heap and verifies a
+/// pattern in it. On a boot with an empty PSRAM heap that allocation is the
+/// pool's first block, i.e. the seam page itself, so a broken seam fails here
+/// **by name** (or crashes immediately after the log line naming the stage)
+/// rather than 30 ms later inside the UI.
+///
+/// # Contract
+///
+/// Diagnostic only: logs, never aborts, and always releases the probe block,
+/// so it cannot change what the rest of the boot sees. Returns `true` when the
+/// probe read back what it wrote (and when the linker's `_ext_ram_bss_start`
+/// agrees with the expected `ALIGN_64K(rodata_reserved_end)` placement).
+///
+/// # Safety
+///
+/// `heap_caps_malloc`/`heap_caps_free` are IDF's plain allocator entry points;
+/// the volatile accesses stay strictly inside the returned block.
+#[cfg(feature = "board-heltec-v4")]
+pub fn psram_seam_report(stage: &str) -> bool {
+    let irom = (
+        &raw const _instruction_reserved_start as usize,
+        &raw const _instruction_reserved_end as usize,
+    );
+    let drom = (
+        &raw const _rodata_reserved_start as usize,
+        &raw const _rodata_reserved_end as usize,
+    );
+    let seam = &raw const _ext_ram_bss_start as usize;
+    let seam_end = &raw const _ext_ram_bss_end as usize;
+
+    // One page above the end of the loadable rodata is where `.ext_ram.dummy`
+    // aligns up to, so this is the value the runtime MMU allocator will hand
+    // out first.
+    let expected_base = (drom.1 & !(PSRAM_SEAM_PROBE_BYTES - 1)) + PSRAM_SEAM_PROBE_BYTES;
+
+    // SAFETY: see this function's `# Safety` section.
+    let probe = unsafe {
+        esp_idf_svc::sys::heap_caps_malloc(
+            PSRAM_SEAM_PROBE_BYTES,
+            esp_idf_svc::sys::MALLOC_CAP_SPIRAM,
+        ) as *mut u32
+    };
+
+    let mut probe_ok = !probe.is_null();
+    if !probe.is_null() {
+        let words = PSRAM_SEAM_PROBE_BYTES / core::mem::size_of::<u32>();
+        // SAFETY: `probe` is a live PSRAM block of exactly
+        // `PSRAM_SEAM_PROBE_BYTES`; every access is inside it.
+        unsafe {
+            for i in 0..words {
+                probe
+                    .add(i)
+                    .write_volatile(0xa5a5_0000 | (i as u32 & 0xffff));
+            }
+            for i in 0..words {
+                if probe.add(i).read_volatile() != (0xa5a5_0000 | (i as u32 & 0xffff)) {
+                    probe_ok = false;
+                    break;
+                }
+            }
+            esp_idf_svc::sys::heap_caps_free(probe.cast());
+        }
+    }
+
+    let layout_ok = seam == expected_base && seam_end == seam;
+    log::info!(
+        "psram seam[{stage}]: rodata_reserved=0x{drom_start:08x}..0x{drom_end:08x} \
+         instruction_reserved=0x{irom_start:08x}..0x{irom_end:08x} \
+         linker_psram_base=0x{seam:08x} expected_base=0x{expected:08x} \
+         probe=0x{probe:08x}+0x{len:x} probe_ok={probe_ok} layout_ok={layout_ok}",
+        drom_start = drom.0,
+        drom_end = drom.1,
+        irom_start = irom.0,
+        irom_end = irom.1,
+        expected = expected_base,
+        probe = probe as usize,
+        len = PSRAM_SEAM_PROBE_BYTES,
+    );
+    if !probe_ok {
+        log::error!(
+            "psram seam[{stage}]: PSRAM page probe FAILED — the PSRAM heap's first page \
+             (the flash-.rodata-mapping/PSRAM seam) is not usable",
+        );
+    }
+    if !layout_ok {
+        log::error!(
+            "psram seam[{stage}]: linker PSRAM base 0x{seam:08x} != ALIGN_64K(rodata end)+64K \
+             0x{expected_base:08x} (or .ext_ram.bss is non-empty) — the linker and the runtime MMU \
+             allocator disagree about where PSRAM starts",
+        );
+    }
+    probe_ok && layout_ok
+}
+
 // ── Compile-time checks ──────────────────────────────────────────────────────
 
 /// Compile-time proof that [`BOARD`]'s table claims **every** role in
