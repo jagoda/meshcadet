@@ -73,12 +73,12 @@
 //! Heltec. A rotation transform is therefore required — [`Chsc6xRotation`]
 //! carries the four WADA formulas (`applyPointRotation`,
 //! `HeltecV4CapTouch.cpp:116-160`), parameterised by the ACTIVE orientation via
-//! [`ui_rotation_for`]. The landscape selection
-//! ([`CHSC6X_LANDSCAPE_UI_ROTATION`], `Deg270`) is the `[IN-TREE]`,
-//! hardware-verified constant this driver shipped with; the portrait selection
-//! ([`CHSC6X_PORTRAIT_UI_ROTATION`], `Deg180`) is **explicitly unverified**
-//! pending a portrait four-corner tap test. Neither is derived at runtime from
-//! the display driver's own (stale) orientation accessors.
+//! [`ui_rotation_for`]. BOTH selections are measured by the four-corner tap
+//! test: landscape ([`CHSC6X_LANDSCAPE_UI_ROTATION`], `Deg270`) as this driver
+//! shipped, and portrait ([`CHSC6X_PORTRAIT_UI_ROTATION`], `Deg0`) after the
+//! half-turn guess was measured to be exactly 180° wrong (see that constant's
+//! doc). Neither is derived at runtime from the display driver's own (stale)
+//! orientation accessors.
 //!
 //! ### The transform runs in exactly ONE stage
 //!
@@ -824,6 +824,12 @@ impl Chsc6xDebouncer {
 /// [`Chsc6xRotation::Deg90`]. That is why [`CHSC6X_UI_ROTATION`] exists as a
 /// named, hardware-verified constant instead of being computed from the
 /// display driver's rotation at runtime.
+///
+/// The **portrait** frame is the measured counter-example to reading that
+/// offset as universal: its display rotation is `Deg0` and the selected
+/// formula is [`Chsc6xRotation::Deg0`] (identity), not the `Deg180` the
+/// "+180" arithmetic suggests — see [`CHSC6X_PORTRAIT_UI_ROTATION`] for the
+/// four-corner tap test that settled it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chsc6xRotation {
     /// Identity: `lx = px`, `ly = py`. Portrait output.
@@ -874,30 +880,32 @@ pub const CHSC6X_LANDSCAPE_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg270;
 /// ([`ui_rotation_for`]) is the path new code should take.
 pub const CHSC6X_UI_ROTATION: Chsc6xRotation = CHSC6X_LANDSCAPE_UI_ROTATION;
 
-/// The **portrait** frame's rotation case — **EXPLICITLY UNVERIFIED**.
+/// The **portrait** frame's rotation case — measured `Deg0` (identity).
 ///
-/// ADR-0018 D1 makes portrait the Heltec's default frame, but the four-corner
-/// tap test that proves a raw→logical mapping has only ever been run in the
-/// landscape frame. The raw controller frame and the portrait logical frame
-/// share an aspect ratio, so the plausible answers are identity (`Deg0`) or a
-/// half-turn (`Deg180`); this value picks `Deg180` because [`CHSC6X_UI_ROTATION`]'s
-/// doc records the raw frame as 180° off the panel's rotation-0 MADCTL
-/// baseline (display `Deg0` ⇒ the "+180" formula).
+/// Provenance: the four-corner tap test was run in BOTH frames on the same
+/// powered board, the measured Heltec **R2** TFT kit (the panel/touch kit
+/// these constants target). Landscape was correct under `Deg270` (see
+/// [`CHSC6X_LANDSCAPE_UI_ROTATION`], verified separately). In portrait under
+/// the previous `Deg180` guess, a tap on the visual top-left activated the
+/// diagonally opposite target — exactly a 180° error, i.e. one step around
+/// the four cases — so the measured selection is this identity case. The
+/// confirmation run after flashing must show every tap landing on the item
+/// touched, in both frames.
 ///
-/// **Do not treat this as measured.** The measurement that resolves it is one
-/// portrait four-corner tap test: if a tap on the visual top-left lands at the
-/// bottom-right, `Deg180` is right; if it lands at the top-left, change this
-/// constant to `Deg0`. Nothing else in this module changes.
-pub const CHSC6X_PORTRAIT_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg180;
+/// The `Deg180` guess carried [`CHSC6X_UI_ROTATION`]'s 180° MADCTL-baseline
+/// reasoning across frames (portrait display `Deg0` ⇒ the "+180" formula).
+/// The tap test falsified that extrapolation: the offset that selects
+/// `Deg270` in landscape does not apply in portrait. Do not re-derive
+/// `Deg180` from it.
+pub const CHSC6X_PORTRAIT_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg0;
 
 /// Select the touch rotation formula for the ACTIVE UI orientation.
 ///
 /// This replaces a fixed `const` at the driver's transform construction: the
 /// same driver now follows the frame the display is actually in, so a
 /// navigation to/from landscape Compose does not leave touch mapped to the
-/// previous frame. `Orientation::Landscape` is the in-tree verified value;
-/// `Orientation::Portrait` is [`CHSC6X_PORTRAIT_UI_ROTATION`], marked
-/// unverified above.
+/// previous frame. Both arms are measured by the four-corner tap test —
+/// `Deg270` in landscape, `Deg0` in portrait — see each constant's doc.
 pub const fn ui_rotation_for(orientation: Orientation) -> Chsc6xRotation {
     match orientation {
         Orientation::Portrait => CHSC6X_PORTRAIT_UI_ROTATION,
@@ -909,9 +917,8 @@ pub const fn ui_rotation_for(orientation: Orientation) -> Chsc6xRotation {
 ///
 /// Callers hold ONE of these (constructed once, defaulted, or overridden from
 /// config) and call [`Chsc6xTransform::to_screen`] on every raw coordinate;
-/// correcting the rotation after hardware bring-up is a change to this
-/// value's `rotation` (or [`CHSC6X_UI_ROTATION`]), never a change at call
-/// sites.
+/// correcting a rotation after a hardware tap test is a change to the
+/// matching [`ui_rotation_for`] constant, never a change at call sites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chsc6xTransform {
     /// Which of the four verified formulas applies. See
@@ -945,8 +952,7 @@ impl Chsc6xTransform {
     ///
     /// The driver calls this whenever the runtime switches frames, so the
     /// transform follows the display instead of staying pinned to the boot
-    /// frame. See [`ui_rotation_for`] for the two constants and the portrait
-    /// verification caveat.
+    /// frame. See [`ui_rotation_for`] for the two measured constants.
     pub const fn for_orientation(orientation: Orientation) -> Self {
         Self::new(ui_rotation_for(orientation), CHSC6X_NATIVE_EXTENT)
     }
@@ -2059,25 +2065,53 @@ mod tests {
     }
 
     #[test]
-    fn orientation_selects_the_landscape_and_portrait_formulas() {
+    fn orientation_selects_the_measured_landscape_and_portrait_formulas() {
+        // These are MEASURED selections, not derived ones. The four-corner
+        // tap test was run in both frames on the same Heltec V4 R2 TFT kit:
+        //   - landscape was correct under `Deg270`, the formula this driver
+        //     has always shipped, so landscape must stay `Deg270`;
+        //   - portrait under the guessed `Deg180` sent every tap to the
+        //     diagonally opposite target (a 180° error), so portrait is the
+        //     identity `Deg0`.
+        // A "simplification" that makes one frame's mapping follow the other,
+        // or re-derives either from the display rotation, contradicts the
+        // tap test and has to say why.
         assert_eq!(
             ui_rotation_for(Orientation::Landscape),
-            CHSC6X_LANDSCAPE_UI_ROTATION
+            Chsc6xRotation::Deg270
         );
+        assert_eq!(ui_rotation_for(Orientation::Portrait), Chsc6xRotation::Deg0);
+        assert_eq!(CHSC6X_LANDSCAPE_UI_ROTATION, Chsc6xRotation::Deg270);
+        assert_eq!(CHSC6X_PORTRAIT_UI_ROTATION, Chsc6xRotation::Deg0);
         assert_eq!(
-            ui_rotation_for(Orientation::Portrait),
-            CHSC6X_PORTRAIT_UI_ROTATION
-        );
-        assert_eq!(
-            CHSC6X_UI_ROTATION, CHSC6X_LANDSCAPE_UI_ROTATION,
+            CHSC6X_UI_ROTATION,
+            Chsc6xRotation::Deg270,
             "the backwards-compatible name must stay the verified landscape value"
         );
-        // The portrait formula is deliberately unverified, but it must at
-        // least produce the portrait extent (the raw frame and the logical
-        // frame share an aspect in portrait).
+
+        // The portrait tap test, as executable assertions: the logical frame
+        // is 240x320, and identity means the raw corner a tap reports IS the
+        // logical corner the user touched. `Deg180` — the value the tap test
+        // rejected — maps those same four raw corners to the diagonally
+        // opposite ones, which is exactly the 180° error that was observed.
         let portrait = Chsc6xTransform::for_orientation(Orientation::Portrait);
         assert_eq!(portrait.screen_extent(), CHSC6X_NATIVE_EXTENT);
-        assert_eq!(portrait.to_screen((0, 0)), (239, 319));
+        for corner in [(0u16, 0u16), (239, 0), (0, 319), (239, 319)] {
+            let logical = (corner.0 as i32, corner.1 as i32);
+            assert_eq!(
+                portrait.to_screen(corner),
+                logical,
+                "portrait: a tap on logical corner {:?} must arrive there",
+                logical
+            );
+        }
+        let rejected = Chsc6xTransform::new(Chsc6xRotation::Deg180, CHSC6X_NATIVE_EXTENT);
+        assert_eq!(
+            rejected.to_screen((0, 0)),
+            (239, 319),
+            "`Deg180` is the half-turn the portrait tap test rejected"
+        );
+
         let landscape = Chsc6xTransform::for_orientation(Orientation::Landscape);
         assert_eq!(landscape.screen_extent(), UI_SCREEN_EXTENT);
         assert_eq!(landscape, Chsc6xTransform::default());

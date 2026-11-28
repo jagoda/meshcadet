@@ -350,18 +350,21 @@ geometry (240×320) and one rotation per frame.
 exactly one stage applies the raw→logical transform, and which stage is a
 board fact — `TOUCH_TRANSFORM_STAGE`, implemented by
 `firmware-core::ui::chsc6x::TouchTransformStage::to_logical`
-(`firmware/src/ui/platform.rs:261-277`). The Heltec's transform is currently a
-fixed constant chosen for the landscape frame
+(`firmware/src/ui/platform.rs:261-277`). At the time of this decision the
+Heltec's transform was a fixed constant chosen for the landscape frame
 (`CHSC6X_UI_ROTATION = Chsc6xRotation::Deg270`,
-`firmware-core/src/ui/chsc6x.rs:865`), whose own doc records it as the current
-best evidence and whose acceptance test is the four-corner tap test. A
-portrait default and a landscape Compose mean the transform must select the
-rotation that matches the active frame, at the **same single stage**, and each
-orientation needs its own four-corner tap test — the acceptance criterion the
-module already states. This ADR fixes the rule (one stage, active frame); it
-does not claim portrait touch is verified. `HELTEC_V4_TFT_KIT_PANEL`'s own doc records that touch
-orientation is not yet verified on that panel ("Touch orientation is NOT yet
-verified").
+`firmware-core/src/ui/chsc6x.rs:881`), whose acceptance test is the
+four-corner tap test. A portrait default and a landscape Compose mean the
+transform must select the rotation that matches the active frame, at the
+**same single stage**, and each orientation needs its own four-corner tap
+test — the acceptance criterion the module already states. This ADR fixes the
+rule (one stage, active frame). **Measured outcome:** the four-corner tap
+test has now been run in both frames on the Heltec V4 R2 TFT kit — landscape
+is correct under `Deg270`, and portrait under the guessed `Deg180` put every
+tap on the diagonally opposite target, making the measured selection `Deg0`.
+`ui_rotation_for` therefore selects a measured case for each orientation, and
+both constants' docs record the provenance. None of that was known at
+decision time; the rule is what this ADR settles.
 
 ### D6 — Compose gets a landscape 10-column QWERTY
 
@@ -739,8 +742,10 @@ used to be.
   the line buffer must be sized for the widest frame. `PanelProfile::rotation`
   becomes a boot-time default rather than the only frame.
 - **Touch has two orientations to verify.** Each needs its own four-corner tap
-  test, and the single-stage transform rule must hold for both. Portrait touch
-  is not yet verified on the Heltec.
+  test, and the single-stage transform rule must hold for both. Both are now
+  measured on the Heltec V4 R2 TFT kit: landscape `Deg270` (correct as
+  shipped), portrait `Deg0` (the `Deg180` guess was 180° off). The
+  single-stage rule holds in both frames.
 - **Portrait is worse where 240 px width binds:** fewer admin rows, earlier
   elision in contact previews, and the splash/unprovisioned 320-wide art needs
   a new 240-wide asset or a deliberate crop (Open question 2).
@@ -751,9 +756,10 @@ used to be.
 **What stays hard.**
 
 - **Hardware-only verification.** The gate renders host rigs, not the firmware.
-  MADCTL switching, panel timing, the 32–34 ms estimate as a real stopwatch
-  reading, and portrait touch all remain device predicates. For the rotation
-  half the instrument is already written: the committed `heltec-probe`
+  MADCTL switching, panel timing, and the 32–34 ms estimate as a real
+  stopwatch reading remain device predicates. (The touch rotation is now
+  measured in both frames — see D5 and the two `chsc6x` constants.) For the
+  rotation half the instrument is already written: the committed `heltec-probe`
   rotation stage logs the stale facts and the trap verdict (§Evidence and
   reproducibility) — it is a run, not a citation, that is missing.
 - **The RF argument is physical.** Antenna position and hand proximity are not
@@ -873,13 +879,15 @@ is not repaid by avoiding a navigation-time rotation.
   size), `:261-277` (`dispatch_touch`, `TOUCH_TRANSFORM_STAGE`, logical frame),
   `:327` (`DISPLAY_WIDTH`-wide line buffer).
 - `firmware-core/src/board.rs:132` (`PanelRotation`), `:205` (`PanelProfile`),
-  `:224` (`logical_size`), `:235` (`T_DECK_PLUS_PANEL`, `Deg90`), `:284`
+  `:224` (`logical_size`), `:235` (`T_DECK_PLUS_PANEL`, `Deg90`), `:285`
   (`HELTEC_V4_TFT_KIT_PANEL`, `Deg90`, native 240×320, the measured
-  `Inverted`/`Rgb` colour chain, and the caveat that touch orientation on that
-  panel is *not* yet verified).
-- `firmware-core/src/ui/chsc6x.rs:865` — `CHSC6X_UI_ROTATION = Deg270`, the
-  landscape-frame transform constant; its doc records the four-corner tap test
-  as the acceptance criterion every orientation must pass.
+  `Inverted`/`Rgb` colour chain, and the measured touch rotation for both
+  frames).
+- `firmware-core/src/ui/chsc6x.rs:881,900,909` — `CHSC6X_UI_ROTATION =
+  Deg270` (the landscape alias), `CHSC6X_PORTRAIT_UI_ROTATION = Deg0`, and
+  `ui_rotation_for` selecting between them; both constants' docs record the
+  four-corner tap-test provenance (landscape passes, the portrait half-turn
+  guess was 180° off).
 - `firmware/src/ui/theme.slint:29-41` — the `PIXEL_SIZES` sync invariant that
   bounds a portrait composition's type-scale choices.
 - `firmware/src/ui/screens/admin_menu.rs` (909 lines) and
