@@ -61,8 +61,15 @@ pub struct ValidatedRegionName {
 
 impl ValidatedRegionName {
     /// The name bytes, without padding.
+    ///
+    /// Clamped against the backing array: every constructor here already
+    /// bounds-checks `name_len` (`decode_set_region` refuses an over-long
+    /// name), so the clamp is unreachable today — but a length field is a
+    /// length field, and a slice built from one must not be the thing that
+    /// panics (`panic = "abort"` firmware turns that into a boot loop) if a
+    /// future caller constructs this from stored bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.name[..self.name_len as usize]
+        &self.name[..(self.name_len as usize).min(self.name.len())]
     }
 }
 
@@ -201,6 +208,23 @@ mod tests {
         let mut buf = [0u8; 1 + MAX_REGION_NAME_LEN];
         let len = encode_set_region(name, &mut buf).expect("valid name encodes");
         buf[..len].to_vec()
+    }
+
+    /// Storage boundary: `as_bytes` slices with a stored length field. A
+    /// forged `name_len` past `REGION_NAME_MAX` must clamp, never panic.
+    #[test]
+    fn validated_region_name_as_bytes_clamps_a_forged_len() {
+        let mut name = [0u8; REGION_NAME_MAX];
+        name[..7].copy_from_slice(b"bayarea");
+        for forged in [REGION_NAME_MAX as u8 + 1, 0x80, 0xFF] {
+            let v = ValidatedRegionName {
+                name,
+                name_len: forged,
+            };
+            assert_eq!(v.as_bytes().len(), REGION_NAME_MAX);
+        }
+        let v = ValidatedRegionName { name, name_len: 7 };
+        assert_eq!(v.as_bytes(), b"bayarea");
     }
 
     #[test]

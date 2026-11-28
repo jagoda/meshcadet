@@ -158,7 +158,12 @@ fn parse_common_fields(blob: &[u8]) -> RuntimeSettings {
     let mut s = RuntimeSettings::default_enabled();
     s.notif_visual = blob[1] != 0;
     s.notif_audible = blob[2] != 0;
-    s.contact_count = blob[3];
+    // Clamped against the array `apply_menu_action` indexes with a
+    // `contact_index` (`contact_telemetry[..MAX_CONTACTS]`): a stale/corrupt
+    // count byte here is metadata, not a fault source, so this store repairs
+    // it rather than discarding the whole blob (which would reset every other
+    // saved preference).
+    s.contact_count = blob[3].min(MAX_CONTACTS as u8);
     s.lock_flags = blob[4];
     for i in 0..MAX_CONTACTS {
         s.contact_telemetry[i] = blob[5 + i] != 0;
@@ -542,5 +547,27 @@ mod tests {
         blob[V1_BLOB_LEN + 1] = hi;
         let restored = deserialize(&blob).expect("valid blob");
         assert_eq!(restored.lock_timeout_s, LOCK_TIMEOUT_MIN_S);
+    }
+
+    /// Storage boundary: `contact_count` is a stored `u8` that every
+    /// `contact_telemetry[..]` consumer indexes with. A stale/oversized byte
+    /// must be clamped to the array's capacity rather than loaded verbatim.
+    #[test]
+    fn deserialize_clamps_out_of_range_contact_count() {
+        for raw in [MAX_CONTACTS as u8 + 1, 64, 0xFF] {
+            let mut blob = [0u8; BLOB_LEN];
+            blob[0] = VERSION;
+            blob[3] = raw;
+            let restored = deserialize(&blob).expect("valid blob");
+            assert_eq!(
+                restored.contact_count, MAX_CONTACTS as u8,
+                "contact_count {raw} must clamp to MAX_CONTACTS"
+            );
+        }
+        // In-range values are preserved unchanged.
+        let mut blob = [0u8; BLOB_LEN];
+        blob[0] = VERSION;
+        blob[3] = 7;
+        assert_eq!(deserialize(&blob).unwrap().contact_count, 7);
     }
 }
