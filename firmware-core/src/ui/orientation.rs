@@ -114,6 +114,38 @@ impl OrientationScreen {
     }
 }
 
+/// The two frame targets of one lock presentation, as returned by
+/// [`BoardOrientationPolicy::lock_frame_transition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockFrameTransition {
+    /// Frame to apply on lock entry — the frame the lock overlay is composed
+    /// for.
+    pub lock: Orientation,
+    /// Frame to apply on unlock — the frame the retained `active_screen` is
+    /// composed for.
+    pub restore: Orientation,
+}
+
+impl LockFrameTransition {
+    /// `true` when presenting the lock requires a runtime frame change on this
+    /// board's panel.
+    ///
+    /// `false` means lock entry and unlock both leave the panel alone: either
+    /// the lock and the underlying screen share a frame (every portrait Heltec
+    /// screen), or the board has one fixed frame at all (the T-Deck, where
+    /// [`BoardOrientationPolicy::rotation_for`] is `None` too).
+    pub const fn requires_rotation(self) -> bool {
+        // Spelled as a pair match (not `lock != restore`): `Orientation` has no
+        // const `PartialEq`, and this form is what clippy's
+        // `match_like_matches_macro` asks for.
+        !matches!(
+            (self.lock, self.restore),
+            (Orientation::Portrait, Orientation::Portrait)
+                | (Orientation::Landscape, Orientation::Landscape)
+        )
+    }
+}
+
 /// The orientation policy for one board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardOrientationPolicy {
@@ -156,6 +188,36 @@ impl BoardOrientationPolicy {
     /// frame. The splash precedes it but shares this frame.
     pub const fn boot_orientation(self) -> Orientation {
         self.orientation_for(OrientationScreen::ContactList)
+    }
+
+    /// The frame the screen-lock overlay is composed for — always
+    /// [`OrientationScreen::Lock`]'s own frame.
+    ///
+    /// The lock is not a navigation target: it is presented over whatever
+    /// screen happened to be up when it tripped, and `firmware/src/ui/mod.rs`
+    /// presents it WITHOUT rebuilding that retained screen (screen-lock plan
+    /// D3). It therefore cannot inherit the underlying screen's frame — the
+    /// one screen whose frame differs here is Compose (landscape, ADR-0018
+    /// D6), and a lock tripping with Compose up must still show the portrait
+    /// keypad it was composed for rather than a clipped one.
+    pub const fn lock_orientation(self) -> Orientation {
+        self.orientation_for(OrientationScreen::Lock)
+    }
+
+    /// The pair of frames one lock presentation owns: [`LockFrameTransition::lock`]
+    /// on lock entry and [`LockFrameTransition::restore`] when unlocking back
+    /// to `screen`.
+    ///
+    /// One function returns both halves so a caller cannot rotate on entry and
+    /// forget to rotate back (or the reverse): `UiRuntime::trip_lock` applies
+    /// `lock`, `UiRuntime::unlock` applies `restore`, and the two host tests at
+    /// the bottom of this module pin the results for both boards — including
+    /// that neither frame moves at all on the fixed-frame T-Deck.
+    pub const fn lock_frame_transition(self, screen: OrientationScreen) -> LockFrameTransition {
+        LockFrameTransition {
+            lock: self.orientation_for(OrientationScreen::Lock),
+            restore: self.orientation_for(screen),
+        }
     }
 
     /// The MADCTL rotation to apply for `orientation`, or `None` when this
@@ -278,5 +340,84 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), OrientationScreen::ALL.len());
+    }
+
+    // ── Lock frame: the lock is always presented in its own composed frame ────────
+    //
+    // `UiRuntime::trip_lock` applies `lock` and `UiRuntime::unlock` applies
+    // `restore` through the one runtime-rotation entry point
+    // (`apply_orientation`), so these two tests pin the exact frame values
+    // those call sites apply. The failure they exist to prevent is the one a
+    // pure screen table cannot: a lock that trips while Compose is up must
+    // still be presented portrait, or the keypad a user has to type the
+    // unlock code into is laid out against the wrong frame.
+
+    #[test]
+    fn heltec_lock_entry_forces_the_locks_own_portrait_frame() {
+        let policy = BoardOrientationPolicy::for_board(BoardId::HeltecV4);
+        assert_eq!(policy.lock_orientation(), Orientation::Portrait);
+
+        for &screen in OrientationScreen::ALL {
+            let transition = policy.lock_frame_transition(screen);
+            assert_eq!(
+                transition.lock,
+                Orientation::Portrait,
+                "a lock tripped from {} must be presented in the portrait frame it was \
+                 composed for",
+                screen.name()
+            );
+            assert_eq!(
+                policy.rotation_for(transition.lock),
+                Some(PanelRotation::Deg0),
+                "the lock frame must resolve to a real MADCTL switch on the Heltec \
+                 (screen {})",
+                screen.name()
+            );
+            assert_eq!(
+                transition.restore,
+                policy.orientation_for(screen),
+                "unlocking back to {} must restore that screen's own frame",
+                screen.name()
+            );
+        }
+
+        // Compose is the one screen whose own frame is landscape — the exact
+        // clipped-keypad case: locking from Compose must rotate the panel back
+        // to portrait on entry, and rotate it to landscape again on unlock.
+        let from_compose = policy.lock_frame_transition(OrientationScreen::Compose);
+        assert_eq!(from_compose.lock, Orientation::Portrait);
+        assert_eq!(from_compose.restore, Orientation::Landscape);
+        assert!(
+            from_compose.requires_rotation(),
+            "locking from Compose must rotate the panel: entry portrait -> exit landscape"
+        );
+    }
+
+    #[test]
+    fn tdeck_lock_presentation_never_rotates() {
+        let policy = BoardOrientationPolicy::for_board(BoardId::TDeckPlus);
+        assert_eq!(policy.lock_orientation(), Orientation::Landscape);
+
+        for &screen in OrientationScreen::ALL {
+            let transition = policy.lock_frame_transition(screen);
+            assert_eq!(
+                transition.lock,
+                Orientation::Landscape,
+                "T-Deck lock from {} must stay in the one landscape frame",
+                screen.name()
+            );
+            assert_eq!(transition.restore, Orientation::Landscape);
+            assert!(
+                !transition.requires_rotation(),
+                "T-Deck lock from {} must not ask the display to rotate",
+                screen.name()
+            );
+            assert_eq!(
+                policy.rotation_for(transition.lock),
+                None,
+                "T-Deck lock from {} must never resolve to a MADCTL switch",
+                screen.name()
+            );
+        }
     }
 }

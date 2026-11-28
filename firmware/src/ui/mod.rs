@@ -2840,6 +2840,14 @@ impl<'d> UiRuntime<'d> {
         // tick while locked is cheap in the common case and self-heals a
         // transient construction failure without a dedicated retry timer.
         if self.locked {
+            // Lock frame: keep the overlay's composed frame pinned for as long as the
+            // lock is up. `trip_lock` sets it, and this re-checks it every tick
+            // for the same defense-in-depth reason the overlay itself is
+            // re-shown below: a navigation racing the lock (e.g. the boot-splash
+            // dismissal landing on ContactList after a boot-locked BootSeed)
+            // must not be able to leave the keypad laid out against a frame it
+            // was not composed for.
+            self.ensure_lock_frame();
             if self.lock_screen.is_none() {
                 self.construct_lock_screen();
             }
@@ -4366,12 +4374,50 @@ impl<'d> UiRuntime<'d> {
         self.unread.values().sum::<u32>() as i32
     }
 
+    /// Present the lock overlay in the frame it was composed for.
+    ///
+    /// The lock is an OVERLAY over a retained `active_screen` (plan D3), not a
+    /// navigation target, so it must not inherit the underlying screen's frame:
+    /// on the Heltec every screen is portrait except Compose (ADR-0018 D6), and
+    /// a lock that tripped while Compose was up would otherwise leave the
+    /// keypad laid out against a 320x240 landscape frame — clipped, on the one
+    /// screen a user must type the unlock code into. Entering through
+    /// [`Self::apply_orientation`] (the one runtime-rotation entry point,
+    /// ADR-0018 D1/D5) is what makes the overlay's frame and the panel's frame
+    /// the same thing by construction.
+    ///
+    /// No-op when the panel is already in the lock's frame — every screen but
+    /// Compose on the Heltec, and every screen on the fixed-frame T-Deck, where
+    /// `firmware_core::ui::orientation`'s `LockFrameTransition` reports the one
+    /// landscape frame for both halves (pinned by
+    /// `tdeck_lock_presentation_never_rotates`, so no display work happens
+    /// there).
+    fn ensure_lock_frame(&mut self) {
+        let transition =
+            ORIENTATION_POLICY.lock_frame_transition(self.active_screen.orientation_screen());
+        if self.active_orientation == transition.lock {
+            return;
+        }
+        if let Err(e) = self.apply_orientation(transition.lock) {
+            log::error!(
+                "ui: could not present the lock screen in its {:?} frame: {:?}",
+                transition.lock,
+                e,
+            );
+        }
+    }
+
     /// Trip the screen lock (plan D3/D4): hide whatever is currently shown
     /// (retaining it, untouched, in `active_screen` for [`Self::unlock`] to
     /// re-show later) and present a freshly-built lock overlay in its place.
     /// No-op if already locked (mirrors `idle_lock_due`'s own "already
     /// locked" no-op arm — defensive, since this is called from more than
     /// one site: the idle-timeout check and the boot-locked BootSeed arm).
+    ///
+    /// Lock frame: the overlay is presented in ITS OWN frame, never the retained
+    /// screen's — see [`Self::ensure_lock_frame`]. This is the lock-entry half
+    /// of the transition `firmware_core::ui::orientation::LockFrameTransition`
+    /// describes; [`Self::unlock`] applies the other half.
     ///
     /// Does NOT reset `last_activity_ms` — an idle-triggered trip should not
     /// silently extend the very timeout it just fired (there is nothing to
@@ -4398,6 +4444,11 @@ impl<'d> UiRuntime<'d> {
         }
         self.hide_active_screen();
         self.locked = true;
+        // Lock frame: rotate to the lock's own composed frame BEFORE the overlay is
+        // constructed, so it is built against the frame it will be laid out
+        // in (this is a real MADCTL switch only when Compose was the screen up
+        // at lock time — see `ensure_lock_frame`).
+        self.ensure_lock_frame();
         self.construct_lock_screen();
         self.window.request_redraw();
     }
@@ -4459,6 +4510,20 @@ impl<'d> UiRuntime<'d> {
         self.lock_lockout_s = 0;
         self.lock_countdown_last_shown_s = None;
         self.lock_digits.borrow_mut().clear();
+        // Lock frame: restore the RETAINED screen's own frame — the exact reverse of
+        // `ensure_lock_frame`'s lock-entry switch, from the same
+        // `LockFrameTransition` (`.restore`). A no-op unless the lock tripped
+        // while a differently-framed screen (Compose) was up, and always a
+        // no-op on the T-Deck.
+        let transition =
+            ORIENTATION_POLICY.lock_frame_transition(self.active_screen.orientation_screen());
+        if let Err(e) = self.apply_orientation(transition.restore) {
+            log::error!(
+                "ui: could not restore the unlocked screen's {:?} frame: {:?}",
+                transition.restore,
+                e,
+            );
+        }
         self.show_active_screen();
         self.window.request_redraw();
         self.last_activity_ms = now_ms;
