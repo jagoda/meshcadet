@@ -50,6 +50,16 @@ i-slint-core = { version = "=1.16.1", default-features = false, features = [
 # own host unit tests pass in isolation.
 protocol = { workspace = true }
 
+# The Heltec compose rig emulates `UiRuntime::handle_osk_key` (`compose_heltec_promo`)
+# and therefore drives the REAL pure decisions that arm uses —
+# `osk_key_action` to classify an on-screen-keyboard payload and
+# `ComposeSendLatch` for the Return gate + one-send-per-instance budget —
+# rather than a rig-local paraphrase that could silently drift from the
+# firmware. Pure `std`, no esp-idf/Slint dependency (see
+# `docs/adr/0005-firmware-core-extraction.md`); same path-dep shape as
+# `ui_perf` / `perf_loop_model`.
+firmware-core = { path = "../firmware-core" }
+
 [build-dependencies]
 # Added for its EFFECT on the host compilation graph, not because build.rs
 # calls it directly — see firmware/Cargo.toml's own identical comment for

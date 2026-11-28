@@ -193,7 +193,9 @@ pub mod compose_promo;
 /// not compile. Deliberately outside the golden gate's `RIGS` (the committed
 /// T-Deck baseline must stay untouched); bound to the firmware by
 /// `xtask verify-screen-markup-drift`, with its own assertions in
-/// `tests/compose_heltec_osk.rs` and a committed PNG under `docs/renders/`.
+/// `tests/compose_heltec_osk.rs` (layout/editing) and
+/// `tests/compose_heltec_go.rs` (the GO send affordance and its sequencing),
+/// plus a committed PNG under `docs/renders/`.
 /// See that module's own doc for the gating and the pixel arithmetic.
 pub mod compose_heltec_promo;
 

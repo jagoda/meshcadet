@@ -161,7 +161,7 @@ use firmware_core::ui::compose::{compose_return_should_send, send_nav_deferral_e
 // unconditionally would leave the T-Deck build with an unused-import warning
 // for code it must not contain.
 #[cfg(feature = "board-heltec-v4")]
-use firmware_core::ui::compose::{osk_key_action, OskKeyAction};
+use firmware_core::ui::compose::{osk_key_action, ComposeSendLatch, OskKeyAction};
 use firmware_core::ui::keyboard::{keyboard_drain_should_stop, message_view_compose_seed};
 use firmware_core::ui::message_view::incoming_message_is_unread;
 use firmware_core::ui::orientation::{
@@ -928,12 +928,22 @@ pub struct UiRuntime<'d> {
     /// `handle_osk_key`.
     #[cfg(feature = "board-heltec-v4")]
     pending_osk_key: std::rc::Rc<std::cell::RefCell<Option<String>>>,
-    /// Latch raised by the on-screen keyboard's GO key (and only there) so a
-    /// second tap inside the same deferred-navigation window cannot queue a
-    /// duplicate send — the on-screen sibling of `ComposeScreenUi`'s own
-    /// `sent` latch on the T-Deck's Send pill.
+    /// The one-send-per-Compose-instance budget the on-screen keyboard's GO
+    /// key spends — the on-screen sibling of the T-Deck Send pill's `sent`
+    /// latch (`screens/compose.rs`'s markup).
+    ///
+    /// Deliberately a pure `firmware_core::ui::compose::ComposeSendLatch`
+    /// rather than the bare bool this field used to be: the latch must be
+    /// flipped by an ACCEPTED send (the draft passes
+    /// `compose_return_should_send`'s trim gate), never by the tap that asked
+    /// for one. The previous bool was set optimistically by the screen's
+    /// markup before the gate ran, so an empty or whitespace-only GO tap
+    /// consumed the whole instance — after which the GO key was dead for the
+    /// rest of that Compose session (the GO-latch bug). See the latch's own
+    /// doc for the invariant, and [`Self::handle_osk_key`] for the one call
+    /// site. Reset by `navigate_to_compose` for each fresh screen instance.
     #[cfg(feature = "board-heltec-v4")]
-    osk_return_latched: bool,
+    osk_send_latch: ComposeSendLatch,
     /// Deadline (`now_ms`) at which `step()` should perform the Compose →
     /// MessageView navigation that nav code `6` used to fire immediately.
     ///
@@ -1553,7 +1563,7 @@ impl<'d> UiRuntime<'d> {
             #[cfg(feature = "board-heltec-v4")]
             pending_osk_key: std::rc::Rc::new(std::cell::RefCell::new(None)),
             #[cfg(feature = "board-heltec-v4")]
-            osk_return_latched: false,
+            osk_send_latch: ComposeSendLatch::new(),
             deferred_message_view_nav_at_ms: None,
             pending_compose_seed: None,
             gps_status: gps::GpsStatus::never(),
@@ -4573,24 +4583,31 @@ impl<'d> UiRuntime<'d> {
             OskKeyAction::Insert(text) => self.window.dispatch_key(text.into()),
             OskKeyAction::Backspace => self.window.dispatch_key(payload.into()),
             OskKeyAction::Return => {
-                // The GO key's own `sent` latch already stops a second tap
-                // from reaching this arm; this latch additionally guards the
-                // queued path across the one-step hand-off.
-                if self.osk_return_latched {
-                    return;
-                }
+                // The GO key is the touch form of the physical Return key, so
+                // it goes through the SAME two gates that arm uses — the
+                // trim gate (`compose_return_should_send`, evaluated inside
+                // the latch) and the one-send-per-instance budget that stops
+                // a duplicate inside the ~450 ms deferred-navigation window.
+                //
+                // Both live here rather than in the screen's markup on
+                // purpose: the markup cannot see the trimmed draft, so a
+                // latch it flipped at tap time could not tell an accepted
+                // send from an empty tap — the GO-latch bug. `try_accept`
+                // latches only when this call actually sends, so an empty or
+                // whitespace-only GO is a total no-op (no send, no nav, no
+                // latch) and a later, real draft still sends.
                 let draft = screen.get_draft();
-                if compose_return_should_send(&draft) {
+                if self.osk_send_latch.try_accept(&draft) {
                     log::info!(
                         "ui: compose GO/Return pressed ({} chars) -> send + MessageView",
                         draft.len(),
                     );
-                    self.osk_return_latched = true;
                     *self.pending_compose_text.borrow_mut() = Some(draft);
                     self.pending_nav.set(6);
                 } else {
                     log::info!(
-                        "ui: compose GO/Return on empty/whitespace draft — ignored (no send)",
+                        "ui: compose GO/Return ignored — empty/whitespace draft (no send, \
+                         no latch) or a duplicate tap inside the deferred-nav window",
                     );
                 }
             }
@@ -4683,11 +4700,12 @@ impl<'d> UiRuntime<'d> {
         // queue exists at all (same boundary pattern as `pending_nav`).
         #[cfg(feature = "board-heltec-v4")]
         {
-            // A fresh Compose instance re-arms the GO latch (there is no Send
-            // button on this frame; see `handle_osk_key`) and starts with an
-            // empty payload queue, so a key queued against the previous
-            // instance can never land in the new draft.
-            self.osk_return_latched = false;
+            // A fresh Compose instance re-arms the GO send budget (the
+            // on-screen sibling of the T-Deck's `sent: false` on a newly
+            // constructed screen) and starts with an empty payload queue, so
+            // a key queued against the previous instance can never land in
+            // the new draft.
+            self.osk_send_latch.reset();
             *self.pending_osk_key.borrow_mut() = None;
 
             let slot = self.pending_osk_key.clone();

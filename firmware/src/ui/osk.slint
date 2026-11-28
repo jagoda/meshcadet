@@ -83,6 +83,11 @@ component KeyCap inherits Rectangle {
     // The return key: gold when it will send, flat when the draft is empty.
     in property <bool> primary: false;
     in property <bool> armed: false;
+    // Hit-test gate, the direct equivalent of the T-Deck Send pill's
+    // `TouchArea.enabled: draft != ""`: a disabled key has no touch target at
+    // all, so a tap produces no callback, no pressed feedback and no state
+    // change. Only the return key uses it (see `OnScreenKeyboard`'s GO cap).
+    in property <bool> enabled: true;
 
     callback pressed;
 
@@ -106,7 +111,7 @@ component KeyCap inherits Rectangle {
             vertical-alignment: center;
             color: touch.pressed || (root.primary && root.armed)
                 ? Theme.bg-space
-                : Theme.text-primary;
+                : (root.enabled ? Theme.text-primary : Theme.text-secondary);
             // The space bar is mostly empty by definition; its label is a
             // hint, not the key's content.
             opacity: root.label == "space" ? 0.55 : 1.0;
@@ -116,13 +121,21 @@ component KeyCap inherits Rectangle {
     touch := TouchArea {
         width: parent.width;
         height: parent.height;
+        enabled: root.enabled;
         clicked => { root.pressed(); }
     }
 }
 
 export component OnScreenKeyboard inherits Rectangle {
-    // True when the draft has content the Return key would send — the same
-    // "armed" affordance the T-Deck's Send pill has.
+    // True when the draft has content the Return key would send. This single
+    // property is the GO key's whole enabled/visual state — armed (gold, touch
+    // target live) when the draft is non-empty, flat `surface-raised` with a
+    // secondary label and NO touch target when it is empty, exactly like the
+    // T-Deck Send pill (`enabled: draft != ""`).
+    //
+    // Invariant: this is a pure function of the draft, never of interaction
+    // history. An empty or whitespace-only GO tap cannot latch anything, so
+    // typing a real message immediately re-arms the key.
     in property <bool> send-armed: false;
 
     // Printable text to insert (one grapheme, or " " for space).
@@ -131,7 +144,11 @@ export component OnScreenKeyboard inherits Rectangle {
     // Backspace key event, which deletes the selection when there is one and
     // the previous character otherwise.
     callback backspace;
-    // Return: send the draft, exactly as the physical Return does.
+    // Return: send the draft, exactly as the physical Return does. Only
+    // emitted when `send-armed` (the GO key is disabled otherwise); refusing
+    // an empty/whitespace draft is the shared Return gate's job in Rust
+    // (`UiRuntime::handle_osk_key` -> `compose_return_should_send`), which is
+    // also where the one-send-per-instance latch lives.
     callback enter;
 
     // Width is assigned by the compose screen's VerticalLayout; the height is
@@ -266,6 +283,13 @@ export component OnScreenKeyboard inherits Rectangle {
         label: "GO";
         primary: true;
         armed: root.send-armed;
+        // Behavioural half of the T-Deck Send pill's convention: an empty
+        // draft has no send affordance at all, not merely an unarmed-looking
+        // one. This is why an empty GO tap can never reach the screen (and so
+        // can never latch the send budget) in the first place; the trim gate
+        // and the one-send-per-instance latch stay in Rust, where the
+        // whitespace decision is made.
+        enabled: root.send-armed;
         pressed => { root.enter(); }
     }
 }

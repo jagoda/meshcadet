@@ -27,9 +27,24 @@
 //! unchanged (the proof that this change is invisible on the T-Deck), and
 //! (b) this rig is still tied to the firmware by the drift guard, so the
 //! pixels the owner reviews cannot be stale copies. Its own assertions live in
-//! `ui_sim/tests/compose_heltec_osk.rs` as layout/interaction invariants (frame
-//! size, key-cell geometry, pressed colour, draft painted in its strip,
-//! caret-following scroll) rather than a whole-frame hash.
+//! `ui_sim/tests/compose_heltec_osk.rs` (frame size, key-cell geometry, pressed
+//! colour, draft painted in its strip, caret-following scroll) and
+//! `ui_sim/tests/compose_heltec_go.rs` (the GO key's enabled state and send
+//! sequencing) rather than in a whole-frame hash.
+//!
+//! # The emulated runtime, and why it uses the real pure decisions
+//!
+//! A tap's payload does not act on the markup directly: on the device it is
+//! queued (`UiRuntime::pending_osk_key`) and drained by `UiRuntime::step()` into
+//! `handle_osk_key`. [`ComposeHeltecPromoFrame`] reproduces that hand-off
+//! (queue on the callback, drain after the release) and deliberately calls the
+//! SAME pure code the runtime does — `firmware_core::ui::compose::osk_key_action`
+//! to classify the payload and `firmware_core::ui::compose::ComposeSendLatch`
+//! for the Return arm's trim gate + one-send-per-instance budget. So the
+//! `empty GO -> type -> GO` retry sequence and the deferred-navigation
+//! duplicate guard tested here are the firmware's transitions, not the rig's
+//! paraphrase of them. (The Slint half is bound to the firmware by the drift
+//! guard; the pure half is literally the same crate.)
 //!
 //! # Geometry (the numbers the tests and the PNG rely on)
 //!
@@ -52,10 +67,11 @@
 //! Runs in its own process (one Slint `Platform` per process — see the other
 //! render modules' docs).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
+use firmware_core::ui::compose::{osk_key_action, ComposeSendLatch, OskKeyAction};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{LogicalPosition, PhysicalSize};
@@ -218,10 +234,12 @@ slint::slint! {
 
         in-out property <string> draft;   // two-way bound to the draft field
 
-        // The T-Deck Send button's latch: only one send per screen instance,
-        // because the Compose screen outlives the send tap by the ~450 ms
-        // deferred navigation. GO must not fire twice in that window either.
-        in-out property <bool> sent: false;
+        // The T-Deck Send pill's `sent` latch has no sibling here. The one
+        // send per Compose instance is enforced at the point where a send is
+        // ACCEPTED (`firmware_core::ui::compose::ComposeSendLatch`, called by
+        // `UiRuntime::handle_osk_key`), not at tap time: see this module's
+        // "The send affordance" section for why a markup-side latch is the
+        // unusable-without-the-trim-gate shape of the original GO bug.
 
         // Exposed for the host rig: the draft viewport's scroll offset must
         // move when a long draft's caret is moved (see `DraftField`).
@@ -301,7 +319,13 @@ slint::slint! {
             // height instead.
             if !read_only : OnScreenKeyboard {
                 height: 156px;
-                send-armed: !draft.is-empty && !root.sent;
+                // The GO key's entire enabled/visual state, and nothing else:
+                // the T-Deck Send pill's `draft != ""` convention, so the key
+                // has no touch target (and no gold face) until there is
+                // something to send. Purely draft-derived — no latch, no
+                // interaction history. (`read_only` needs no term here: it
+                // removes the whole sheet above.)
+                send-armed: draft != "";
 
                 key(text) => {
                     // Re-focus after the tap: the OSK's cells are not
@@ -315,11 +339,15 @@ slint::slint! {
                     root.osk_delete();
                 }
                 enter => {
-                    if (!root.sent) {
-                        root.sent = true;
-                        field.take-focus();
-                        root.osk_return();
-                    }
+                    // No latch here: `send-armed` already guarantees a
+                    // non-empty draft (the key is disabled otherwise), and
+                    // the whitespace trim gate plus the one-send-per-instance
+                    // budget are decided where they can be decided — in
+                    // `UiRuntime::handle_osk_key`. Latching on the tap is
+                    // exactly the bug: it spends the instance's send before
+                    // anyone knows whether this tap was one.
+                    field.take-focus();
+                    root.osk_return();
                 }
             }
         }
@@ -331,12 +359,27 @@ slint::slint! {
 pub struct ComposeHeltecPromoFrame {
     window: Rc<MinimalSoftwareWindow>,
     ui: ComposeScreenUi,
-    /// Incremented by the GO key's `osk_return` callback. The firmware wires
-    /// that callback to `UiRuntime::handle_osk_key`'s intercepted-Return arm
-    /// (send + nav code 6); the rig has no runtime, so the test asserts the
-    /// callback fired — and that the screen's own `sent` latch stops a second
-    /// tap from firing it again in the deferred-navigation window.
-    return_presses: Rc<Cell<u32>>,
+    /// Queue-of-one, exactly like `UiRuntime::pending_osk_key`: the Slint
+    /// callbacks fire inside the pointer event (where the runtime cannot
+    /// borrow itself), so they only stash the payload; [`Self::drain_osk_key`]
+    /// then routes it the way `UiRuntime::step()` does.
+    pending_osk_key: Rc<RefCell<Option<String>>>,
+    /// The real `UiRuntime::osk_send_latch` state machine
+    /// (`firmware_core::ui::compose::ComposeSendLatch`), so the
+    /// deferred-navigation duplicate guard under test is the firmware's code
+    /// and not a paraphrase of it. Reset by [`Self::new_compose_instance`],
+    /// exactly as `UiRuntime::navigate_to_compose` resets it.
+    send_latch: Rc<RefCell<ComposeSendLatch>>,
+    /// Drafts the emulated runtime accepted for sending — the count a real
+    /// `handle_osk_key` Return arm would have stashed for nav code `6`.
+    sends: Rc<Cell<u32>>,
+    /// How many times the OSK's GO key emitted `osk_return` at all, i.e. how
+    /// often the touch target was LIVE. Distinct from [`Self::sends`] on
+    /// purpose: a disabled GO key never emits (no callback, no pressed
+    /// feedback), while an armed-but-whitespace GO emits and is then refused by
+    /// the trim gate. Collapsing the two is exactly what let the old test pass
+    /// over the GO-latch bug.
+    go_emissions: Rc<Cell<u32>>,
 }
 
 impl ComposeHeltecPromoFrame {
@@ -355,21 +398,33 @@ impl ComposeHeltecPromoFrame {
 
         // Emulate the firmware's routing (`UiRuntime::handle_osk_key`) so the
         // test exercises the real `TextInput` editing semantics rather than a
-        // rig-only stub: printable payloads and delete become the exact
-        // `WindowEvent::KeyPressed`/`KeyReleased` pairs the physical T-Deck
-        // keyboard feeds, and return is recorded.
-        let win = window.clone();
-        ui.on_osk_key(move |text| dispatch_key(&win, text.as_ref()));
-        let win = window.clone();
-        ui.on_osk_delete(move || dispatch_key(&win, "\u{8}"));
-        let return_presses = Rc::new(Cell::new(0));
-        let flag = return_presses.clone();
-        ui.on_osk_return(move || flag.set(flag.get() + 1));
+        // rig-only stub: each OSK callback queues its payload exactly as the
+        // firmware's `'static` closures do, and `drain_osk_key` classifies it
+        // with the SAME `osk_key_action` the runtime uses.
+        let pending_osk_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        // Taps on the GO cell, so a test can tell "the key is disabled" (no
+        // emission at all) from "the key is armed but the draft is refused".
+        // Counted in the same handler that queues the payload: a second
+        // `on_osk_return` registration would replace this one, not stack.
+        let go_emissions = Rc::new(Cell::new(0));
+        let slot = pending_osk_key.clone();
+        ui.on_osk_key(move |text| *slot.borrow_mut() = Some(text.to_string()));
+        let slot = pending_osk_key.clone();
+        ui.on_osk_delete(move || *slot.borrow_mut() = Some(String::from('\u{8}')));
+        let slot = pending_osk_key.clone();
+        let count = go_emissions.clone();
+        ui.on_osk_return(move || {
+            count.set(count.get() + 1);
+            *slot.borrow_mut() = Some(String::from('\n'));
+        });
 
         ComposeHeltecPromoFrame {
             window,
             ui,
-            return_presses,
+            pending_osk_key,
+            send_latch: Rc::new(RefCell::new(ComposeSendLatch::new())),
+            sends: Rc::new(Cell::new(0)),
+            go_emissions,
         }
     }
 
@@ -398,8 +453,36 @@ impl ComposeHeltecPromoFrame {
         self.ui.get_draft_scroll_y()
     }
 
-    pub fn return_presses(&self) -> u32 {
-        self.return_presses.get()
+    /// Number of drafts the emulated runtime accepted for sending — i.e. how
+    /// many times `UiRuntime::handle_osk_key`'s Return arm would have stashed
+    /// a draft and signalled nav code `6`.
+    pub fn sends(&self) -> u32 {
+        self.sends.get()
+    }
+
+    /// How many times the GO key emitted `osk_return`, whether or not the
+    /// draft was accepted. `0` after a tap on an empty draft means the key
+    /// really was disabled (no touch target), not merely gated downstream.
+    pub fn go_emissions(&self) -> u32 {
+        self.go_emissions.get()
+    }
+
+    /// Is this Compose instance's single send spent? Mirrors
+    /// `UiRuntime::osk_send_latch.is_spent()`.
+    pub fn send_latch_spent(&self) -> bool {
+        self.send_latch.borrow().is_spent()
+    }
+
+    /// Emulate `UiRuntime::navigate_to_compose` opening a FRESH Compose
+    /// screen: a new instance starts with an unspent send budget and an empty
+    /// OSK payload queue (the real one constructs a new `ComposeScreenUi` and
+    /// resets both). The rig cannot construct a second `ComposeScreenUi` — one
+    /// Slint `Platform` per process — so it reuses the markup and resets only
+    /// the per-instance runtime state, which is what the firmware's reset
+    /// does too.
+    pub fn new_compose_instance(&self) {
+        self.send_latch.borrow_mut().reset();
+        *self.pending_osk_key.borrow_mut() = None;
     }
 
     /// Simulate a real touch tap (press + release at one point) at logical
@@ -420,6 +503,8 @@ impl ComposeHeltecPromoFrame {
             });
     }
 
+    /// Release, then drain whatever the tap queued — the hand-off
+    /// `UiRuntime::step()` performs on the tick after the gesture.
     pub fn release(&self, x: f32, y: f32) {
         self.window
             .window()
@@ -427,6 +512,29 @@ impl ComposeHeltecPromoFrame {
                 position: LogicalPosition::new(x, y),
                 button: PointerEventButton::Left,
             });
+        self.drain_osk_key();
+    }
+
+    /// The rig's stand-in for `UiRuntime::handle_osk_key`: classify the one
+    /// queued payload with the same `osk_key_action`, route insert/backspace
+    /// into the real `TextInput` as the physical keyboard's
+    /// `KeyPressed`/`KeyReleased` pair, and run the Return arm through the
+    /// real `ComposeSendLatch` (which is where the one-send-per-instance and
+    /// empty/whitespace-and-no-latch rules live).
+    fn drain_osk_key(&self) {
+        let Some(payload) = self.pending_osk_key.borrow_mut().take() else {
+            return;
+        };
+        match osk_key_action(&payload) {
+            OskKeyAction::Insert(text) => dispatch_key(&self.window, text),
+            OskKeyAction::Backspace => dispatch_key(&self.window, &payload),
+            OskKeyAction::Return => {
+                let draft = self.get_draft();
+                if self.send_latch.borrow_mut().try_accept(&draft) {
+                    self.sends.set(self.sends.get() + 1);
+                }
+            }
+        }
     }
 
     /// Advance Slint's animation clock and render one frame.

@@ -98,10 +98,46 @@
 //!   `trigger_rocket` stays as a documented no-op for the shared API.
 //!
 //! What *is* carried over from `compose.rs`: the read-only gate (banner +
-//! non-editable draft + no sending), the `sent` latch that stops a second
-//! send inside the 450 ms deferred-navigation window, `move_cursor_to_end`
-//! for keypress-seeded drafts, the full-window starfield backdrop, and the
-//! shared `StatusBar`.
+//! non-editable draft + no sending), `move_cursor_to_end` for keypress-seeded
+//! drafts, the full-window starfield backdrop, and the shared `StatusBar`.
+//!
+//! # The send affordance: one shared convention, no second latch
+//!
+//! GO is the touch form of the physical Return key, so it sends through the
+//! *same* Rust arm (`UiRuntime::handle_osk_key`'s Return branch, gated by
+//! `compose_return_should_send`). Two of that arm's rules are visible here:
+//!
+//! * **Empty draft means no send affordance.** `send-armed: draft != ""` is
+//!   the GO key's entire enabled/visual state (gold + live touch target vs
+//!   flat `surface-raised` + secondary label + no touch target), byte-for-byte
+//!   the T-Deck Send pill's `enabled: draft != ""` convention. The key does
+//!   not exist as a hit target when the draft is empty, so an empty GO tap
+//!   cannot reach the runtime at all.
+//! * **One send per Compose instance.** The `sent` latch that stops a second
+//!   send inside the ~450 ms deferred-navigation window is NOT a property of
+//!   this markup (see below) — it is `firmware_core::ui::compose::
+//!   ComposeSendLatch`, spent by `UiRuntime::handle_osk_key` only when a send
+//!   is actually accepted, and re-armed by `navigate_to_compose` for each new
+//!   screen instance (the exact lifecycle of `compose.rs`'s `sent: false`).
+//!
+//! # Why the latch is not a Slint property here (the GO-latch bug)
+//!
+//! This composition used to declare `sent` and set it inside the GO `enter`
+//! handler, *before* Rust's empty-draft gate ran, mirroring `compose.rs`'s
+//! `clicked` handler. That is safe on the T-Deck only because its pill is
+//! already `enabled: draft != ""` — a tap on an empty draft is impossible
+//! there. GO is a shared `OnScreenKeyboard` key and had no such gate, so an
+//! empty or whitespace-only GO tap latched `sent` for the life of the Compose
+//! instance, and `if (!root.sent)` then suppressed every later GO: typing a
+//! real message could never send it. Nothing could clear it (the wrapper
+//! exposes no `set_sent`/reset).
+//!
+//! The fix moves the decision to the only place that can evaluate it: the trim
+//! gate in Rust, which knows whether a send happened. The invariant enforced
+//! on both sides is that **the send affordance's enabled state is a pure
+//! function of the draft, not of interaction history** — here
+//! `send-armed: draft != ""`, and in Rust the sole history input is a budget
+//! only an accepted send spends.
 
 slint::slint! {
     import { Theme } from "../theme.slint";
@@ -203,10 +239,12 @@ slint::slint! {
 
         in-out property <string> draft;   // two-way bound to the draft field
 
-        // The T-Deck Send button's latch: only one send per screen instance,
-        // because the Compose screen outlives the send tap by the ~450 ms
-        // deferred navigation. GO must not fire twice in that window either.
-        in-out property <bool> sent: false;
+        // The T-Deck Send pill's `sent` latch has no sibling here. The one
+        // send per Compose instance is enforced at the point where a send is
+        // ACCEPTED (`firmware_core::ui::compose::ComposeSendLatch`, called by
+        // `UiRuntime::handle_osk_key`), not at tap time: see this module's
+        // "The send affordance" section for why a markup-side latch is the
+        // unusable-without-the-trim-gate shape of the original GO bug.
 
         // Exposed for the host rig: the draft viewport's scroll offset must
         // move when a long draft's caret is moved (see `DraftField`).
@@ -286,7 +324,13 @@ slint::slint! {
             // height instead.
             if !read_only : OnScreenKeyboard {
                 height: 156px;
-                send-armed: !draft.is-empty && !root.sent;
+                // The GO key's entire enabled/visual state, and nothing else:
+                // the T-Deck Send pill's `draft != ""` convention, so the key
+                // has no touch target (and no gold face) until there is
+                // something to send. Purely draft-derived — no latch, no
+                // interaction history. (`read_only` needs no term here: it
+                // removes the whole sheet above.)
+                send-armed: draft != "";
 
                 key(text) => {
                     // Re-focus after the tap: the OSK's cells are not
@@ -300,11 +344,15 @@ slint::slint! {
                     root.osk_delete();
                 }
                 enter => {
-                    if (!root.sent) {
-                        root.sent = true;
-                        field.take-focus();
-                        root.osk_return();
-                    }
+                    // No latch here: `send-armed` already guarantees a
+                    // non-empty draft (the key is disabled otherwise), and
+                    // the whitespace trim gate plus the one-send-per-instance
+                    // budget are decided where they can be decided — in
+                    // `UiRuntime::handle_osk_key`. Latching on the tap is
+                    // exactly the bug: it spends the instance's send before
+                    // anyone knows whether this tap was one.
+                    field.take-focus();
+                    root.osk_return();
                 }
             }
         }
