@@ -906,6 +906,14 @@ impl fmt::Display for FemKind {
 pub enum FemMode {
     /// FEM deliberately disabled. TX is refused entirely, including 0 dBm.
     Disabled,
+    /// FEM powered for the receive LNA only. The PA path is never keyed and
+    /// TX is refused exactly as in [`FemMode::Disabled`]. This is the mode a
+    /// receive-only bring-up uses: VFEM and CSD are asserted, CTX is held low,
+    /// and DIO2 may toggle the radio's own TX/RX path select without the PA
+    /// ever being enabled. It exists as a separate variant so the log and the
+    /// board model can distinguish "FEM intentionally off" from "FEM on, LNA
+    /// only, PA forbidden".
+    RxOnly,
     /// FEM powered but the PA is bypassed. Up to 22 dBm is allowed, with
     /// roughly 1 dB of path loss.
     Bypass,
@@ -962,6 +970,16 @@ impl FemMode {
     /// `true` when the mode has been forced off (or is explicitly Disabled).
     pub const fn is_disabled(self) -> bool {
         matches!(self, Self::Disabled)
+    }
+
+    /// `true` when this mode may key the PA / transmit at all.
+    pub const fn is_tx_capable(self) -> bool {
+        matches!(self, Self::Bypass | Self::Pa22 | Self::PaBoost28(_))
+    }
+
+    /// `true` for the RX-only bring-up mode (LNA on, PA path forbidden).
+    pub const fn is_rx_only(self) -> bool {
+        matches!(self, Self::RxOnly)
     }
 
     /// `true` for the opt-in boost path.
@@ -1447,6 +1465,11 @@ pub struct BoardProfile {
     pub fem_pa_path_capable: bool,
     /// SX1262 reference-oscillator supply, in the board's fitted circuit.
     pub radio_tcxo: TcxoVoltage,
+    /// Desired output power at the antenna connector, in dBm. This is the
+    /// board's product fact; the radio drive that produces it depends on the
+    /// fitted FEM and the selected [`FemMode`], so it is derived through
+    /// [`radio_dbm_for_antenna`] rather than programmed directly.
+    pub antenna_power_dbm: u8,
 }
 
 impl BoardProfile {
@@ -1464,6 +1487,16 @@ impl BoardProfile {
         mode: FemMode,
     ) -> Result<u8, RadioClampError> {
         checked_radio_dbm(requested, kind, mode)
+    }
+
+    /// The SX1262 drive that produces this board's desired antenna power
+    /// through `kind` in `mode`.
+    pub const fn radio_dbm_for_antenna(
+        self,
+        kind: FemKind,
+        mode: FemMode,
+    ) -> Result<u8, RadioClampError> {
+        radio_dbm_for_antenna(self.antenna_power_dbm, kind, mode)
     }
 }
 
@@ -1534,7 +1567,7 @@ impl std::error::Error for RadioClampError {}
 /// Rules:
 /// - `FemKind::Unknown` resolves to [`FemMode::Disabled`] for **every**
 ///   requested mode; TX is refused, including 0 dBm.
-/// - `FemMode::Disabled` refuses TX entirely.
+/// - `FemMode::Disabled` and [`FemMode::RxOnly`] refuse TX entirely.
 /// - `FemMode::Bypass` allows the radio's own 22 dBm ceiling (~1 dB path
 ///   loss).
 /// - `FemMode::Pa22` clamps to `22 - gain`: 11 dBm GC1109, 9 dBm KCT8103L.
@@ -1551,7 +1584,7 @@ pub const fn checked_radio_dbm(
     mode: FemMode,
 ) -> Result<u8, RadioClampError> {
     let resolved = mode.resolve(kind);
-    if resolved.is_disabled() {
+    if !resolved.is_tx_capable() {
         return Err(RadioClampError::TxDisabled {
             requested,
             kind,
@@ -1567,7 +1600,7 @@ pub const fn checked_radio_dbm(
         FemMode::Bypass => Some(RADIO_MAX_DBM),
         FemMode::Pa22 => kind.pa22_clamp_dbm(),
         FemMode::PaBoost28(_) => kind.pa_boost_28_radio_dbm(),
-        FemMode::Disabled => None,
+        FemMode::Disabled | FemMode::RxOnly => None,
     };
     let Some(clamp_dbm) = clamp else {
         return Err(RadioClampError::TxDisabled {
@@ -1587,6 +1620,63 @@ pub const fn checked_radio_dbm(
     Ok(requested)
 }
 
+/// Convert a desired antenna output power into the SX1262 drive that produces
+/// it through `kind` in `mode`.
+///
+/// This is the inverse direction of [`checked_radio_dbm`]: a board profile
+/// declares the **antenna** power it wants ([`BoardProfile::antenna_power_dbm`],
+/// 22 dBm on every current board), and this function subtracts the fitted
+/// FEM's gain for the PA path — 11 dBm radio for a GC1109 (11 dB gain), 9 dBm
+/// for a KCT8103L (13 dB gain) — instead of asking the caller to hard-code a
+/// driver-level number. `Bypass` maps to the radio's own 22 dBm ceiling; the
+/// opt-in boost path keeps its per-FEM measured drive (21 dBm) because the PA
+/// compresses there and the small-signal gain does not apply.
+///
+/// The mapped result is passed through [`checked_radio_dbm`] before it is
+/// returned, so the conversion and the validator cannot disagree: a mode that
+/// refuses TX (`Disabled`, `RxOnly`, or `Unknown` resolving to `Disabled`)
+/// refuses here too, and a mapping that would overdrive the path is an error,
+/// never a silent clamp. The `requested` field of an error names the antenna
+/// power that could not be mapped.
+pub const fn radio_dbm_for_antenna(
+    antenna_dbm: u8,
+    kind: FemKind,
+    mode: FemMode,
+) -> Result<u8, RadioClampError> {
+    let resolved = mode.resolve(kind);
+    let radio_dbm = match resolved {
+        FemMode::Disabled | FemMode::RxOnly => {
+            return Err(RadioClampError::TxDisabled {
+                requested: antenna_dbm,
+                kind,
+                mode,
+            })
+        }
+        FemMode::Bypass => antenna_dbm,
+        FemMode::Pa22 => match kind.gain_db() {
+            Some(gain) => antenna_dbm.saturating_sub(gain),
+            None => {
+                return Err(RadioClampError::TxDisabled {
+                    requested: antenna_dbm,
+                    kind,
+                    mode,
+                })
+            }
+        },
+        FemMode::PaBoost28(_) => match kind.pa_boost_28_radio_dbm() {
+            Some(radio_dbm) => radio_dbm,
+            None => {
+                return Err(RadioClampError::TxDisabled {
+                    requested: antenna_dbm,
+                    kind,
+                    mode,
+                })
+            }
+        },
+    };
+    checked_radio_dbm(radio_dbm, kind, resolved)
+}
+
 // ── Board profiles ───────────────────────────────────────────────────────────
 
 pub const T_DECK_PLUS_PROFILE: BoardProfile = BoardProfile {
@@ -1599,6 +1689,7 @@ pub const T_DECK_PLUS_PROFILE: BoardProfile = BoardProfile {
     }),
     fem_pa_path_capable: false,
     radio_tcxo: TcxoVoltage::V1_6,
+    antenna_power_dbm: 22,
 };
 
 pub const HELTEC_V4_R2_PROFILE: BoardProfile = BoardProfile {
@@ -1611,6 +1702,7 @@ pub const HELTEC_V4_R2_PROFILE: BoardProfile = BoardProfile {
     }),
     fem_pa_path_capable: true,
     radio_tcxo: TcxoVoltage::V1_8,
+    antenna_power_dbm: 22,
 };
 
 pub const HELTEC_V4_R8_PROFILE: BoardProfile = BoardProfile {
@@ -1623,6 +1715,7 @@ pub const HELTEC_V4_R8_PROFILE: BoardProfile = BoardProfile {
     }),
     fem_pa_path_capable: true,
     radio_tcxo: TcxoVoltage::V1_8,
+    antenna_power_dbm: 22,
 };
 
 // ── T-Deck Plus ──────────────────────────────────────────────────────────────
@@ -3378,6 +3471,7 @@ mod tests {
         );
         assert!(!tdeck.has_fem_pa_path());
         assert_eq!(tdeck.radio_tcxo, TcxoVoltage::V1_6);
+        assert_eq!(tdeck.antenna_power_dbm, 22);
 
         let r2 = MemoryVariant::R2.profile();
         assert_eq!(r2.board, BoardId::HeltecV4);
@@ -3392,6 +3486,7 @@ mod tests {
         );
         assert!(r2.has_fem_pa_path());
         assert_eq!(r2.radio_tcxo, TcxoVoltage::V1_8);
+        assert_eq!(r2.antenna_power_dbm, 22);
 
         let r8 = MemoryVariant::R8.profile();
         assert_eq!(r8.board, BoardId::HeltecV4);
@@ -3406,6 +3501,7 @@ mod tests {
         );
         assert!(r8.has_fem_pa_path());
         assert_eq!(r8.radio_tcxo, TcxoVoltage::V1_8);
+        assert_eq!(r8.antenna_power_dbm, 22);
 
         for &board in ALL_BOARD_IDS {
             for &variant in board.variants() {
@@ -3427,7 +3523,13 @@ mod tests {
         }
 
         let boost = FemMode::pa_boost_28(BoostSupply::OneAmpPlus, AntennaState::Attached);
-        for mode in [FemMode::Disabled, FemMode::Bypass, FemMode::Pa22, boost] {
+        for mode in [
+            FemMode::Disabled,
+            FemMode::RxOnly,
+            FemMode::Bypass,
+            FemMode::Pa22,
+            boost,
+        ] {
             assert_eq!(mode.resolve(FemKind::Unknown), FemMode::Disabled);
             for requested in [0u8, 9, 11, 22] {
                 assert!(
@@ -3436,6 +3538,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rx_only_refuses_tx_but_stays_resolved_for_a_known_fem() {
+        for &kind in ALL_FEM_KINDS {
+            let expected = if kind.is_known() {
+                FemMode::RxOnly
+            } else {
+                FemMode::Disabled
+            };
+            assert_eq!(FemMode::RxOnly.resolve(kind), expected);
+            assert!(FemMode::RxOnly.is_rx_only());
+            assert!(!FemMode::RxOnly.is_tx_capable());
+            for requested in [0u8, 9, 11, 22] {
+                assert!(
+                    checked_radio_dbm(requested, kind, FemMode::RxOnly).is_err(),
+                    "{kind} / RxOnly must refuse {requested} dBm"
+                );
+            }
+            assert!(radio_dbm_for_antenna(22, kind, FemMode::RxOnly).is_err());
+        }
+    }
+
+    #[test]
+    fn antenna_power_conversion_agrees_with_the_clamp_validator() {
+        // The board fact is the desired antenna power, identical on every
+        // current board; it is not the radio drive.
+        for profile in [
+            T_DECK_PLUS_PROFILE,
+            HELTEC_V4_R2_PROFILE,
+            HELTEC_V4_R8_PROFILE,
+        ] {
+            assert_eq!(profile.antenna_power_dbm, 22);
+        }
+
+        let cases = [
+            (FemKind::Gc1109, FemMode::Bypass, 22),
+            (FemKind::Kct8103L, FemMode::Bypass, 22),
+            (FemKind::Gc1109, FemMode::Pa22, 11),
+            (FemKind::Kct8103L, FemMode::Pa22, 9),
+        ];
+        for (kind, mode, expected_radio_dbm) in cases {
+            let radio_dbm = radio_dbm_for_antenna(22, kind, mode)
+                .expect("the board's 22 dBm antenna target must map through a known FEM");
+            assert_eq!(radio_dbm, expected_radio_dbm, "{kind} / {mode:?}");
+            // Agreement in the strict direction: the converted value is
+            // exactly what the validator accepts, and one dB more is refused.
+            assert_eq!(checked_radio_dbm(radio_dbm, kind, mode), Ok(radio_dbm));
+            assert!(
+                checked_radio_dbm(radio_dbm + 1, kind, mode).is_err(),
+                "{kind} / {mode:?}: one dB above the converted drive must be refused"
+            );
+        }
+
+        // The profile method delegates to the same conversion.
+        assert_eq!(
+            HELTEC_V4_R2_PROFILE.radio_dbm_for_antenna(FemKind::Kct8103L, FemMode::Pa22),
+            Ok(9)
+        );
+        assert_eq!(
+            HELTEC_V4_R8_PROFILE.radio_dbm_for_antenna(FemKind::Gc1109, FemMode::Pa22),
+            Ok(11)
+        );
+        assert_eq!(
+            T_DECK_PLUS_PROFILE.radio_dbm_for_antenna(FemKind::Gc1109, FemMode::Bypass),
+            Ok(22)
+        );
     }
 
     #[test]

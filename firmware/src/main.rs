@@ -804,8 +804,9 @@ fn run() -> anyhow::Result<()> {
     // overlay, or an R8 image on an R2 part) must refuse to boot rather than
     // run the UI against a memory map it did not plan for.
     //
-    // The returned hold owns the FEM-safe GPIO state (CSD/CTX/LDO low) and the
-    // enabled Vext rail (GPIO36 active LOW) for the rest of the run.
+    // The returned hold owns the FEM RX-only GPIO state (VFEM/CSD high, CTX
+    // low) and the enabled Vext rail (GPIO36 active LOW) for the rest of the
+    // run.
     #[cfg(feature = "board-heltec-v4")]
     let _heltec_hold = {
         match board_pins::psram_matches_profile() {
@@ -1807,8 +1808,8 @@ fn run() -> anyhow::Result<()> {
         busy,
         dio1,
         // Board-selected TX permission: T-Deck = Direct (unchanged); Heltec =
-        // FEM KCT8103L with FemMode::Disabled, which refuses every TX in
-        // `Radio::transmit` before the first SPI byte.
+        // FEM KCT8103L with FemMode::RxOnly, which powers the LNA path but
+        // refuses every TX in `Radio::transmit` before the first SPI byte.
         board_pins::TX_PATH,
         board_pins::TCXO,
         #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
@@ -1816,6 +1817,17 @@ fn run() -> anyhow::Result<()> {
         radio_apb_lock,
     )?;
     log::info!("radio initialised");
+
+    // Arm continuous RX before the dispatcher exists so a frame that arrives
+    // during the remaining bring-up is demodulated rather than missed. The
+    // dispatcher's `try_receive` keeps this armed; `ensure_continuous_rx` only
+    // re-issues SetRx after a TX/CAD pass clears it. Heltec only: the T-Deck
+    // path already reaches the same state on its first `try_receive`.
+    #[cfg(feature = "board-heltec-v4")]
+    {
+        radio.start_continuous_rx()?;
+        log::info!("radio: continuous RX armed (SetRx 0xFFFFFF) — listening for frames");
+    }
 
     // 6. Initialise GPS UART1 (`Role::GnssTx` / `Role::GnssRx`; baud
     //    auto-probed — see below).

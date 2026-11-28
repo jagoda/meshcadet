@@ -144,12 +144,14 @@ pub const SYNC_WORD_LO: u8 = 0x24;
 /// PA config for +22 dBm on SX1262 HP PA path.
 pub const PA_DUTY_CYCLE: u8 = 0x04;
 pub const PA_HP_MAX: u8 = 0x07;
-/// SX1262 TX power programmed at init, in dBm. `TX_POWER` below is the same
-/// level as the register code (0x16 = 22).
-#[cfg(feature = "board-heltec-v4")]
-pub const TX_POWER_DBM: u8 = 22;
-/// TX power: +22 dBm (SX1262 raw value = 0x16).
-pub const TX_POWER: u8 = 0x16;
+/// Desired output at the antenna, in dBm, from the selected board profile.
+/// This is **not** the value the radio is necessarily driven at: a board with
+/// an external FEM derives the PA-safe radio drive from it at compile time
+/// (`crate::board_pins::RADIO_POWER_DBM`). The T-Deck's direct path has no
+/// FEM, so its radio drive equals this value (22).
+pub const TX_POWER_DBM: u8 = crate::board_pins::RADIO_POWER_DBM;
+/// `SetTxParams` power code, in dBm (1 dBm per LSB: 22 = 0x16, 9 = 0x09).
+pub const TX_POWER: u8 = TX_POWER_DBM;
 /// Ramp time: 200 µs (code 0x04).
 pub const RAMP_TIME: u8 = 0x04;
 
@@ -553,7 +555,7 @@ fn tx_timeout_steps(airtime_ms: u32) -> u32 {
 /// compile-time board fact. The T-Deck has no FEM, so `Direct` preserves its
 /// existing behaviour byte-for-byte. The Heltec build carries the FEM kind and
 /// mode into [`checked_radio_dbm`], which refuses TX entirely while the mode is
-/// [`FemMode::Disabled`] — see `Radio::transmit`.
+/// [`FemMode::Disabled`] or [`FemMode::RxOnly`] — see `Radio::transmit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxPath {
     /// No external FEM: the SX1262's own PA is the whole TX path.
@@ -647,9 +649,9 @@ impl<'d> Radio<'d> {
     /// is returned — see `abort_tx`.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<u32, RadioError> {
         // TX permission is checked BEFORE any SPI transaction (and therefore
-        // before SetTx / PA keying). `FemMode::Disabled` refuses even 0 dBm;
-        // an unknown FEM resolves to Disabled inside `checked_radio_dbm`. The
-        // T-Deck's `Direct` path is unchanged.
+        // before SetTx / PA keying). `FemMode::Disabled` and `FemMode::RxOnly`
+        // refuse even 0 dBm; an unknown FEM resolves to Disabled inside
+        // `checked_radio_dbm`. The T-Deck's `Direct` path is unchanged.
         match self.tx_path {
             TxPath::Direct => {}
             #[cfg(feature = "board-heltec-v4")]
@@ -906,16 +908,24 @@ impl<'d> Radio<'d> {
         self.write_cmd(&[CMD_SET_STANDBY, STDBY_RC])?;
         self.wait_not_busy()?;
 
-        // 2. SetDIO3AsTcxoCtrl: power the TCXO from DIO3 at 1.6 V; 24-bit startup
-        //    timeout in 15.625 µs steps (DS Table 13-35).
+        // 2. SetDIO3AsTcxoCtrl: power the TCXO from DIO3 at the voltage the
+        //    board profile declares (1.6 V T-Deck, 1.8 V Heltec V4); 24-bit
+        //    startup timeout in 15.625 µs steps (DS Table 13-35).
+        let tcxo_ctrl = tcxo_ctrl_byte(self.tcxo_voltage);
         self.write_cmd(&[
             CMD_SET_DIO3_AS_TCXO_CTRL,
-            tcxo_ctrl_byte(self.tcxo_voltage),
+            tcxo_ctrl,
             ((TCXO_TIMEOUT_STEPS >> 16) & 0xFF) as u8,
             ((TCXO_TIMEOUT_STEPS >> 8) & 0xFF) as u8,
             (TCXO_TIMEOUT_STEPS & 0xFF) as u8,
         ])?;
         self.wait_not_busy()?;
+        log::info!(
+            "radio: TCXO DIO3 = {:?} (ctrl byte 0x{:02X}), startup {} µs",
+            self.tcxo_voltage,
+            tcxo_ctrl,
+            TCXO_TIMEOUT_STEPS * 15_625 / 1000,
+        );
 
         // 3. Recalibrate all blocks now the reference clock has changed.
         self.write_cmd(&[CMD_CALIBRATE, CALIBRATE_ALL])?;
@@ -1021,7 +1031,9 @@ impl<'d> Radio<'d> {
         self.wait_not_busy()?;
 
         log::info!(
-            "radio: SX1262 configured — 910.525 MHz / 62.5 kHz / SF7 / CR4/5 / +22 dBm / DIO2 RF-switch on"
+            "radio: SX1262 configured — 910.525 MHz / 62.5 kHz / SF7 / CR4/5 / \
+             SetTxParams=+{} dBm / DIO2 RF-switch on",
+            TX_POWER_DBM,
         );
         Ok(())
     }
