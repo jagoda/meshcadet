@@ -23,7 +23,10 @@
   (`docs/renders/portrait-spike/README.md`), the first shared-component
   extraction (`f645ec4`, merged at `3a0c176`), and a throwaway host probe over
   `mipidsi` 0.8.0's `set_orientation` / `fill_contiguous` / `set_pixels`
-  path (§D5). Its observations are restated there; nothing is re-measured
+  path (§D5). That probe is **not in the tree** — no source, no output, no
+  capture. Its observations are restated in §D5 at the strength they can
+  bear, and §Evidence and reproducibility says for each one what *is*
+  committed and what is a single-run observation. Nothing is re-measured
   here.
 - **Code:** None. This ADR is docs-only — no firmware, `firmware-core`,
   `ui_sim`, golden baseline, screen, asset or `sdkconfig` change accompanies
@@ -138,10 +141,13 @@ and the rig now `import` the same component file
 `firmware/src/ui/screens/message_view.rs:144`,
 `ui_sim/src/message_view_promo.rs:37`).
 
-### What is measured about runtime rotation
+### What is known about runtime rotation, and how
 
-MADCTL switching works on the device: both orientations render correctly
-after a switch. The trap is in `mipidsi` 0.8's bookkeeping, not in the panel.
+MADCTL switching works: both orientations have been observed rendering
+correctly after a switch on the device — a bench observation from the
+`heltec-probe` rotation stage (`firmware/src/heltec_probe.rs:829`), whose
+serial capture is not committed (§Evidence and reproducibility). The trap is
+in `mipidsi` 0.8's bookkeeping, not in the panel.
 `Display::set_orientation` updates `self.madctl` and writes the MADCTL command
 (0x36) — and nothing else. `OriginDimensions::size()` still reads
 `options.display_size()` from the **build-time** orientation, and
@@ -149,8 +155,11 @@ after a switch. The trap is in `mipidsi` 0.8's bookkeeping, not in the panel.
 switch. `fill_contiguous` then intersects the requested rectangle with that
 stale bounding box and clips silently.
 
-A throwaway host probe over `mipidsi` 0.8.0 recorded the wire traffic for the
-three cases:
+A throwaway host probe over `mipidsi` 0.8.0 reported the wire traffic for the
+three cases. It is not committed, so this table is a **single-run
+observation** — rows 1 and 2's *outcome* also follows from the pinned
+driver's clipping rule, which is in the tree
+(`mipidsi-0.8.0/src/graphics.rs:49-72`; §Evidence and reproducibility):
 
 | Built as | Switch | `size()` / `orientation()` after | Flush request via `fill_contiguous` | Result |
 |---|---|---|---|---|
@@ -158,8 +167,9 @@ three cases:
 | `Deg0` (portrait) | `Deg90` (landscape) | 240×320 / `Deg0` — **stale** | bottom row of the new frame, y=239, width 320 | window clipped to the stale 240 columns; the **right 80 columns** are never addressed |
 | `Deg90`, no switch | — | 320×240 / `Deg90` | same line via `fill_contiguous` then `set_pixels` | **byte-identical**: same CASET/RASET window, same 640 B of pixel data |
 
-So the rotation itself is proven; the **existing flush path is not safe across
-it**. That is the trap D5 closes.
+So the rotation itself has been seen to work on the device, while the
+**existing flush path is not safe across it** — by the driver's own clipping
+rule. That is the trap D5 closes.
 
 ## Decision
 
@@ -280,11 +290,14 @@ win, it is a permanent reduction in what the guard has to compare.
 
 ### D5 — Runtime rotation: switch MADCTL, flush with `set_pixels`, never trust the stale box
 
-**The measured facts.** MADCTL switching works and both orientations render
-correctly on the device. `mipidsi` 0.8 leaves `OriginDimensions::size()` and
-`orientation()` stale after `set_orientation`, and `fill_contiguous` clips
-silently to that stale box. The probe measured the two failure shapes and the
-one no-op:
+**The facts.** MADCTL switching works: both orientations have been observed
+rendering correctly on the device. `mipidsi` 0.8 leaves
+`OriginDimensions::size()` and `orientation()` stale after `set_orientation`,
+and `fill_contiguous` clips silently to that stale box — that half is the
+pinned driver's own source (`mipidsi-0.8.0/src/graphics.rs:49-72,123-126`,
+`src/lib.rs:159-180`). The probe reported the two failure shapes and the one
+no-op; it was not committed, so read them as a single-run observation
+(§Evidence and reproducibility):
 
 - landscape → portrait: the new frame's bottom row is outside the stale
   240-row box, so **nothing is sent**;
@@ -299,14 +312,17 @@ address window and streams the pixels with no internal clipping — with a
 derived from the active frame, so the release build's compiled-out assertion
 is a backstop for a construction bug, not the only guard.
 
-The migration is deliberately separable: because `set_pixels` was measured
-byte-identical on an **unswitched** `Deg90` display, replacing
-`fill_contiguous` in the two existing flush paths
+The migration is deliberately separable: because `fill_contiguous` already
+*is* `set_pixels` for an area it does not clip (the pinned driver delegates to
+it with the same window and the same iterator,
+`mipidsi-0.8.0/src/graphics.rs:70-72`), and the two were additionally observed
+byte-identical on an **unswitched** `Deg90` display in the one unretained run,
+replacing `fill_contiguous` in the two existing flush paths
 (`firmware/src/ui/display.rs:447` for the T-Deck and `:624` for the Heltec) is
 a no-op for the T-Deck and can land, with the golden gate green, before any
 portrait screen exists. Only after that does the runtime switch become safe.
 This is the same ordering discipline as ADR-0016 §D3: the behaviour-preserving
-move first, proven, then the new capability.
+move first, held to the gate, then the new capability.
 
 **What the switch obliges, in order:**
 
@@ -361,8 +377,9 @@ but "which keyboard is the familiar one at a usable width".
 better (the spike measured 157 px of keyboard sheet in portrait versus a
 tighter landscape sheet). It loses because it is an unfamiliar key layout on
 the device's primary text surface, while the alternative — a rotation at a
-navigation boundary — measured clean on the device. A user who knows a QWERTY
-keyboard should not have to learn a six-column one to write a message.
+navigation boundary — has been observed clean on the device (§Evidence and
+reproducibility). A user who knows a QWERTY keyboard should not have to learn
+a six-column one to write a message.
 
 **The accepted cost.** The landscape frame is only 240 px tall, so the
 keyboard's height budget is tighter than portrait's; the four-row sheet has to
@@ -441,15 +458,247 @@ The governing constraint is that the T-Deck must not regress. Three legs:
    per-orientation baselines and the rotation policy do not enter the T-Deck's
    markup or its single-frame render path. The T-Deck's frame stays
    `Deg90` 320×240 with `PanelProfile::rotation` unchanged.
-3. **The flush migration is measured byte-identical.** Routing the T-Deck's
-   `flush_line_range` through `set_pixels` produces the same address window
-   and the same pixel bytes on an unswitched `Deg90` display (D5), so the
-   change that makes rotation safe is provably a no-op for the device that
-   must not move.
+3. **The flush migration is byte-identical for an unclipped line.** Routing
+   the T-Deck's `flush_line_range` through `set_pixels` produces the same
+   address window and the same pixel bytes on an unswitched `Deg90` display:
+   the pinned driver already hands an unclipped area to `set_pixels` with that
+   window and iterator (`mipidsi-0.8.0/src/graphics.rs:70-72`), the spans the
+   T-Deck flushes come from a 320×240 render and are in bounds by
+   construction (`firmware/src/ui/platform.rs:320-330,376-380`), and the one
+   wire capture taken agreed. So the change that makes rotation safe is a
+   no-op for the device that must not move — mechanically, and observed once
+   (§Evidence and reproducibility).
 
 What is explicitly *not* changed on the T-Deck: its 320×240 layout, its
 `PanelProfile`, its golden baselines, its screen modules' arrangement, or its
 `TextEntry::PhysicalKeyboard` path (ADR-0016 §D6).
+
+## Evidence and reproducibility
+
+This ADR's claims are not all the same strength, and before this section
+several of them were worded as if they were. The tags below are local to this
+document — the behaviour-claim analogue of `docs/perf/ui-perf-baseline.md`
+§0's timing legend:
+
+| Tag | Meaning |
+|---|---|
+| **`[IN-TREE]`** | Re-derivable from a committed file. The `path:line` is given, and checking it needs no hardware, no probe and no prior run. |
+| **`[SINGLE-RUN, not retained]`** | Observed once during this ADR's design work, on an instrument whose source and output were never committed. Restated at the strength it can bear: *someone saw this*, not *this is a result*. It cannot be re-derived from the repo, and the repo cannot point at it. |
+| **`[HOST]`** | Reproducible by a committed test or bench on an x86-64 host (the tag `docs/perf/ui-perf-baseline.md` §0 already uses). Where no such test exists, the tag names what *would* be one. |
+| **`[HARDWARE]`** | Decidable only on the board. The committed `heltec-probe` rotation stage is the instrument; the reading is a bench run. |
+
+Driver citations below name the crate root (`mipidsi-0.8.0/src/…`) rather than
+a repo-relative path because `mipidsi` is a registry dependency, not vendored
+source: the pin is `firmware/Cargo.lock:3154-3160` (0.8.0), and `cargo fetch`
+materialises exactly that copy. A citation into it is checkable at the pinned
+version.
+
+### Claim 1 — `fill_contiguous` clips to the stale box
+
+**The claim (§Context, D5).** After `Display::set_orientation`, `mipidsi` 0.8
+leaves `OriginDimensions::size()` and `orientation()` at their build-time
+values, and `fill_contiguous` intersects the requested rectangle with that
+stale box. So landscape→portrait sends **nothing** for the new frame's bottom
+row, and portrait→landscape clips the 320-wide row to the stale 240 columns —
+the **right 80 columns are never addressed**.
+
+**In the tree — `[IN-TREE]`, the mechanism.** The clipping rule is a few dozen
+lines of pinned driver source:
+
+- `mipidsi-0.8.0/src/lib.rs:174-180` — `set_orientation` updates the driver's
+  own `madctl` copy and writes the command; it never touches `options`.
+- `mipidsi-0.8.0/src/lib.rs:159-161` — `orientation()` returns
+  `self.options.orientation`, the builder's value.
+- `mipidsi-0.8.0/src/graphics.rs:123-126` — `size()` returns
+  `self.options.display_size()`, likewise the builder's value.
+- `mipidsi-0.8.0/src/graphics.rs:49-72` — `fill_contiguous` intersects the
+  area with `self.bounding_box()`; an empty intersection returns `Ok(())`
+  having written nothing (`:53-57`), and a partial one narrows `ex`/`ey` to
+  the intersection (`:63-67`) before streaming only the intersection's pixel
+  count.
+- `mipidsi-0.8.0/src/lib.rs:225-240,298-316` — `set_pixels`, the path D5 moves
+  to, is `set_address_window` plus `write_pixels`; `set_address_window`
+  applies display offsets and does **no** display-size clipping.
+
+The committed instrumentation logs the verdict that rule implies, but it
+computes the verdict from geometry rather than observing bytes:
+
+- `firmware/src/heltec_probe.rs:942-968` (`probe_trap`) reads
+  `display.bounding_box()`, computes
+  `would_clip = area.intersection(&stale).bottom_right().is_none()`, then
+  makes the `fill_contiguous` call anyway — "the code path being described is
+  the code path that ran" — and logs the result.
+- `firmware-core/src/heltec_probe.rs:930-975` — `RotationTrap` and
+  `format_rotation_trap`, i.e. the `rotation trap direction=… area=…
+  stale_bound=… would_clip=… production_flush_safe=…` line.
+- `firmware-core/src/heltec_probe.rs:999,1003-1023` — the summary field
+  `fill_contiguous_would_clip`, printed as `rotation …
+  production_flush_safe=` in the one-line summary.
+- `firmware-core/src/heltec_probe.rs:1692` —
+  `rotation_trap_states_the_production_flush_verdict`, which pins that line's
+  *shape* for a clipped trap and an in-bounds one. It is a formatter test: it
+  never drives `fill_contiguous`, so it cannot confirm the driver's rule —
+  only that the probe prints the verdict it computed.
+
+The committed probe exercises one direction and one row.
+`firmware/src/heltec_probe.rs:882-886` follows the landscape→portrait switch
+with a single `(0, 240, 240, 1)` trap: the first row below the stale 240-row
+box, which is the minimal witness (the throwaway probe used the bottom row,
+y=319 — same rule, larger area). The portrait→landscape mirror is stated in
+the rotation stage's doc comment (`:823-825`: "the reverse direction loses the
+right 80 columns instead") and is not probed by the committed build.
+
+**Not retained — `[SINGLE-RUN, not retained]`.** The three-case *wire*
+comparison — the `CASET`/`RASET` endpoints and the payload bytes the driver
+actually emitted for each case — came from a throwaway host probe over
+`mipidsi` 0.8.0. Its source, its output and the run itself were never
+committed, and no hardware `probe: rotation` capture is in the tree either.
+The table in §Context and the three bullets in D5 are a restatement of one
+observation. Their *outcome* follows from the driver source above; their
+*dimensions* — which row, which 80 columns, 640 B — do not.
+
+**Reproduction — `[HARDWARE]`.** The committed probe is the instrument:
+`firmware/scripts/build-heltec-probe.sh --flash` builds the `heltec-probe`
+firmware under the quad-PSRAM overlay and flashes it. Its rotation stage then
+prints, for the panel on its own SPI3 wiring:
+
+```text
+probe: rotation post_switch size=320x240 orientation=Deg90 … matches_target=no
+probe: rotation trap direction=landscape_to_portrait area=0,240 240x1 stale_bound=0,0 320x240 would_clip=yes production_flush_safe=no
+probe: rotation … fill_contiguous_would_clip=yes production_flush_safe=no
+```
+
+`matches_target=no` is the stale state itself, read back through the
+driver's own `size()`/`orientation()` accessors, and `would_clip=yes` is the
+geometry-derived verdict for the line production would send — on the device,
+against the device's real `bounding_box()`. To see bytes rather than a
+verdict, tap SPI3 (SCK 17, MOSI 33, CS 15, DC 16; `probe: panel wire` prints
+the same numbers) and count the payload between `RAMWR` and the next command.
+For the portrait→landscape direction, add the mirror `probe_trap` call after
+the switch back — `firmware/src/heltec_probe.rs:884` is the shape to copy.
+That is a change to the probe, not to production code.
+
+### Claim 2 — `set_pixels` is byte-identical to `fill_contiguous` when nothing clips
+
+**The claim (D5's separability argument, parity leg 3).** On an unswitched
+`Deg90` display, one line through `fill_contiguous` and the same line through
+`set_pixels` produce identical wire traffic — same address window, same 640 B
+of pixel data. D5 leans on this to land the migration as a T-Deck no-op
+before any portrait screen exists.
+
+**In the tree — `[IN-TREE]`, and this part is exact.** The pinned driver does
+not implement a second path:
+
+- `mipidsi-0.8.0/src/graphics.rs:70-72` — when `&intersection == area` (no
+  edge overlaps the framebuffer), `fill_contiguous` calls
+  `self.set_pixels(sx, sy, ex, ey, take_u32(colors, count))`: the same
+  function, the same four window bounds, the same iterator. The clipping
+  branch runs only when the area is *not* contained.
+- `mipidsi-0.8.0/src/lib.rs:225-240` — `set_pixels` is `set_address_window`
+  followed by `model.write_pixels`, with nothing interposed.
+- `firmware/src/ui/display.rs:447-466,624-643` — both `flush_line_range`s
+  build a one-row `Rectangle` for the dirty span and hand it to
+  `fill_contiguous`, so a full-width in-bounds line takes exactly that
+  `intersection == area` branch.
+- `docs/perf/spi2-arbitration-r1.md:245-249` — the static call chain
+  `fill_contiguous` → `set_pixels` → `ST7789::write_pixels` →
+  `display-interface-spi::send_data`, traced from source at the pinned
+  versions.
+- `ui_perf/tests/flush_line_alloc.rs:145-186` — host parity between the **old**
+  (collect-into-`Vec`) and **new** (iterator-direct) flush paths:
+  byte-identical pixel streams, plus the per-line allocation count. **This is a
+  different claim**, and this ADR previously let it stand in for the wire
+  comparison: it shows the conversion/buffering change preserved the stream
+  both paths hand to the *same* API. It says nothing about `fill_contiguous`
+  versus `set_pixels`.
+
+So what is `[IN-TREE]` here is strong but narrower than the claim as it was
+worded: for any area the driver does not clip, `fill_contiguous` *is*
+`set_pixels` — by delegation, not coincidence. What the tree cannot show is
+the emitted bytes for the T-Deck's own lines.
+
+**Not retained — `[SINGLE-RUN, not retained]`.** The comparison itself: same
+`CASET`/`RASET` window, same 640 B, run once through the same throwaway host
+probe. Not committed; not re-runnable from the repo.
+
+**Reproduction — `[HOST]`, described here and not implemented.** This one is
+closable on a host, and no such test exists today. In prose: a test that
+constructs a `mipidsi` `Display<ST7789>` over a **recording `display-interface`
+mock** — a `WriteOnlyDataCommand` that appends every command and data frame to
+a buffer, plus a no-op reset `OutputPin` and a no-op delay — built the way
+`firmware/src/ui/display.rs:196-205` builds the real one (`display_size(240,
+320)`, `Deg90`). The recording is cleared after `Builder::init`, whose init
+commands are not the subject. Then, for one 320-pixel RGB565 row, the test
+drives the row through `fill_contiguous(&Rectangle::new(…, 1 px tall …),
+pixels)` and through `set_pixels(0, y, 319, y, pixels)`, and compares the two
+recordings byte for byte: command bytes, `CASET`/`RASET` endpoints, and the
+640 B `RAMWR` payload. Extended across the switch, the same recorder
+reproduces claim 1: after `set_orientation`, the portrait bottom row records
+**no** frames at all, and the 320-wide landscape row records a column window
+ending at 239 with a 480 B payload. Such a test would need `mipidsi` and
+`display-interface` as host-side dev-dependencies; today both are
+firmware-only (`firmware/Cargo.toml:131,137-138`).
+
+**Should it be added? My judgement: no — not for this ADR, and not before the
+migration.** Four reasons, in order of weight:
+
+1. **The comparison is only meaningful while both paths exist.** D5 migrates
+   both flush paths to `set_pixels`. Afterwards the test would pin a code path
+   this firmware no longer calls, against a lockfile-pinned dependency — a
+   monument to a retired defect, not a guard.
+2. **It tests a third party's internals at one version.** The delegation is
+   the 24 cited lines, cheaper to check than a recorder is to keep working;
+   the lockfile already makes a change to it a deliberate edit, which is the
+   protection a test would add.
+3. **It cannot test what the decision rests on.** No host test observes the
+   ST7789's response to MADCTL — that is `[HARDWARE]`, and it stays the
+   probe's job. The recorder would close the weakest of the three evidential
+   gaps, not the one the decision turns on.
+4. **The new path deserves a different test, shipped with the migration.**
+   What is worth committing is (a) the window the adapter computes is always
+   inside the active frame — the property the D5 `debug_assert` states,
+   host-testable as a pure function of frame and dirty span — and (b) for the
+   unswitched `Deg90` case, a full-width line's `set_pixels` window equals the
+   window `fill_contiguous` produced before the change. That guards **our**
+   code, not the driver's clipping rule.
+
+Two conditions flip that answer, and they are easy to state: if the two paths
+must coexist longer than one change (a phased migration, or a Heltec-only
+flush while the T-Deck keeps the old one), or if the `mipidsi` pin moves. In
+either case the comparison becomes load-bearing for more than a single commit,
+and the recorder should be committed *before* the second path lands.
+
+### Claim 3 — the extraction's numbers, which are re-derivable
+
+This is what the rest of this ADR should look like.
+
+- **The golden baseline was not touched.** `framebuffers.golden` has exactly
+  one commit in its history — the gate's own introduction, `a4506a9` — so no
+  extraction moved it: `git log --oneline --
+  ui_sim/tests/golden/framebuffers.golden` returns that line and nothing else.
+  The three hashes this ADR quotes are the committed ones, at
+  `ui_sim/tests/golden/framebuffers.golden:46` (`contact_list_promo`,
+  `dee9721ec8085b89`), `:56` (`groups_promo`, `a4786b65feac27a9`) and `:86`
+  (`message_view_promo`, `08dfd131988d2edb`). Re-running `cargo test -p ui_sim
+  --test golden_framebuffers` without `UPDATE_GOLDEN` is the same statement in
+  executable form.
+- **The line counts.** `git show --numstat f645ec4` over the two screens gives
+  41 added / 119 removed for `contact_list.rs` and 22 / 199 for
+  `message_view.rs` — 63 added, 318 removed, **381 changed**, the figure
+  §Context, §D3 and §Alternatives quote. The components that commit created
+  are 205 + 234 = 439 lines (`contact_row.slint`, `message_bubble.slint`).
+
+Each fact is one command away, and neither needs a bench, a date or a reader's
+trust.
+
+The portrait spike's measurements sit in the same class even though the spike
+was throwaway: its numbers and its six rendered PNGs were committed
+(`docs/renders/portrait-spike/README.md:50-57,100-116`), so a reader can check
+each figure against the record even though the render rigs cannot be re-run.
+That is the distinction this section draws — "the instrument was thrown away
+after recording the result" is survivable, because the record survives it;
+"the result was thrown away with the instrument" is what D5's three bullets
+used to be.
 
 ## Consequences
 
@@ -460,10 +709,13 @@ What is explicitly *not* changed on the T-Deck: its 320×240 layout, its
 - Each component is implemented once and tested on both frames; the structure
   cannot drift between portrait and landscape because there is only one copy
   (D4).
-- The first extraction is already proven under the gate, so the pattern has an
-  executable precedent rather than a plan.
+- The first extraction already passes the gate — `framebuffers.golden` is
+  unchanged since the gate landed and its three affected hashes match
+  (§Evidence and reproducibility) — so the pattern has an executable precedent
+  rather than a plan.
 - The runtime rotation trap is closed before the portrait leg can hit it, and
-  the fix is a measured no-op on the T-Deck.
+  the fix is a T-Deck no-op for the lines it touches: the driver's unclipped
+  delegation, plus one wire observation (§D5, T-Deck parity argument leg 3).
 - The orientation policy is learnable: portrait everywhere, landscape only for
   writing a message, rotation only at a navigation boundary.
 
@@ -500,7 +752,10 @@ What is explicitly *not* changed on the T-Deck: its 320×240 layout, its
 
 - **Hardware-only verification.** The gate renders host rigs, not the firmware.
   MADCTL switching, panel timing, the 32–34 ms estimate as a real stopwatch
-  reading, and portrait touch all remain device predicates.
+  reading, and portrait touch all remain device predicates. For the rotation
+  half the instrument is already written: the committed `heltec-probe`
+  rotation stage logs the stale facts and the trap verdict (§Evidence and
+  reproducibility) — it is a run, not a citation, that is missing.
 - **The RF argument is physical.** Antenna position and hand proximity are not
   testable in this repo; the policy rests on the device's physical design, not
   on a measurement.
@@ -619,8 +874,9 @@ is not repaid by avoiding a navigation-time rotation.
   `:327` (`DISPLAY_WIDTH`-wide line buffer).
 - `firmware-core/src/board.rs:132` (`PanelRotation`), `:205` (`PanelProfile`),
   `:224` (`logical_size`), `:235` (`T_DECK_PLUS_PANEL`, `Deg90`), `:284`
-  (`HELTEC_V4_TFT_KIT_PANEL`, `Deg90`, native 240×320, touch-orientation
-  caveat, measured touch transform chain).
+  (`HELTEC_V4_TFT_KIT_PANEL`, `Deg90`, native 240×320, the measured
+  `Inverted`/`Rgb` colour chain, and the caveat that touch orientation on that
+  panel is *not* yet verified).
 - `firmware-core/src/ui/chsc6x.rs:865` — `CHSC6X_UI_ROTATION = Deg270`, the
   landscape-frame transform constant; its doc records the four-corner tap test
   as the acceptance criterion every orientation must pass.
@@ -632,8 +888,26 @@ is not repaid by avoiding a navigation-time rotation.
   is the landscape horizon asset Open question 2 concerns.
 - `firmware/Cargo.toml:79` — the `board-heltec-v4` target feature (slice (d))
   that this ADR's policy applies to; `firmware/Cargo.toml:131` and
-  `firmware/Cargo.lock:3154-3158` — the `mipidsi` 0.8 pin whose
+  `firmware/Cargo.lock:3154-3160` — the `mipidsi` 0.8.0 pin whose
   `set_orientation`/`fill_contiguous` behaviour D5 records.
+- `firmware/src/heltec_probe.rs:821-1000` — the rotation stage: the asymmetric
+  reference frame, the live `set_orientation`, the stale-fact logging, the
+  `fill_contiguous` trap probe (`probe_trap`, `:942-968`) and the `set_pixels`
+  repaints. The instrument behind every device observation in D5.
+- `firmware-core/src/heltec_probe.rs:797-1030` — `RotationFacts`,
+  `RotationTrap` (`stale_bound`, `would_clip`, `production_flush_safe`),
+  `RotationSummary.fill_contiguous_would_clip` (`:999`) and their formatters;
+  `:1692` — the formatter test that pins the trap line's shape.
+- `docs/perf/spi2-arbitration-r1.md:245-249` — the static call chain the flush
+  path rides (`fill_contiguous` → `set_pixels` → `ST7789::write_pixels` →
+  `display-interface-spi::send_data`), traced from source at the pinned
+  versions.
+- `ui_perf/tests/flush_line_alloc.rs:145-186` — host parity between the old and
+  new flush paths (byte-identical pixel streams, zero per-line allocation). A
+  narrower claim than D5's, and §Evidence and reproducibility says why.
+- `firmware/scripts/build-heltec-probe.sh` — the build/flash path that
+  produces a `probe: rotation …` capture, i.e. how the device observations in
+  D5 are re-made.
 - `docs/perf/ui-perf-baseline.md:314` (§4.1's ~30.7 ms full-window
   navigation paint) and its §11 correction history — the payload floor behind
   the ≈32–34 ms cold-repaint estimate.
