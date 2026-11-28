@@ -90,9 +90,24 @@ cargo build --target "$TARGET" --features board-heltec-v4
 echo "    PASS"
 echo ""
 
-# board-heltec-v4 + diagnostics — the board target with the on-device
-# instrumentation. Never compiled before this step; the two feature sets were
-# only ever built separately, so a board-gated diagnostics path could rot.
+# board-heltec-v4 + diagnostics — the touch-calibration instrumentation build.
+#
+# This combination used to be compiled by NOTHING: the `diagnostics` step above
+# is the T-Deck board, the `board-heltec-v4` step is production, and neither the
+# two together. The CHSC6x calibration lines (raw->logical transform, running
+# raw min/max range, long-press summary — see
+# `firmware_core::ui::chsc6x`'s
+# `format_touch_event`/`format_calibration_summary`) exist only under
+# `all(diagnostics, board-heltec-v4)`, so the only build in which several
+# "measured" touch claims can be reproduced was invisible to this gate and to
+# CI, and a board-gated diagnostics path could rot between measurements. It is
+# now a compile gate like every other permutation.
+#
+# Same compile-only caveat as [6/9]: no quad-PSRAM sdkconfig overlay here (the
+# overlay would force an ESP-IDF C rebuild for the rest of the script). To
+# actually flash it, README's "Heltec touch calibration (the `diagnostics`
+# build)" subsection carries the exact command, including the overlay and the
+# build-mode witness.
 echo "--- [7/9] board-heltec-v4+diagnostics: cargo build --target $TARGET --features board-heltec-v4,diagnostics"
 cargo build --target "$TARGET" --features board-heltec-v4,diagnostics
 echo "    PASS"

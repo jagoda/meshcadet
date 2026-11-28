@@ -1156,8 +1156,6 @@ fn run() -> anyhow::Result<()> {
                 None
             }
         };
-        #[cfg(feature = "board-heltec-v4")]
-        let trackball: Option<ui::trackball::TrackballDriver<'static>> = None;
 
         // Use the already-queried provisioning state (reused by step 2.6
         // below — avoids a second NVS read).
@@ -1192,6 +1190,10 @@ fn run() -> anyhow::Result<()> {
                 backlight_timer: bl_timer,
                 backlight_pin: board_pins::pin(Role::LcdBacklight),
                 buzzer,
+                // Driver gating: no trackball field on the Heltec build at all — the
+                // driver module is T-Deck-only (see `ui::trackball`'s gated
+                // `mod` declaration), not a permanently-`None` Option.
+                #[cfg(not(feature = "board-heltec-v4"))]
                 trackball,
             }),
             provisioned,

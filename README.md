@@ -161,6 +161,14 @@ record.
   bus (GPIO33 is the panel's MOSI). `build-heltec-v4.sh` applies
   `sdkconfig.heltec-v4.defaults`; the firmware checks the initialised PSRAM
   size at boot and refuses to run the UI on a mismatch.
+- **Touch calibration is a separate `diagnostics` build.** The CHSC6x
+  calibration instrumentation — the raw→logical transform per event, the
+  running raw min/max range, and the long-press summary — compiles only when
+  `board-heltec-v4` and `diagnostics` are both enabled, and that combination
+  is a compile gate in `firmware/check-all-features.sh`. The exact build +
+  flash + monitor command is in
+  [Flashing and building → Heltec touch calibration](#heltec-touch-calibration-the-diagnostics-build);
+  the numbers several touch claims rest on come from its serial output.
 
 ## Room servers (read/post client only)
 
@@ -400,6 +408,31 @@ bash scripts/build-heltec-v4.sh --flash  # build, flash, then monitor
 What that build does and does not do yet — battery reporting, GPS, antenna
 detection, TX power — is recorded in
 [Supported boards](#supported-boards).
+
+#### Heltec touch calibration (the `diagnostics` build)
+
+The CHSC6x calibration instrumentation only exists when `board-heltec-v4` and
+`diagnostics` are enabled together: each touch event prints its raw point, the
+raw→logical transform applied, and the running raw range, plus a long-press
+summary — see `firmware_core::ui::chsc6x`'s `format_touch_event` /
+`format_calibration_summary`. That combination has no build-script wrapper, so
+the exact command is (the two environment variables are the same R2 quad-PSRAM
+overlay and build-mode witness `build-heltec-v4.sh` sets, with `diagnostics`
+appended to the feature list):
+
+```sh
+cd firmware
+. "$HOME/export-esp.sh"
+ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.heltec-v4.defaults" \
+MESHCADET_HELTEC_V4_PSRAM_MODE=quad \
+cargo run --target xtensa-esp32s3-espidf --features board-heltec-v4,diagnostics
+```
+
+`cargo run` flashes through
+`firmware/scripts/flash-with-partition-table.sh` and leaves the serial monitor
+attached, which is where the calibration lines are printed. The same
+permutation is compiled by `firmware/check-all-features.sh` (`[7/9]`), so it
+cannot rot unnoticed between measurements.
 
 ### 3. Provisioning a device (the admin CLI)
 

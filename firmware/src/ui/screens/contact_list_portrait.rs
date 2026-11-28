@@ -579,6 +579,11 @@ impl ContactListScreen {
     /// — contacts or channels — is currently visible; `-1` clears it) and
     /// scroll it into view. The caller (`UiRuntime::handle_trackball_contact_list`)
     /// owns clamping `idx` to the current list length.
+    ///
+    /// Driver gating: trackball-only, and the Heltec has no trackball (the driver module
+    /// and its handlers do not exist in that build) — the API stays identical
+    /// on both boards, so this is an explicit `allow` rather than a `cfg`.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn set_selected_index(&self, idx: i32) {
         self.component.set_selected_index(idx);
         self.component.invoke_scroll_selected_into_view();
@@ -587,6 +592,7 @@ impl ContactListScreen {
     /// Which tab is currently visible: `true` = Contacts (DMs), `false` =
     /// Groups. Read by the trackball handler to know which list
     /// `selected_index` indexes into.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn show_contacts(&self) -> bool {
         self.component.get_show_contacts()
     }
@@ -594,12 +600,14 @@ impl ContactListScreen {
     /// Fire the `contact_selected` callback exactly as a tap on row `hash`
     /// would — used by the trackball Click handler so both input paths funnel
     /// through the same navigation logic.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_contact_selected(&self, hash: u8) {
         self.component.invoke_contact_selected(hash as i32);
     }
 
     /// Fire the `channel_selected` callback exactly as a tap on row `hash`
     /// would — see [`Self::invoke_contact_selected`].
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn invoke_channel_selected(&self, hash: u8) {
         self.component.invoke_channel_selected(hash as i32);
     }

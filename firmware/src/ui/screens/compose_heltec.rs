@@ -424,6 +424,11 @@ impl ComposeScreen {
     /// launch from on this frame. The physical Return arm in `UiRuntime::step`
     /// calls it for both boards' Return key; the OSK's GO path deliberately
     /// mirrors that arm (see `handle_osk_key`).
+    ///
+    /// Driver gating: only ever called from that T-Deck-only Return arm, so it is dead
+    /// code on this board by construction — the no-op is still kept so both
+    /// screens expose the same API.
+    #[cfg_attr(feature = "board-heltec-v4", allow(dead_code))]
     pub fn trigger_rocket(&self) {}
 
     pub fn on_back_pressed(&self, cb: impl Fn() + 'static) {
