@@ -67,14 +67,18 @@
 //!
 //! # Coordinate transform
 //!
-//! Raw coordinates are native portrait (240 × 320). The UI is landscape
-//! (320 × 240), so a rotation transform is required — [`Chsc6xRotation`]
-//! carries the four hardware-verified formulas from the WADA implementation
-//! (`applyPointRotation`, `HeltecV4CapTouch.cpp:116-160`), parameterised by
-//! a display rotation. See [`CHSC6X_UI_ROTATION`] for the crucial caveat
-//! (the raw frame is already 180° off the panel's rotation-0 MADCTL, so the
-//! selection is a **hardware-verified constant**, never derived) and
-//! [`Chsc6xTransform`] for the mapping itself.
+//! Raw coordinates are native portrait (240 × 320). The UI frame follows the
+//! board's orientation policy: landscape (320 × 240) on the T-Deck and for the
+//! Heltec's Compose screen, portrait (240 × 320) everywhere else on the
+//! Heltec. A rotation transform is therefore required — [`Chsc6xRotation`]
+//! carries the four WADA formulas (`applyPointRotation`,
+//! `HeltecV4CapTouch.cpp:116-160`), parameterised by the ACTIVE orientation via
+//! [`ui_rotation_for`]. The landscape selection
+//! ([`CHSC6X_LANDSCAPE_UI_ROTATION`], `Deg270`) is the `[IN-TREE]`,
+//! hardware-verified constant this driver shipped with; the portrait selection
+//! ([`CHSC6X_PORTRAIT_UI_ROTATION`], `Deg180`) is **explicitly unverified**
+//! pending a portrait four-corner tap test. Neither is derived at runtime from
+//! the display driver's own (stale) orientation accessors.
 //!
 //! ### The transform runs in exactly ONE stage
 //!
@@ -114,6 +118,8 @@
 //! driver) and the `UiRuntime` dispatch path are untouched by this module.
 
 use std::fmt;
+
+use crate::ui::orientation::Orientation;
 
 // `TouchKind` (the gesture kind the UI already dispatches) and
 // `silence_implies_release` (the existing release-by-silence predicate) are
@@ -838,15 +844,14 @@ impl Default for Chsc6xRotation {
     }
 }
 
-/// The rotation case this panel's UI uses — a **hardware-verified
-/// constant, not something to derive at runtime**. Confirm it with the
-/// 4-corner tap test described in the module doc before trusting it.
+/// The **landscape** frame's rotation case — the `[IN-TREE]`,
+/// hardware-verified value this panel has shipped with.
 ///
 /// `Deg270` is the current best evidence, from two independent angles:
 ///
 /// - The firmware drives this class of display at `mipidsi::Rotation::Deg90`
-///   (`firmware/src/ui/display.rs`), i.e. a 320 × 240 landscape logical
-///   frame, and because the controller's raw frame is 180° off the
+///   (`firmware/src/ui/display.rs`) for the landscape frame, i.e. a 320 × 240
+///   logical surface, and because the controller's raw frame is 180° off the
 ///   rotation-0 MADCTL baseline, a 90° display selects the 270 formula.
 /// - That formula is *identical* to the transform this repo already ships
 ///   and has verified for its GT911-on-the-same-display-rotation path
@@ -862,7 +867,43 @@ impl Default for Chsc6xRotation {
 /// disagree everywhere else), which is exactly why the rotation is declared
 /// here as a checked constant rather than copied from another project's
 /// driver.
-pub const CHSC6X_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg270;
+pub const CHSC6X_LANDSCAPE_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg270;
+
+/// Backwards-compatible alias for the landscape constant. Existing callers
+/// and docs name this value directly; the orientation selector
+/// ([`ui_rotation_for`]) is the path new code should take.
+pub const CHSC6X_UI_ROTATION: Chsc6xRotation = CHSC6X_LANDSCAPE_UI_ROTATION;
+
+/// The **portrait** frame's rotation case — **EXPLICITLY UNVERIFIED**.
+///
+/// ADR-0018 D1 makes portrait the Heltec's default frame, but the four-corner
+/// tap test that proves a raw→logical mapping has only ever been run in the
+/// landscape frame. The raw controller frame and the portrait logical frame
+/// share an aspect ratio, so the plausible answers are identity (`Deg0`) or a
+/// half-turn (`Deg180`); this value picks `Deg180` because [`CHSC6X_UI_ROTATION`]'s
+/// doc records the raw frame as 180° off the panel's rotation-0 MADCTL
+/// baseline (display `Deg0` ⇒ the "+180" formula).
+///
+/// **Do not treat this as measured.** The measurement that resolves it is one
+/// portrait four-corner tap test: if a tap on the visual top-left lands at the
+/// bottom-right, `Deg180` is right; if it lands at the top-left, change this
+/// constant to `Deg0`. Nothing else in this module changes.
+pub const CHSC6X_PORTRAIT_UI_ROTATION: Chsc6xRotation = Chsc6xRotation::Deg180;
+
+/// Select the touch rotation formula for the ACTIVE UI orientation.
+///
+/// This replaces a fixed `const` at the driver's transform construction: the
+/// same driver now follows the frame the display is actually in, so a
+/// navigation to/from landscape Compose does not leave touch mapped to the
+/// previous frame. `Orientation::Landscape` is the in-tree verified value;
+/// `Orientation::Portrait` is [`CHSC6X_PORTRAIT_UI_ROTATION`], marked
+/// unverified above.
+pub const fn ui_rotation_for(orientation: Orientation) -> Chsc6xRotation {
+    match orientation {
+        Orientation::Portrait => CHSC6X_PORTRAIT_UI_ROTATION,
+        Orientation::Landscape => CHSC6X_LANDSCAPE_UI_ROTATION,
+    }
+}
 
 /// The one place the raw→UI mapping lives.
 ///
@@ -898,6 +939,16 @@ impl Chsc6xTransform {
     /// Build a transform from an explicit rotation and native extent.
     pub const fn new(rotation: Chsc6xRotation, native: (u16, u16)) -> Self {
         Self { rotation, native }
+    }
+
+    /// Build the transform for the ACTIVE UI orientation.
+    ///
+    /// The driver calls this whenever the runtime switches frames, so the
+    /// transform follows the display instead of staying pinned to the boot
+    /// frame. See [`ui_rotation_for`] for the two constants and the portrait
+    /// verification caveat.
+    pub const fn for_orientation(orientation: Orientation) -> Self {
+        Self::new(ui_rotation_for(orientation), CHSC6X_NATIVE_EXTENT)
     }
 
     /// The UI extent this transform produces: `(W, H)` for the portrait
@@ -1021,7 +1072,10 @@ pub const GT911_NATIVE_EXTENT: (u16, u16) = (240, 320);
 /// - The **Heltec V4 TFT kit**'s CHSC6x driver applies the board's
 ///   [`Chsc6xTransform`] itself (`firmware/src/ui/touch.rs`), so its
 ///   `TouchEvent` already carries logical screen coordinates and the dispatch
-///   stage must only clamp.
+///   stage must only clamp. The driver rebuilds that transform from the ACTIVE
+///   orientation ([`Chsc6xTransform::for_orientation`]) whenever the UI
+///   switches frames, so the `Driver` arm's "pass through" contract holds in
+///   both frames; only the formula inside the driver changes.
 ///
 /// A new board has to state which stage transforms, and has to state it once:
 /// [`BoardVariant::touch_transform_stage`](crate::board::BoardVariant::touch_transform_stage)
@@ -2002,6 +2056,31 @@ mod tests {
                 raw_y
             );
         }
+    }
+
+    #[test]
+    fn orientation_selects_the_landscape_and_portrait_formulas() {
+        assert_eq!(
+            ui_rotation_for(Orientation::Landscape),
+            CHSC6X_LANDSCAPE_UI_ROTATION
+        );
+        assert_eq!(
+            ui_rotation_for(Orientation::Portrait),
+            CHSC6X_PORTRAIT_UI_ROTATION
+        );
+        assert_eq!(
+            CHSC6X_UI_ROTATION, CHSC6X_LANDSCAPE_UI_ROTATION,
+            "the backwards-compatible name must stay the verified landscape value"
+        );
+        // The portrait formula is deliberately unverified, but it must at
+        // least produce the portrait extent (the raw frame and the logical
+        // frame share an aspect in portrait).
+        let portrait = Chsc6xTransform::for_orientation(Orientation::Portrait);
+        assert_eq!(portrait.screen_extent(), CHSC6X_NATIVE_EXTENT);
+        assert_eq!(portrait.to_screen((0, 0)), (239, 319));
+        let landscape = Chsc6xTransform::for_orientation(Orientation::Landscape);
+        assert_eq!(landscape.screen_extent(), UI_SCREEN_EXTENT);
+        assert_eq!(landscape, Chsc6xTransform::default());
     }
 
     #[test]

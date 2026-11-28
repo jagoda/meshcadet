@@ -55,7 +55,7 @@ slint::slint! {
     import { Theme } from "../theme.slint";
     import { ContactRow } from "../contact_row.slint";
     import { Starfield, CometOnNotify, SpaceBackdrop } from "../motifs.slint";
-    import { StatusIndicators } from "../status_bar.slint";
+    import { StatusBar, StatusIndicators } from "../status_bar.slint";
 
     // A single row in the Contacts or Groups list is `ContactRow` from
     // `ui/contact_row.slint` — extracted so a portrait frame can compose the
@@ -121,8 +121,9 @@ slint::slint! {
     // ── Root screen component ─────────────────────────────────────────────────
 
     export component ContactListScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // ── One-shot screen-entry animation ──
@@ -191,6 +192,17 @@ slint::slint! {
         // hand. Was a bare `54px` literal in both places before the
         // `ContactRow` extraction.
         in property <length> row_height: 54px;
+        // Portrait compositions use taller, full-width rows. Kept separate from
+        // `row_height` so the landscape arrangement's numbers (and its scroll
+        // stride) are untouched; `scroll_selected_into_view` picks whichever
+        // stride matches the live frame.
+        in property <length> portrait_row_height: 56px;
+
+        // `true` selects the portrait 240x320 arrangement; `false` keeps the
+        // verified T-Deck landscape 320x240 composition byte-identical. See
+        // ADR-0018 D1/D2: the frames are transposes, so this is a composition
+        // switch, not a responsive branch inside the landscape markup.
+        in property <bool> portrait: false;
 
         callback contact_selected(int);  // emits contact hash
         callback channel_selected(int);  // emits channel hash
@@ -199,16 +211,17 @@ slint::slint! {
         // Scroll `main_flick` so `selected_index`'s row is in view. Called
         // from Rust right after `set_selected_index` — same "Rust drives a
         // public function after a model/property update" pattern as
-        // `MessageViewScreenUi.scroll_to_bottom()`. The stride is
-        // `row_height` above, which is also what every `ContactRow` is given,
-        // so the two can never drift apart.
+        // `MessageViewScreenUi.scroll_to_bottom()`. The stride is the row
+        // height of the LIVE frame (`row_height` landscape, the taller
+        // `portrait_row_height` in portrait), so a composition change cannot
+        // leave the highlight scrolled to the wrong row.
         public function scroll_selected_into_view() {
             if selected_index < 0 {
                 return;
             }
             main_flick.viewport-y = max(
                 min(0px, main_flick.height - main_flick.viewport-height),
-                -(selected_index * row_height),
+                -(selected_index * (root.portrait ? portrait_row_height : row_height)),
             );
         }
 
@@ -236,7 +249,12 @@ slint::slint! {
         // comes from `backdrop_image` above, not a component default — see
         // `backdrop_asset.rs`.
         SpaceBackdrop { source: backdrop_image; }
-
+        // ── Branded content (header + list) ───────────────────────────────────
+        // The header is the only per-orientation composition; the row list is
+        // shared and picks its stride/insets from `portrait`. This keeps the
+        // landscape list markup exactly where it was (same parent layout, same
+        // 36px header, same Flickable) while letting the portrait header stack
+        // a 44px StatusBar over a 44px tab bar.
         VerticalLayout {
             // Screen-entry one-shot fade-in — see `content_opacity`'s doc above.
             // Scoped to the branded content only (tab bar + list), NOT the
@@ -253,7 +271,7 @@ slint::slint! {
             // order); the outer Rectangle's own fill is dropped to a
             // translucent wash of the same `surface` token so the stars show
             // through while tab-label contrast is unchanged from before.
-            Rectangle {
+            if !root.portrait : Rectangle {
                 height: 36px;
                 background: Theme.surface.with-alpha(0.55);
 
@@ -401,11 +419,127 @@ slint::slint! {
                 }
             }
 
+
+            // ── Portrait header (240x320, ADR-0018) ─────────────────────────
+            // A compact stacked header keeps every touch target at or above
+            // the 44px floor: a StatusBar title band (indicators flush right)
+            // over a tab bar with the settings gear.
+            if root.portrait : VerticalLayout {
+                StatusBar {
+                    bar-height: 44px;
+                    show-back: false;
+                    title: "MeshCadet";
+                    title-font-size: Theme.size-title;
+                    trailing-width: 44px;
+                    signal-level: root.signal_level;
+                    battery-level: root.battery_level;
+                }
+
+                Rectangle {
+                    height: 44px;
+                    background: Theme.surface.with-alpha(0.55);
+
+                    Starfield {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 44px;
+                    }
+
+                    HorizontalLayout {
+                        Rectangle {
+                            horizontal-stretch: 1.0;
+                            background: show_contacts ? Theme.bg-space : transparent;
+
+                            Text {
+                                text: "Contacts";
+                                font-size: Theme.size-body;
+                                color: show_contacts ? Theme.brand-signal : Theme.text-secondary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            if contacts_unread_total > 0 : Rectangle {
+                                x: parent.width - 18px;
+                                y: 6px;
+                                width: 14px;
+                                height: 14px;
+                                border-radius: 7px;
+                                background: Theme.brand-signal;
+                                Text {
+                                    text: contacts_unread_str;
+                                    font-size: Theme.size-badge;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 2px;
+                                height: show_contacts ? 2px : 0px;
+                                width: parent.width;
+                                background: Theme.brand-signal;
+                            }
+                            TouchArea { clicked => { show_contacts = true; } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1.0;
+                            background: !show_contacts ? Theme.bg-space : transparent;
+
+                            Text {
+                                text: "Groups";
+                                font-size: Theme.size-body;
+                                color: !show_contacts ? Theme.brand-signal : Theme.text-secondary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            if channels_unread_total > 0 : Rectangle {
+                                x: parent.width - 18px;
+                                y: 6px;
+                                width: 14px;
+                                height: 14px;
+                                border-radius: 7px;
+                                background: Theme.brand-signal;
+                                Text {
+                                    text: channels_unread_str;
+                                    font-size: Theme.size-badge;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 2px;
+                                height: !show_contacts ? 2px : 0px;
+                                width: parent.width;
+                                background: Theme.brand-signal;
+                            }
+                            TouchArea { clicked => { show_contacts = false; } }
+                        }
+                        HeaderIconButton {
+                            width: 44px;
+                            icon: "⚙";
+                            clicked => { root.settings_pressed(); }
+                        }
+                    }
+
+                    CometOnNotify {
+                        x: 0px;
+                        y: parent.height - 14px;
+                        play: root.notify_trigger;
+                    }
+                }
+            }
+
             // ── Contacts / Groups list ────────────────────────────────────────
             // One shared Flickable (named so `scroll_selected_into_view` can
             // drive it) with the two row sets as mutually-exclusive conditional
-            // children — only one is ever instantiated at a time, same runtime
-            // behavior as the previous two-separate-Flickables layout.
+            // children. Landscape rows are the verified 54px T-Deck geometry;
+            // portrait rows are full-width 56px rows with 10px insets and a
+            // 32px avatar. Every conditional below resolves to the landscape
+            // default when `portrait` is false, so the T-Deck composition is
+            // unchanged.
             main_flick := Flickable {
                 vertical-stretch: 1.0;
                 VerticalLayout {
@@ -418,7 +552,11 @@ slint::slint! {
                             unread:     c.unread;
                             unread_str: c.unread_str;
                             selected:   i == root.selected_index;
-                            row-height: root.row_height;
+                            row-height: root.portrait ? root.portrait_row_height : root.row_height;
+                            row-padding-left: root.portrait ? 10px : 12px;
+                            row-padding-right: root.portrait ? 10px : 12px;
+                            avatar-gap: root.portrait ? 10px : 8px;
+                            avatar-size: root.portrait ? 32px : 36px;
                             clicked => { root.contact_selected(c.hash); }
                         }
                     }
@@ -432,7 +570,11 @@ slint::slint! {
                             unread_str: ch.unread_str;
                             selected:   i == root.selected_index;
                             is_room:    ch.is_room;
-                            row-height: root.row_height;
+                            row-height: root.portrait ? root.portrait_row_height : root.row_height;
+                            row-padding-left: root.portrait ? 10px : 12px;
+                            row-padding-right: root.portrait ? 10px : 12px;
+                            avatar-gap: root.portrait ? 10px : 8px;
+                            avatar-size: root.portrait ? 32px : 36px;
                             clicked => { root.channel_selected(ch.hash); }
                         }
                     }
@@ -529,6 +671,14 @@ impl ContactListScreen {
             self.component.set_notify_trigger(true);
         }
         baseline.set(Some(total));
+    }
+
+    /// Select the portrait 240x320 composition (`true`) or the T-Deck's
+    /// landscape 320x240 composition (`false`). See `portrait`'s property doc
+    /// in the markup above and `firmware_core::ui::orientation` for the board
+    /// policy that decides it.
+    pub fn set_portrait(&self, portrait: bool) {
+        self.component.set_portrait(portrait);
     }
 
     /// Push a fresh repeater signal-meter reading (ADR-0010) into the

@@ -158,6 +158,9 @@ use firmware_core::ui::buzzer::square_wave_sample;
 use firmware_core::ui::compose::{compose_return_should_send, send_nav_deferral_elapsed};
 use firmware_core::ui::keyboard::{keyboard_drain_should_stop, message_view_compose_seed};
 use firmware_core::ui::message_view::incoming_message_is_unread;
+use firmware_core::ui::orientation::{
+    BoardOrientationPolicy, Orientation, OrientationScreen,
+};
 use firmware_core::ui::splash::splash_should_dismiss;
 use firmware_core::ui::touch::touch_wake_transition;
 // Screen-lock (plan D3/D4/D-test): the pure idle->lock decision + escalating
@@ -734,9 +737,30 @@ impl ActiveScreen {
             ActiveScreen::GpsStatus(_) => "GpsStatus",
         }
     }
+
+    /// The orientation-policy key for this screen.
+    fn orientation_screen(&self) -> OrientationScreen {
+        match self {
+            ActiveScreen::Splash(_) => OrientationScreen::Splash,
+            ActiveScreen::Unprovisioned(_) => OrientationScreen::Unprovisioned,
+            ActiveScreen::ContactList(_) => OrientationScreen::ContactList,
+            ActiveScreen::PinEntry(_) => OrientationScreen::PinEntry,
+            ActiveScreen::AdminMenu(_) => OrientationScreen::AdminMenu,
+            ActiveScreen::MessageView(_) => OrientationScreen::MessageView,
+            ActiveScreen::Compose(_) => OrientationScreen::Compose,
+            ActiveScreen::GpsStatus(_) => OrientationScreen::GpsStatus,
+        }
+    }
 }
 
 // ── UiRuntime ─────────────────────────────────────────────────────────────────
+
+/// The orientation policy for this build's board. The table lives in
+/// `firmware_core::ui::orientation` so it is host-tested; the firmware only
+/// reads it. The T-Deck policy is fixed landscape for every screen and returns
+/// `None` from `rotation_for`, so the display driver is never rotated here.
+const ORIENTATION_POLICY: BoardOrientationPolicy =
+    BoardOrientationPolicy::for_board(crate::board_pins::BOARD.board_id());
 
 /// The top-level UI runtime.
 ///
@@ -757,6 +781,12 @@ pub struct UiRuntime<'d> {
     window: std::rc::Rc<TDeckWindowAdapter>,
     /// Currently-shown Slint screen component.
     active_screen: ActiveScreen,
+    /// The logical frame currently configured on the display + Slint window.
+    /// Initialised to the panel profile's boot frame, then reconciled with
+    /// [`ORIENTATION_POLICY`]'s boot orientation at the end of `new()` (Heltec
+    /// boots portrait while its profile still says `Deg90`; the T-Deck is
+    /// already landscape, so this is a no-op there).
+    active_orientation: Orientation,
     notif: NotifDispatcher,
     /// I2S-driven speaker "buzzer" for audible notifications. `None` when I2S
     /// init failed at boot (UI degrades to visual-only notifications, same
@@ -1459,13 +1489,14 @@ impl<'d> UiRuntime<'d> {
             }
         }
 
-        Ok(UiRuntime {
+        let mut runtime = UiRuntime {
             display,
             touch,
             keyboard,
             trackball,
             window,
             active_screen,
+            active_orientation: Orientation::from_panel_rotation(display::PANEL.rotation),
             notif: NotifDispatcher::new(notification::NotifPrefs::default()),
             buzzer,
             cmd_tx,
@@ -1541,7 +1572,13 @@ impl<'d> UiRuntime<'d> {
             pending_input_ms: None,
             #[cfg(feature = "diagnostics")]
             input_paint_stats: firmware_core::perf::PhaseStats::new(),
-        })
+        };
+        // Reconcile the boot frame with the board policy. On the T-Deck the
+        // active frame is already landscape and `apply_orientation`'s early
+        // return performs no display command at all. On the Heltec this is the
+        // one boot-time MADCTL switch to portrait, before the splash paints.
+        runtime.apply_orientation(ORIENTATION_POLICY.boot_orientation())?;
+        Ok(runtime)
     }
 
     /// Register a contact name mapping (called after provisioned config is loaded).
@@ -3572,6 +3609,7 @@ impl<'d> UiRuntime<'d> {
         );
 
         self.active_screen = ActiveScreen::PinEntry(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the PIN pad.
         self.window.request_redraw();
 
@@ -3759,6 +3797,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::AdminMenu(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the menu.
         self.window.request_redraw();
 
@@ -3814,6 +3853,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::GpsStatus(screen);
+        self.apply_active_screen_orientation()?;
         self.window.request_redraw();
         Ok(())
     }
@@ -3846,6 +3886,9 @@ impl<'d> UiRuntime<'d> {
                 Ok(screen) => {
                     screen.set_pubkey_hex(&self.initial_pubkey_hex);
                     self.active_screen = ActiveScreen::Unprovisioned(screen);
+                    if let Err(e) = self.apply_active_screen_orientation() {
+                        log::error!("ui: unprovisioned orientation failed: {:?}", e);
+                    }
                     self.window.request_redraw();
                     log::info!("ui: boot splash dismissed -> Unprovisioned");
                 }
@@ -3896,6 +3939,14 @@ impl<'d> UiRuntime<'d> {
         self.hide_active_screen();
 
         let screen = screens::ContactListScreen::new()?;
+        // The board policy decides which of the screen's two compositions
+        // (T-Deck landscape / Heltec portrait) this instance uses. The
+        // `portrait` property defaults to `false`, so this call is a no-op for
+        // the verified landscape markup.
+        screen.set_portrait(
+            ORIENTATION_POLICY.orientation_for(OrientationScreen::ContactList)
+                == Orientation::Portrait,
+        );
         // Seed the header's SignalMeter from the cached reading (ADR-0010) —
         // otherwise a freshly-built screen would show the widget's declared
         // `0` default until the next dispatcher-loop `set_signal_level` push.
@@ -3908,6 +3959,7 @@ impl<'d> UiRuntime<'d> {
         Self::wire_contact_list_callbacks(&screen, &self.pending_nav, &self.pending_nav_hash);
 
         self.active_screen = ActiveScreen::ContactList(screen);
+        self.apply_active_screen_orientation()?;
         // Re-populate contacts and channels from cached runtime state — same
         // recompute `wake_screen` triggers on the sleep→wake boundary (see
         // `refresh_contact_list_lists`'s doc); sharing the one call site
@@ -4027,6 +4079,147 @@ impl<'d> UiRuntime<'d> {
             ActiveScreen::MessageView(s) => s.hide(),
             ActiveScreen::Compose(s) => s.hide(),
             ActiveScreen::GpsStatus(s) => s.hide(),
+        }
+    }
+
+    /// Apply the orientation policy to whichever screen is currently active.
+    ///
+    /// Navigation calls this immediately after assigning the incoming
+    /// `active_screen`; `apply_orientation` early-returns when the frame is
+    /// already current, so same-orientation navigation — and every navigation
+    /// on the fixed-frame T-Deck — does no display work.
+    fn apply_active_screen_orientation(&mut self) -> anyhow::Result<()> {
+        let target = ORIENTATION_POLICY.orientation_for(self.active_screen.orientation_screen());
+        self.apply_orientation(target)
+    }
+
+    /// Reconcile the display, Slint window and touch transform with `o`.
+    ///
+    /// This is the one runtime-rotation entry point (ADR-0018 D1/D5): called
+    /// at a navigation boundary after the incoming screen has been made
+    /// active, before the full cold repaint. It early-returns when the frame
+    /// is already current, so ordinary same-orientation navigation — and
+    /// every navigation on the T-Deck — does no display work at all.
+    ///
+    /// Ordering mirrors the ADR: the outgoing screen is already hidden, MADCTL
+    /// is written for the incoming frame, the Slint window is resized to that
+    /// frame's logical size, touch follows the same orientation, and the active
+    /// screen's data models are re-pushed so a resize cannot leave a stale
+    /// list/header while the render is requested.
+    ///
+    /// `ORIENTATION_POLICY` is the only source of the rotation mapping. On a
+    /// fixed-frame board it returns `None`; a request to change frame there is
+    /// a policy violation, debug-asserted rather than silently rotating the one
+    /// hardware-verified screen set.
+    pub(crate) fn apply_orientation(&mut self, o: Orientation) -> anyhow::Result<()> {
+        if self.active_orientation == o {
+            return Ok(());
+        }
+        let Some(rotation) = ORIENTATION_POLICY.rotation_for(o) else {
+            debug_assert!(
+                false,
+                "board {:?} is fixed at {:?} but apply_orientation requested {:?}",
+                ORIENTATION_POLICY.board(),
+                self.active_orientation,
+                o,
+            );
+            log::error!(
+                "ui: refusing orientation change on fixed-frame board {:?} ({:?} -> {:?})",
+                ORIENTATION_POLICY.board(),
+                self.active_orientation,
+                o,
+            );
+            return Ok(());
+        };
+
+        // 1. MADCTL for the incoming frame.
+        self.display.set_rotation(rotation)?;
+        // 2. Slint window logical size. `set_size` dispatches `Resized`, so the
+        //    root WindowItem re-lays out against the new frame before the next
+        //    paint.
+        let (width, height) = o.logical_size((display::PANEL.native_width, display::PANEL.native_height));
+        self.window.set_logical_size(width as u32, height as u32);
+        // 3. Touch follows the active frame at the same single stage.
+        self.touch.set_ui_orientation(o);
+        self.active_orientation = o;
+        // 4. Re-push the active screen's models through the same Rust-side
+        //    seeders navigation already uses. Resizing is not a reason for a
+        //    list model to be rebuilt from a different source.
+        self.reseed_active_screen_models();
+        self.window.request_redraw();
+        log::info!(
+            "ui: orientation -> {:?} ({}x{}, {:?})",
+            o,
+            width,
+            height,
+            rotation
+        );
+        Ok(())
+    }
+
+    /// Re-push the active screen's model properties from the runtime's cached
+    /// state. Called by [`Self::apply_orientation`] after a frame change; every
+    /// arm reuses the same setters that screen's `navigate_to_*` already calls.
+    fn reseed_active_screen_models(&self) {
+        match &self.active_screen {
+            ActiveScreen::Splash(_)
+            | ActiveScreen::Unprovisioned(_)
+            | ActiveScreen::PinEntry(_) => {}
+            ActiveScreen::ContactList(screen) => {
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+                self.refresh_contact_list_lists();
+            }
+            ActiveScreen::MessageView(screen) => {
+                if let Some((hash, is_channel)) = self.active_convo {
+                    screen.set_contact_name(&self.convo_title(hash, is_channel));
+                    let known = self.known_names();
+                    let items = self
+                        .messages
+                        .get(&hash)
+                        .map(|records| {
+                            build_message_items(records, is_channel, &self.self_name, &known)
+                        })
+                        .unwrap_or_default();
+                    screen.set_messages(&items);
+                }
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+            }
+            ActiveScreen::Compose(screen) => {
+                if let Some((hash, is_channel)) = self.active_convo {
+                    screen.set_to_name(&self.convo_title(hash, is_channel));
+                    let read_only = self
+                        .room_permissions
+                        .get(&hash)
+                        .map(|&can_post| !can_post)
+                        .unwrap_or(false);
+                    screen.set_read_only(read_only);
+                }
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+            }
+            ActiveScreen::GpsStatus(screen) => {
+                screen.set_status(&self.gps_status);
+                let (source, unix_secs, age_secs) = self.room_clock;
+                screen.set_clock_source(source, unix_secs, age_secs);
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+            }
+            ActiveScreen::AdminMenu(screen) => {
+                {
+                    let settings = self.runtime_settings.borrow();
+                    screen.set_notif_visual(settings.notif_visual);
+                    screen.set_notif_audible(settings.notif_audible);
+                    screen.set_screen_sleep_timeout(settings.screen_sleep_timeout_s as i32);
+                    screen.set_lock_enabled(settings.lock_flags & LOCK_SCREEN_ENABLE != 0);
+                    screen.set_lock_timeout(settings.lock_timeout_s as i32);
+                    screen.set_backlight_brightness(settings.backlight_brightness as i32);
+                }
+                screen.set_battery_display(&screens::admin_menu::format_battery_display(
+                    self.battery_status,
+                ));
+            }
         }
     }
 
@@ -4246,6 +4439,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::MessageView(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the conversation.
         self.window.request_redraw();
 
@@ -4349,6 +4543,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::Compose(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the compose screen.
         self.window.request_redraw();
 

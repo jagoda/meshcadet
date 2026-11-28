@@ -97,8 +97,9 @@ slint::slint! {
     import { CrescentMoon, SpaceBackdrop } from "../motifs.slint";
 
     export component PinEntryScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // ── Height budget (must sum ≤ 240px so the bottom keypad row is on-screen) ──

@@ -287,8 +287,9 @@ slint::slint! {
     // ── Main compose screen ───────────────────────────────────────────────────
 
     export component ComposeScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // Physical keyboard is the only text-entry path (no on-screen keyboard).

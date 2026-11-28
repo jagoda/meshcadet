@@ -88,8 +88,9 @@ slint::slint! {
     // is `SettingsRow.row-height`'s default.
 
     export component AdminMenuScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         in property <bool>   notif_visual: true;

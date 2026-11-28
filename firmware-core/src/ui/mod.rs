@@ -56,6 +56,7 @@ pub mod idle_tick;
 pub mod keyboard;
 pub mod lock;
 pub mod message_view;
+pub mod orientation;
 pub mod signal_meter;
 pub mod splash;
 pub mod theme;
