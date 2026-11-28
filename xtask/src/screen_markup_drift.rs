@@ -47,6 +47,15 @@
 //!   so the same import necessarily has a different relative path. One
 //!   generic, documented rewrite maps `"../<name>.slint"` to
 //!   `"../../firmware/src/ui/<name>.slint"`.
+//!
+//!   This also covers the SHARED COMPONENT layer: since the `ContactRow` /
+//!   `MessageBubble` extraction (`firmware/src/ui/contact_row.slint`,
+//!   `message_bubble.slint`), a screen and its rig both `import` the same
+//!   component instead of each declaring a copy, and this rewrite is the only
+//!   difference that produces. No substitution or allow-list entry is needed
+//!   for a component instantiation — and where markup IS shared that way, the
+//!   guard no longer *has* to cover it, because the two sides compile the same
+//!   bytes.
 //! - **Backdrop image binding.** The real screens take a Rust-shared
 //!   `Image` through an `in property <image> backdrop_image;`; a
 //!   single-consumer host-sim rig binds the same asset literal directly

@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// contact_row.slint — one row of the Contacts / Groups list, shared by every
+// device frame's contact-list composition.
+//
+// # Why this is its own file (component-layer extraction, not a refactor for
+// its own sake)
+//
+// The project is adding a second device: a PORTRAIT 240x320 touch-only board,
+// alongside the existing landscape 320x240 T-Deck Plus. The two frames are
+// TRANSPOSES, not scales, so a single "responsive" row would end up as
+// `if (width > height)` branches *inside* this markup — concentrating risk on
+// the only hardware-verified device. Instead the row's STRUCTURE lives here,
+// once, and each orientation's screen decides the NUMBERS. Every dimension
+// below therefore defaults to today's verified T-Deck landscape value (so
+// `contact_list.rs` renders byte-for-byte as before when it overrides
+// nothing) but is overridable by a portrait composition.
+//
+// This was proven by `firmware/src/ui/screens/contact_list.rs` +
+// `ui_sim/src/contact_list_promo.rs` instantiating this component with no
+// visual change — the `ui_sim` golden-framebuffer gate
+// (`cargo test -p ui_sim --test golden_framebuffers`) passed with no golden
+// update, and `xtask`'s `verify-screen-markup-drift` guard still binds the
+// rig's markup to the real screen's.
+//
+// # What the row actually contains
+//
+// Avatar circle (name initial) -> name + relative timestamp -> preview +
+// unread badge, over a rest/hover/selected fill with a 1px bottom separator.
+// A whole-row `TouchArea` forwards `clicked`; `selected` is the
+// trackball-highlight state (see `contact_list.rs`'s `selected_index`), and
+// the hover state comes from the row's own touch area, so honour/precedence
+// order is: selected > hover > rest.
+//
+// # Groups-tab visual distinction
+//
+// `is_room` tints ONLY the avatar circle — `nebula-violet` for a role=`room`
+// contact instead of `select` for a true channel — using an existing palette
+// token, so no new glyph needs registering in `gen_emoji_font.c`. It is a
+// rendering hint only, never a wire/provisioning-API identifier (see
+// `firmware_core::ui::contact_list`'s `ChannelItem::is_room` doc).
+import { Theme } from "theme.slint";
+
+export component ContactRow {
+    // ── Content (all strings/ints, no structural knowledge of the caller) ──
+    in property <string> name;
+    in property <string> initial;
+    in property <string> preview;
+    in property <string> time_str;
+    in property <int>    unread;
+    in property <string> unread_str;
+    // Trackball row highlight (see `contact_list.rs`'s `selected_index`).
+    in property <bool>   selected;
+    // Groups-tab visual-distinction flag — see this file's module doc.
+    in property <bool>   is_room: false;
+    callback clicked;
+
+    // ── Geometry — T-Deck landscape (320x240) defaults ─────────────────────
+    // Every one of these is what `contact_list.rs` hard-coded before the
+    // extraction, so leaving them alone renders byte-identically on the
+    // verified device. A portrait composition overrides them; it never edits
+    // this markup. NOTE: `contact_list.rs`'s `scroll_selected_into_view()`
+    // multiplies by the row height, so a screen that overrides `row-height`
+    // must drive both from ONE place — that screen does it through its own
+    // `row_height` property.
+    in property <length> row-height: 54px;
+    in property <length> row-padding-left: 12px;
+    in property <length> row-padding-right: 12px;
+    in property <length> row-padding-top: 8px;
+    in property <length> row-padding-bottom: 8px;
+    // Gap between avatar circle and the text column.
+    in property <length> avatar-gap: 8px;
+    // Gap between the name row and the preview row.
+    in property <length> line-gap: 2px;
+    in property <length> avatar-size: 36px;
+    in property <length> badge-size: 20px;
+    in property <length> separator-height: 1px;
+
+    // ── Type scale — T-Deck defaults, all `Theme` tokens (see `theme.slint`'s
+    // PIXEL_SIZES sync invariant: a portrait frame must pick another
+    // *registered* size, never an unregistered literal) ────────────────────
+    in property <length> initial-font-size: Theme.size-title;
+    in property <int>    initial-font-weight: 700;
+    in property <length> name-font-size: Theme.size-body-lg;
+    in property <int>    name-font-weight: 600;
+    in property <length> time-font-size: Theme.size-meta;
+    in property <length> preview-font-size: Theme.size-preview;
+    in property <length> badge-font-size: Theme.size-caption;
+    in property <int>    badge-font-weight: 700;
+
+    // ── Palette roles — identical on both frames (the `Theme` token surface
+    // is device-independent), exposed so a composition can restyle a row
+    // without forking the markup. ──────────────────────────────────────────
+    in property <color> avatar-fill: Theme.select;
+    in property <color> room-avatar-fill: Theme.nebula-violet;
+    in property <color> avatar-text-color: Theme.brand-signal-bright;
+    in property <color> name-color: Theme.text-primary;
+    in property <color> secondary-color: Theme.text-secondary;
+    in property <color> badge-fill: Theme.brand-signal;
+    in property <color> badge-text-color: Theme.text-primary;
+    // Rest-state fill is a subtle widened-palette wash —
+    // `nebula-violet-deep` at low alpha over the `bg-space` window backdrop,
+    // distinguishing rows from the surrounding chrome without touching the
+    // selected/hover states' existing, already-legible tokens.
+    in property <color> rest-fill: Theme.nebula-violet-deep.with-alpha(0.12);
+    in property <color> hover-fill: Theme.surface;
+    in property <color> selected-fill: Theme.surface-raised;
+    in property <color> separator-color: Theme.surface-raised;
+
+    height: row-height;
+
+    Rectangle {
+        background: selected ? selected-fill : (touch_area.has-hover ? hover-fill : rest-fill);
+        border-radius: 0px;
+
+        // Bottom separator
+        Rectangle {
+            y: parent.height - separator-height;
+            height: separator-height;
+            width: parent.width;
+            background: separator-color;
+        }
+
+        HorizontalLayout {
+            padding-left: row-padding-left;
+            padding-right: row-padding-right;
+            padding-top: row-padding-top;
+            padding-bottom: row-padding-bottom;
+            spacing: avatar-gap;
+
+            // Avatar circle (first letter of name). See this file's module doc
+            // for why `is_room` only tints this circle.
+            Rectangle {
+                width: avatar-size;
+                height: avatar-size;
+                border-radius: avatar-size * 0.5;
+                background: is_room ? room-avatar-fill : avatar-fill;
+
+                Text {
+                    text: initial;
+                    font-size: initial-font-size;
+                    font-weight: initial-font-weight;
+                    color: avatar-text-color;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                spacing: line-gap;
+                alignment: center;
+
+                HorizontalLayout {
+                    Text {
+                        text: name;
+                        font-size: name-font-size;
+                        font-weight: name-font-weight;
+                        color: name-color;
+                        horizontal-stretch: 1.0;
+                    }
+                    Text {
+                        text: time_str;
+                        font-size: time-font-size;
+                        color: secondary-color;
+                    }
+                }
+                HorizontalLayout {
+                    Text {
+                        text: preview;
+                        font-size: preview-font-size;
+                        color: secondary-color;
+                        horizontal-stretch: 1.0;
+                        overflow: elide;
+                    }
+                    // Unread badge — rendered only when the row has unread
+                    // messages, so the preview text reclaims the badge's width
+                    // otherwise (`ContactRow` gets the padded string from Rust,
+                    // it never formats a count itself).
+                    if unread > 0 : Rectangle {
+                        width: badge-size;
+                        height: badge-size;
+                        border-radius: badge-size * 0.5;
+                        background: badge-fill;
+                        Text {
+                            text: unread_str;
+                            font-size: badge-font-size;
+                            font-weight: badge-font-weight;
+                            color: badge-text-color;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Whole-row hit target. Explicitly fills the parent in spirit (a bare
+        // `TouchArea` already defaults to `width`/`height` = 100% of parent),
+        // so the tap target is never zero-sized; per-row `clicked` is
+        // forwarded to the owning screen, which is what maps a row to its own
+        // navigation target (contact hash vs channel hash).
+        touch_area := TouchArea {
+            clicked => { root.clicked(); }
+        }
+    }
+}

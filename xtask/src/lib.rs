@@ -17,15 +17,17 @@
 //! only at the `EMOJI_SIZES` subset) and already fails ITS OWN build if any
 //! registered codepoint has no glyph in EITHER font face
 //! (`g_missing_glyph_count`). What it can NOT catch — because it has no
-//! visibility into `firmware/src/ui/screens/*.rs` — is:
+//! visibility into the Rust side at all, i.e. into
+//! `firmware/src/ui/screens/*.rs` or (since the component-layer extraction)
+//! into `firmware/src/ui/*.slint`, see [`UI_COMPONENT_DIR`] — is:
 //!
-//! 1. **Level 2 — unregistered codepoint.** A codepoint used in a screen's
-//!    Slint literal that was never added to `BMP_SYMBOLS`/`EMOJI_CPS`/
-//!    `UI_EXTRA_CPS` at all. This is the exact bug class the SYNC INVARIANT
-//!    comments in `gen_emoji_font.c` document as having already bitten this
-//!    codebase repeatedly (admin_menu.rs's 🔔/🔊/💤, gps_status.rs's —/…,
-//!    and — caught by this harness's very first run —
-//!    admin_menu.rs's 🔋).
+//! 1. **Level 2 — unregistered codepoint.** A codepoint used in a screen's or
+//!    shared component's Slint literal that was never added to
+//!    `BMP_SYMBOLS`/`EMOJI_CPS`/`UI_EXTRA_CPS` at all. This is the exact bug
+//!    class the SYNC INVARIANT comments in `gen_emoji_font.c` document as
+//!    having already bitten this codebase repeatedly (admin_menu.rs's
+//!    🔔/🔊/💤, gps_status.rs's —/…, and — caught by this harness's very
+//!    first run — admin_menu.rs's 🔋).
 //! 2. **Level 3 — wrong size.** An EMOJI-class codepoint (one only rasterised
 //!    at the curated `EMOJI_SIZES` subset, unlike BMP symbols + ASCII which
 //!    are rasterised at every `PIXEL_SIZES` entry) shown at a font-size
@@ -36,11 +38,13 @@
 //! # Scope: Slint literals only, not dynamic runtime content
 //!
 //! This scans STATIC string literals written directly in each screen's
-//! `slint::slint!{}` macro block — the UI-chrome glyphs (button labels,
-//! icons, titles). It deliberately does NOT trace codepoints that only exist
-//! at runtime inside a Rust-formatted `String` bound to a Slint property
-//! (e.g. a contact's nickname, an incoming message body, or the 📍 telemetry
-//! line assembled in a formatter elsewhere) — that content is unbounded
+//! `slint::slint!{}` macro block (and, for the shared component layer, directly
+//! in each `firmware/src/ui/*.slint` file — see [`UI_COMPONENT_DIR`]) — the
+//! UI-chrome glyphs (button labels, icons, titles). It deliberately does NOT
+//! trace codepoints that only exist at runtime inside a Rust-formatted
+//! `String` bound to a Slint property (e.g. a contact's nickname, an incoming
+//! message body, or the 📍 telemetry line assembled in a formatter
+//! elsewhere) — that content is unbounded
 //! Unicode and is not what "freeze the icon inventory" can promise to cover;
 //! [`emoji_table_subset_mismatches`]'s subset check covers the one bounded,
 //! enumerable case of dynamic content (the picker set).
@@ -119,6 +123,17 @@ pub mod slint_thread_affinity;
 pub mod ui_event_parity;
 /// Upstream wire-conformance vector generator (issue #214) — see the module doc.
 pub mod wire_vectors;
+
+/// Repo-relative directory holding the shared Slint component layer
+/// (`theme.slint`, `motifs.slint`, `signal_meter.slint`,
+/// `battery_indicator.slint`, `contact_row.slint`, `message_bubble.slint`).
+/// Scanned by [`check`] in addition to `firmware/src/ui/screens`.
+///
+/// Deliberately a direct child of `firmware/src/ui/` (NOT `ui/screens/`): that
+/// is the convention the component layer established, and it is also what lets
+/// the `slint!` macro's relative-import rewrite and the `ui_sim`
+/// screen-markup-drift guard treat a component file exactly like `theme.slint`.
+pub const UI_COMPONENT_DIR: &str = "firmware/src/ui";
 
 /// One known, already-documented, deliberately-deferred gap — see
 /// `firmware/gen_emoji_font.c`'s `EMOJI_SIZES` doc comment ("KNOWN, DEFERRED
@@ -712,9 +727,7 @@ fn scan_font_sizes(path: &Path) -> Vec<u32> {
         fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     let tok = tokenize(&src);
     let masked = &tok.masked;
-    let Some((mo, mc)) = macro_block_span(masked) else {
-        return Vec::new();
-    };
+    let (mo, mc) = scan_body_span(masked);
     let body = slice_chars(masked, mo, mc + 1);
     let fs_px_re = Regex::new(r"font-size\s*:\s*(\d+)px").unwrap();
     fs_px_re
@@ -732,6 +745,27 @@ fn macro_block_span(masked: &str) -> Option<(usize, usize)> {
     brace_spans(masked).into_iter().find(|(o, _)| *o == open)
 }
 
+/// The character span a scan should treat as "the markup".
+///
+/// A screen `.rs` file keeps its markup inside a `slint::slint!{}` macro block,
+/// so that block is the body. A **shared component file** under
+/// `firmware/src/ui/*.slint` (see [`UI_COMPONENT_DIR`]) has no macro wrapper —
+/// the whole file IS markup — so the span is the entire (comment/string-masked)
+/// source.
+///
+/// This fallback exists because the component-layer extraction moved real UI
+/// chrome — including the ack `✓` glyph and every `font-size` binding — out of
+/// `screens/*.rs` and into `ui/*.slint`. Without it, a newly-added emoji in a
+/// shared component would be invisible to this whole check: exactly the
+/// blank-glyph bug class (`gen_emoji_font.c`'s SYNC INVARIANT comments) the
+/// harness exists to prevent.
+fn scan_body_span(masked: &str) -> (usize, usize) {
+    match macro_block_span(masked) {
+        Some(span) => span,
+        None => (0, masked.chars().count().saturating_sub(1)),
+    }
+}
+
 /// Scan one screen file's `slint::slint!{}` macro block for every literal's
 /// (codepoint, resolved-size) usage.
 fn scan_file(path: &Path) -> Vec<Usage> {
@@ -741,9 +775,7 @@ fn scan_file(path: &Path) -> Vec<Usage> {
     let masked = &tok.masked;
 
     let spans = brace_spans(masked);
-    let Some((mo, mc)) = macro_block_span(masked) else {
-        return Vec::new();
-    };
+    let (mo, mc) = scan_body_span(masked);
 
     let literals_by_pos: HashMap<usize, &Literal> = tok
         .literals
@@ -879,6 +911,7 @@ fn scan_file(path: &Path) -> Vec<Usage> {
 pub fn check(repo_root: &Path) -> Vec<Violation> {
     let tables = parse_font_tables(&repo_root.join("firmware/gen_emoji_font.c"));
     let screens_dir = repo_root.join("firmware/src/ui/screens");
+    let component_dir = repo_root.join(UI_COMPONENT_DIR);
     let mut files: Vec<PathBuf> = fs::read_dir(&screens_dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", screens_dir.display()))
         .filter_map(|e| e.ok())
@@ -886,6 +919,17 @@ pub fn check(repo_root: &Path) -> Vec<Violation> {
         .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
         .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("mod.rs"))
         .collect();
+    // Shared Slint component files (`ui/theme.slint`, `ui/contact_row.slint`,
+    // …) carry UI chrome too — see [`scan_body_span`]'s doc for why they must
+    // be in scope. They are scanned with the same literal/size rules; a
+    // component file has no `slint!{}` wrapper, so the whole file is markup.
+    files.extend(
+        fs::read_dir(&component_dir)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", component_dir.display()))
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "slint")),
+    );
     files.sort();
 
     let mut violations = Vec::new();
