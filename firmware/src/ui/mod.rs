@@ -4093,6 +4093,22 @@ impl<'d> UiRuntime<'d> {
         self.apply_orientation(target)
     }
 
+    /// The logical frame currently in use — [`Self::active_orientation`]
+    /// applied to the panel's native geometry.
+    ///
+    /// This is the frame the flush path validates against and the Slint window
+    /// is laid out at, i.e. what is actually on the panel — not the panel
+    /// profile's boot frame. The two differ on the Heltec, which boots portrait
+    /// (240x320) while its profile still says `Deg90` (320x240); a boot log
+    /// that printed the profile constants therefore described a frame the
+    /// device never showed.
+    pub fn active_frame(&self) -> (u32, u32) {
+        let (width, height) = self
+            .active_orientation
+            .logical_size((display::PANEL.native_width, display::PANEL.native_height));
+        (width as u32, height as u32)
+    }
+
     /// Reconcile the display, Slint window and touch transform with `o`.
     ///
     /// This is the one runtime-rotation entry point (ADR-0018 D1/D5): called

@@ -367,15 +367,17 @@ fn ui_task_main<C>(
         display, touch, keyboard, buzzer, trackball, provisioned, pubkey_hex, self_name, cmd_tx,
     ) {
         Ok(runtime) => {
+            // Report the frame actually in use, not the panel profile's boot
+            // frame: on the Heltec the runtime has already switched to portrait
+            // (240x320) by the time this line prints, while `DISPLAY_WIDTH` is
+            // still the 320-wide boot frame the line buffer is sized for.
+            let (frame_w, frame_h) = runtime.active_frame();
             #[cfg(not(feature = "board-heltec-v4"))]
-            log::info!(
-                "touch UI runtime initialised — {}×240 ST7789 + GT911",
-                crate::ui::display::DISPLAY_WIDTH,
-            );
+            log::info!("touch UI runtime initialised — {frame_w}×{frame_h} ST7789 + GT911");
             #[cfg(feature = "board-heltec-v4")]
             log::info!(
-                "touch UI runtime initialised — {}×240 ST7789 (SPI3, ColorInversion::{}) + CHSC6x",
-                crate::ui::display::DISPLAY_WIDTH,
+                "touch UI runtime initialised — {frame_w}×{frame_h} ST7789 (SPI3, \
+                 ColorInversion::{}) + CHSC6x",
                 crate::ui::display::PANEL.inversion.as_str(),
             );
             runtime

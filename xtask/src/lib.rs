@@ -102,6 +102,8 @@ use std::path::{Path, PathBuf};
 use protocol::emoji::EMOJI_TABLE;
 
 pub mod app_desc;
+/// Per-board `esp_app_desc.version` slug guard over the sdkconfig overlays.
+pub mod board_slug;
 pub mod ci_filter_coverage;
 /// Provisioning-codec golden-vector generator — see `golden`'s module doc.
 pub mod golden;

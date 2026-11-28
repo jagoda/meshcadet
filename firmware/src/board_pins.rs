@@ -569,6 +569,15 @@ pub fn psram_matches_profile() -> Result<(u32, u32), String> {
 // arithmetic, so `_ext_ram_bss_start` **is** this build's PSRAM base: the
 // app carries no `#[link_section]` external-RAM statics, so
 // `_ext_ram_bss_start == _ext_ram_bss_end` and the heap begins there.
+//
+// The *verdict* does not require that equality. A non-empty `.ext_ram.bss` is
+// a supported placement, not a defect: `esp_psram.c` shifts the heap's virtual
+// start past `_ext_ram_bss_end - _ext_ram_bss_start`
+// (`CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY`), leaving the seam address
+// unchanged. Requiring emptiness as part of the base-agreement verdict is what
+// made this diagnostic report `layout_ok=false` next to two identical base
+// addresses — see `firmware_core::psram_seam`'s module doc, which also owns the
+// host-tested verdict these symbols are fed into.
 #[cfg(feature = "board-heltec-v4")]
 extern "C" {
     static _instruction_reserved_start: u8;
@@ -612,7 +621,8 @@ const PSRAM_SEAM_PROBE_BYTES: usize = 0x10000;
 /// Diagnostic only: logs, never aborts, and always releases the probe block,
 /// so it cannot change what the rest of the boot sees. Returns `true` when the
 /// probe read back what it wrote (and when the linker's `_ext_ram_bss_start`
-/// agrees with the expected `ALIGN_64K(rodata_reserved_end)` placement).
+/// agrees with the expected `ALIGN_UP(rodata_reserved_end, 64K)` placement —
+/// see `firmware_core::psram_seam`).
 ///
 /// # Safety
 ///
@@ -631,10 +641,16 @@ pub fn psram_seam_report(stage: &str) -> bool {
     let seam = &raw const _ext_ram_bss_start as usize;
     let seam_end = &raw const _ext_ram_bss_end as usize;
 
-    // One page above the end of the loadable rodata is where `.ext_ram.dummy`
-    // aligns up to, so this is the value the runtime MMU allocator will hand
-    // out first.
-    let expected_base = (drom.1 & !(PSRAM_SEAM_PROBE_BYTES - 1)) + PSRAM_SEAM_PROBE_BYTES;
+    // The linker's `.ext_ram.dummy` skip lands on
+    // `ALIGN_UP(_rodata_reserved_end, 64K)`, and that is where the runtime MMU
+    // allocator hands out its first PSRAM page: exactly the pair the verdict
+    // compares. Every operand is also printed (see `SeamLayout::describe`).
+    let layout = firmware_core::psram_seam::SeamLayout {
+        linker_base: seam,
+        linker_end: seam_end,
+        expected_base:
+            firmware_core::psram_seam::SeamLayout::expected_base_from_rodata_end(drom.1),
+    };
 
     // SAFETY: see this function's `# Safety` section.
     let probe = unsafe {
@@ -665,17 +681,16 @@ pub fn psram_seam_report(stage: &str) -> bool {
         }
     }
 
-    let layout_ok = seam == expected_base && seam_end == seam;
+    let layout_ok = layout.layout_ok();
     log::info!(
         "psram seam[{stage}]: rodata_reserved=0x{drom_start:08x}..0x{drom_end:08x} \
          instruction_reserved=0x{irom_start:08x}..0x{irom_end:08x} \
-         linker_psram_base=0x{seam:08x} expected_base=0x{expected:08x} \
-         probe=0x{probe:08x}+0x{len:x} probe_ok={probe_ok} layout_ok={layout_ok}",
+         {layout} probe=0x{probe:08x}+0x{len:x} probe_ok={probe_ok} layout_ok={layout_ok}",
         drom_start = drom.0,
         drom_end = drom.1,
         irom_start = irom.0,
         irom_end = irom.1,
-        expected = expected_base,
+        layout = layout.describe(),
         probe = probe as usize,
         len = PSRAM_SEAM_PROBE_BYTES,
     );
@@ -685,12 +700,10 @@ pub fn psram_seam_report(stage: &str) -> bool {
              (the flash-.rodata-mapping/PSRAM seam) is not usable",
         );
     }
-    if !layout_ok {
-        log::error!(
-            "psram seam[{stage}]: linker PSRAM base 0x{seam:08x} != ALIGN_64K(rodata end)+64K \
-             0x{expected_base:08x} (or .ext_ram.bss is non-empty) — the linker and the runtime MMU \
-             allocator disagree about where PSRAM starts",
-        );
+    // Names exactly the pair that disagreed (see `SeamDefect::description`), so
+    // a `false` verdict can never be printed next to only-matching numbers.
+    if let Some(defect) = layout.defect() {
+        log::error!("psram seam[{stage}]: {}", defect.description());
     }
     probe_ok && layout_ok
 }

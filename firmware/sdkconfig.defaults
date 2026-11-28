@@ -253,9 +253,13 @@ CONFIG_APP_REPRODUCIBLE_BUILD=y
 # identity remains `firmware build:` from build.rs (MESHCADET_BUILD_VERSION).
 #
 # Consequence for the boot log: the esp-idf `App version:` line now means
-# *board* ("tdeck-plus" here, "heltec-v4" in the probe overlay), not release.
-# `xtask verify-app-desc` checks the built image carries the expected slug;
-# CI and the release container run it so a mislabelled image cannot ship.
+# *board* ("tdeck-plus" here, "heltec-v4" in the Heltec overlays), not release.
+# Every board build restates this pair in its own overlay so it cannot inherit
+# the value below: `xtask verify-board-slugs` fails if an overlay omits its
+# CONFIG_APP_PROJECT_VER, and `xtask verify-app-desc --board <board>` checks
+# the built image carries that board's slug (the board->slug matrix lives in
+# xtask/src/board_slug.rs). CI, the per-board build scripts and the release
+# container run them so a mislabelled image cannot ship.
 # Both boards are ESP32-S3 with the same USB VID/PID, so this descriptor is
 # the pre-flash identity channel the web flasher will later enforce.
 CONFIG_APP_PROJECT_VER_FROM_CONFIG=y

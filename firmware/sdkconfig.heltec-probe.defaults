@@ -39,7 +39,11 @@ CONFIG_SPIRAM_MODE_QUAD=y
 #
 # The base defaults enable CONFIG_APP_PROJECT_VER_FROM_CONFIG, so the value
 # below (not git describe) becomes esp_app_desc.version — a static board slug,
-# never a release/build identity. `xtask verify-app-desc --expect heltec-v4`
+# never a release/build identity. `xtask verify-app-desc --board heltec-probe`
+# (run by `scripts/build-heltec-probe.sh` via scripts/verify-board-image.sh)
 # checks the built probe image carries it, so an accidentally default-labelled
 # probe image fails loudly instead of reporting the wrong board over serial.
+# `xtask verify-board-slugs` additionally fails if this assignment is ever
+# dropped: sdkconfig overlays inherit, so omitting it would silently keep the
+# base file's "tdeck-plus".
 CONFIG_APP_PROJECT_VER="heltec-v4"
