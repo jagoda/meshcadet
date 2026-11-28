@@ -454,7 +454,7 @@ with the complete resolved license list in
 GPLv3 — see [`LICENSE`](LICENSE). Chosen because `firmware/` reaches into
 `i-slint-core` internals (`RendererSealed` et al.), and GPL-3.0-only is the
 license Slint offers for that with no separate royalty/registration agreement.
-Upstream attribution (MeshCore, RadioLib): [`NOTICE`](NOTICE).
+Upstream attribution (MeshCore, RadioLib, Meshtastic): [`NOTICE`](NOTICE).
 
 MeshCore, MeshCadet, T-Deck, LILYGO, Heltec, ESP32, Espressif, LoRa, and
 Semtech are trademarks of their respective owners; use here is nominative

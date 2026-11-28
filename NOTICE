@@ -5,9 +5,10 @@ MeshCadet is licensed under the GNU General Public License, version 3 (see
 `LICENSE` at the repository root). This NOTICE credits upstream open-source
 projects that MeshCadet interoperates with or whose published source informed
 this codebase, per their own license terms and as good-practice attribution.
-Neither project's source is vendored or copied into this repository — both
-are independent Rust implementations informed by reading the public upstream
-source and documentation.
+No upstream project's source is vendored or copied into this repository:
+MeshCadet's Rust code is an independent implementation informed by reading the
+public upstream source and documentation, and the third-party libraries it
+uses are unmodified dependencies (see `serialport` and `Slint` below).
 
 --------------------------------------------------------------------------
 Disclaimer — no warranty, no guarantee of safety, use at your own risk
@@ -53,6 +54,15 @@ exists to be a fully compliant MeshCore citizen on the air; this interop is a
 hard project requirement, now targeting v1.18.0 with v1.15 back-compat (see
 `docs/adr/0001-charter.md`).
 
+The second board target read MeshCore's published per-board pin tables
+(`ripplebiz/MeshCore`'s Heltec WiFi LoRa 32 V4 TFT-kit variants, at the
+upstream commits `firmware-core/src/board.rs` cites) as a specification for
+pin assignment, exactly as the protocol port read its wire format. Where
+MeshCore's table and Meshtastic's disagree about a pin whose function could
+damage hardware, MeshCadet records the disagreement, and reserves the pin
+outright when either reading could do damage rather than guessing. No
+MeshCore source is copied: only the published hardware facts are used.
+
 --------------------------------------------------------------------------
 RadioLib
 --------------------------------------------------------------------------
@@ -71,7 +81,7 @@ RadioLib) do on the air. See `firmware/src/radio.rs`'s module doc for the
 full source-reference list.
 
 --------------------------------------------------------------------------
-MIT License text (applies to both works above, per each project's own terms)
+MIT License text (applies to MeshCore and RadioLib above, per each project's own terms)
 --------------------------------------------------------------------------
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to
@@ -90,6 +100,29 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
+
+--------------------------------------------------------------------------
+Meshtastic
+--------------------------------------------------------------------------
+Project:    Meshtastic — open-source, off-grid LoRa mesh firmware
+Source:     https://github.com/meshtastic/firmware
+Copyright:  Copyright (c) the Meshtastic project and its contributors
+License:    GNU General Public License, version 3 (GPL-3.0) — the same license
+            MeshCadet ships under, so the full text is already in `LICENSE`
+
+MeshCadet's second board target (the Heltec WiFi LoRa 32 V4 R2 + TFT/touch
+kit) was written by reading Meshtastic's published variant definitions and
+driver behavior as a **specification for hardware facts**, not as code to
+port: the V4-R2/V4-R8 pin assignments (radio SPI, TFT-kit display and touch,
+GNSS control, FEM control, status LED), the CHSC6x touch controller's
+behavior on the kit's panel (the `chsc6x.cpp` implementation Meshtastic
+pins), and the T-Deck's trackball and MTK-GNSS notes. The Heltec V4 tables in
+`firmware-core/src/board.rs` and `firmware-core/src/ui/chsc6x.rs` cite the
+upstream commit and file each claim was checked against.
+
+No Meshtastic source is vendored, copied, or linked into this repository.
+The Rust implementation is independent; what it shares is the published
+description of the hardware, not the code that reads it.
 
 --------------------------------------------------------------------------
 Third-party Rust crate dependencies
