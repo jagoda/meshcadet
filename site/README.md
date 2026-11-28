@@ -345,6 +345,18 @@ all three in sync.
   <name>_promo_render` (`contact_list_promo_render`, `groups_promo_render`,
   `message_view_promo_render`, `compose_promo_render`, or
   `splash_promo_render`) after a markup, theme, or seed-data change.
+  `assets/heltec-*.png` are the Heltec gallery's images: byte-for-byte
+  **copies** of the review renders committed under `docs/renders/`, not a
+  second render path — seven portrait 240x320 compositions
+  (`heltec-splash`, `-unprovisioned`, `-message-view`, `-admin-menu`,
+  `-gps-status`, `-lock`, `-pin-entry`, from
+  `docs/renders/portrait-screens/`) plus the landscape Compose frame with
+  its on-screen keyboard (`heltec-compose-osk`, from
+  `docs/renders/compose-heltec-osk.png`). GitHub Pages deploys only `site/`,
+  so the files have to live here; after regenerating an original with
+  `cargo run -p ui_sim --bin portrait_capture -- <screen>` or
+  `MESHCADET_WRITE_RENDER=1 cargo test -p ui_sim --test compose_heltec_osk`,
+  re-copy it to the matching `assets/heltec-*.png` name.
 - `firmware/` — **not checked in.** Populated at deploy time by
   `.github/workflows/pages-deploy.yml`, which mirrors each recent GitHub
   Release's `manifest.json` + merged firmware image into
