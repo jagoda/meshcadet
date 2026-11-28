@@ -209,6 +209,14 @@ pub mod pin_entry_portrait_promo;
 /// `docs/renders/portrait-screens/lock.png`.
 pub mod lock_portrait_promo;
 
+/// Host render rig for the PORTRAIT GPS status screen
+/// (`firmware/src/ui/screens/gps_status_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS`, bound to
+/// the firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_gps_status.rs`, and rendered to
+/// `docs/renders/portrait-screens/gps_status.png`.
+pub mod gps_status_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;

@@ -36,11 +36,12 @@ use std::path::PathBuf;
 use ui_sim::message_view_portrait_promo::{
     framebuffer_to_rgb_image, MessageViewPortraitPromoFrame, PromoMessage,
 };
+use ui_sim::gps_status_portrait_promo::GpsStatusPortraitPromoFrame;
 use ui_sim::lock_portrait_promo::LockPortraitPromoFrame;
 use ui_sim::pin_entry_portrait_promo::PinEntryPortraitPromoFrame;
 
 /// Every screen this binary can render, in help-message order.
-const SCREENS: &[&str] = &["message_view", "pin_entry", "lock"];
+const SCREENS: &[&str] = &["message_view", "pin_entry", "lock", "gps_status"];
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -146,6 +147,27 @@ fn main() {
                 ),
                 ui_sim::lock_portrait_promo::WIDTH,
                 ui_sim::lock_portrait_promo::HEIGHT,
+            )
+        }
+        "gps_status" => {
+            let frame = GpsStatusPortraitPromoFrame::new();
+            // A stale-fix snapshot: the aged coordinate line is the one string
+            // that elides at 240px, so the reviewed render shows that case
+            // rather than hiding it.
+            frame.set_status_texts("Fix acquired", "8 satellites", "48.117300, 11.516667 (age 42s)");
+            frame.set_clock_texts("GPS time", "2026-07-15 14:32:10 UTC", "synced 5s ago");
+            frame.set_signal_level(4);
+            frame.set_battery_level(4);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let fb = frame.render();
+            (
+                framebuffer_to_rgb_image(
+                    &fb,
+                    ui_sim::gps_status_portrait_promo::WIDTH,
+                    ui_sim::gps_status_portrait_promo::HEIGHT,
+                ),
+                ui_sim::gps_status_portrait_promo::WIDTH,
+                ui_sim::gps_status_portrait_promo::HEIGHT,
             )
         }
         other => {

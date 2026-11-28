@@ -345,6 +345,11 @@ const BINDINGS: &[Binding] = &[
         substitutions: PORTRAIT_BACKDROP_SUBS,
     },
     Binding {
+        screen: "gps_status_portrait.rs",
+        rig: "gps_status_portrait_promo.rs",
+        substitutions: PORTRAIT_BACKDROP_SUBS,
+    },
+    Binding {
         screen: "compose.rs",
         rig: "compose_promo.rs",
         substitutions: COMPOSE_SUBS,

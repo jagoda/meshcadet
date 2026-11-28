@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// status_row.slint — one read-only "label over value" row of a status list.
+//
+// # Why this is its own file
+//
+// Same second-device argument `contact_row.slint` / `message_bubble.slint` /
+// `status_bar.slint` / `settings_row.slint` / `keypad.slint` make in full: a
+// PORTRAIT 240x320 touch-only frame is being added beside the landscape
+// 320x240 T-Deck Plus, and the two frames are TRANSPOSES rather than scales.
+// At 240px of width the row's numbers change (a narrower value column, a
+// smaller icon column, shorter padding), so the row's STRUCTURE lives here once
+// and each orientation's screen picks the numbers. Every dimension below
+// defaults to the value `gps_status.rs` hard-coded before the extraction, so
+// that screen renders byte-for-byte as before — proven by the
+// `ui_sim::gps_status_rows` golden rig, which now imports this same file
+// instead of carrying its own copy of the row.
+//
+// # What the admin screen's GPS view actually needs
+//
+// The row is a 1px-separated band holding an optional motif badge and a
+// two-or-three-line text stack:
+//
+// - `label` — the fact's name ("Fix", "Coordinates", …), secondary colour.
+// - `value` — the formatted fact (Rust-side `firmware_core::ui::gps_status::
+//   format_*`), primary colour. `value-elide` exists for the portrait frame:
+//   a 15px coordinate string such as "48.117300, 11.516667 (age 42s)" is
+//   ~250px wide and the 240px frame leaves 186px beside the icon column, so
+//   the portrait composition truncates it visibly instead of clipping it
+//   silently. The T-Deck sets nothing here, so its rendering is unchanged.
+// - `value2` — optional third line (the time-sync row's "synced 5s ago"),
+//   hidden entirely when empty.
+// - `icon-kind` — `"none" | "planet" | "comet"`, selecting which shared
+//   `motifs.slint` badge fills the icon column (the location/signal motif
+//   assignment `gps_status.rs`'s module doc describes). `"none"` reserves NO
+//   icon column at all.
+//
+// The state (`value2` emptiness, which row gets a taller `row-height`) stays
+// in the screens: this component renders what it is given.
+import { Theme } from "theme.slint";
+import { RingedPlanetCorner, Comet } from "motifs.slint";
+
+export component StatusRow {
+    in property <string> label;
+    in property <string> value;
+    // Optional second value line — "" (the default) renders NO third line at
+    // all, so rows that don't opt in keep their prior layout exactly.
+    in property <string> value2: "";
+    // Optional per-row motif badge — "none" (the default) reserves NO icon
+    // column, so rows that don't opt in keep their prior layout exactly.
+    in property <string> icon-kind: "none"; // "none" | "planet" | "comet"
+
+    // ── Geometry — T-Deck landscape (320x240) defaults ─────────────────────
+    in property <length> row-height: 48px;
+    in property <length> separator-height: 1px;
+    // Named `inset-*` rather than `padding-*`: a component cannot declare a
+    // property whose name collides with a builtin layout property.
+    in property <length> inset-left: 12px;
+    in property <length> inset-right: 12px;
+    in property <length> inset-top: 4px;
+    in property <length> inset-bottom: 4px;
+    in property <length> spacing: 8px;
+    // Gap between the stacked text lines.
+    in property <length> line-spacing: 1px;
+    in property <length> icon-width: 22px;
+    in property <length> planet-size: 22px;
+    in property <length> comet-width: 22px;
+    in property <length> comet-height: 11px;
+
+    // ── Type scale — T-Deck defaults, all `Theme` tokens (see `theme.slint`'s
+    // PIXEL_SIZES sync invariant: a portrait frame must pick another
+    // *registered* size, never an unregistered literal) ────────────────────
+    in property <length> label-font-size: Theme.size-body;
+    in property <length> value-font-size: Theme.size-subtitle;
+    in property <length> value2-font-size: Theme.size-caption;
+
+    // ── Overflow ───────────────────────────────────────────────────────────
+    // `false` (default) = today's clip behaviour. `true` elides the value
+    // with an ellipsis instead, which is what the 240px frame needs for the
+    // coordinate line (see this file's module doc).
+    in property <bool>   value-elide: false;
+
+    // ── Palette roles ──────────────────────────────────────────────────────
+    in property <color>  label-color: Theme.text-secondary;
+    in property <color>  value-color: Theme.text-primary;
+    in property <color>  value2-color: Theme.text-secondary;
+    in property <color>  separator-color: Theme.surface-raised;
+
+    height: row-height;
+
+    Rectangle {
+        background: transparent;
+
+        // Bottom separator
+        Rectangle {
+            y: parent.height - separator-height;
+            height: separator-height;
+            width: parent.width;
+            background: separator-color;
+        }
+
+        HorizontalLayout {
+            padding-left: inset-left;
+            padding-right: inset-right;
+            padding-top: inset-top;
+            padding-bottom: inset-bottom;
+            spacing: spacing;
+
+            if icon-kind == "planet" : Rectangle {
+                width: icon-width;
+                RingedPlanetCorner {
+                    width: planet-size;
+                    height: planet-size;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            if icon-kind == "comet" : Rectangle {
+                width: icon-width;
+                Comet {
+                    width: comet-width;
+                    height: comet-height;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1.0;
+                // 1px (was 2px): frees just enough vertical room for the
+                // Time-sync row's third (`value2`) line to fit inside the
+                // T-Deck's fixed 240px height — see `gps_status.rs`'s
+                // `row-height` note on that row. Harmless for every other row
+                // (measured against the real theme/fonts via
+                // `ui_sim::gps_status_rows`).
+                spacing: line-spacing;
+
+                Text {
+                    text: label;
+                    font-size: label-font-size;
+                    color: label-color;
+                }
+
+                Text {
+                    text: value;
+                    font-size: value-font-size;
+                    color: value-color;
+                    overflow: value-elide ? elide : clip;
+                }
+
+                // Second value line — styled like a secondary caption
+                // (smaller, dimmer) rather than matching `value`'s primary
+                // styling: it's supplementary ("how long ago"), the line above
+                // it is the fact that matters.
+                if value2 != "" : Text {
+                    text: value2;
+                    font-size: value2-font-size;
+                    color: value2-color;
+                }
+            }
+        }
+    }
+}

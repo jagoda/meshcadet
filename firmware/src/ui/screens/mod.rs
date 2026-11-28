@@ -61,6 +61,15 @@ pub mod pin_entry;
 #[path = "pin_entry_portrait.rs"]
 pub mod pin_entry;
 pub mod admin_menu;
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod gps_status;
+// Read-only rows stack vertically on both frames, but the row numbers are
+// transposed (240px of value column vs 320px), so the same shared
+// `status_row.slint` is composed per frame. Only the selected module's markup
+// is handed to `slint!{}` (ADR-0018 D1/D2). Both export
+// `GpsStatusScreen`/`GpsStatusScreenUi`.
+#[cfg(feature = "board-heltec-v4")]
+#[path = "gps_status_portrait.rs"]
 pub mod gps_status;
 pub mod splash;
 #[cfg(not(feature = "board-heltec-v4"))]
