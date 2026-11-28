@@ -204,6 +204,16 @@ const COMPOSE_SUBS: &[&Substitution] = &[
     &COMPOSE_EMOJI_CELL,
 ];
 
+// ── compose_heltec.rs -> compose_heltec_promo.rs ─────────────────────────
+//
+// The Heltec composition imports `OnScreenKeyboard` from the real
+// `firmware/src/ui/osk.slint` (so the key grid has one implementation, not a
+// rig copy), and otherwise differs only in the shared backdrop binding every
+// full-copy rig makes. No picker exemption is needed: this composition has no
+// emoji-picker overlay (see the screen's own module doc).
+const COMPOSE_HELTEC_SUBS: &[&Substitution] =
+    &[&BACKDROP_PROPERTY_OMITTED, &BACKDROP_LITERAL_BOUND];
+
 // ── lock.rs -> lock_screen.rs ────────────────────────────────────────────
 
 /// The lock rig deliberately omits `SpaceBackdrop`/`reveal_opacity` — see
@@ -293,6 +303,11 @@ const BINDINGS: &[Binding] = &[
         screen: "compose.rs",
         rig: "compose_promo.rs",
         substitutions: COMPOSE_SUBS,
+    },
+    Binding {
+        screen: "compose_heltec.rs",
+        rig: "compose_heltec_promo.rs",
+        substitutions: COMPOSE_HELTEC_SUBS,
     },
     Binding {
         screen: "lock.rs",

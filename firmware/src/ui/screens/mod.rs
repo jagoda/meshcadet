@@ -30,6 +30,17 @@ pub mod contact_list;
 #[path = "contact_list_portrait.rs"]
 pub mod contact_list;
 pub mod message_view;
+// Compose splits the same way, for the same reason plus ADR-0016 D6's
+// text-entry axis: the T-Deck's physical QWERTY is its only text path, while
+// the Heltec has no keyboard and needs the on-screen one. Both modules export
+// `ComposeScreen`/`ComposeScreenUi`, so `ui/mod.rs` drives one type name; the
+// Heltec module is the only thing that imports `ui/osk.slint`, so a default
+// (T-Deck) build never expands it and the keyboard contributes no bytes to
+// that image.
+#[cfg(not(feature = "board-heltec-v4"))]
+pub mod compose;
+#[cfg(feature = "board-heltec-v4")]
+#[path = "compose_heltec.rs"]
 pub mod compose;
 pub mod pin_entry;
 pub mod admin_menu;
