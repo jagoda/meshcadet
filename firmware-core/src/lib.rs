@@ -51,6 +51,7 @@
 //! | [`ui::compose`]   | `ui::screens::compose::ComposeScreen` (the `slint!{}` view)     |
 //! | [`ui::touch`]     | `ui::touch::TouchDriver` (GT911 I2C driver)                     |
 //! | [`ui::keyboard`]  | `ui::keyboard::KeyboardDriver` + `key_text` (Slint `Key`-coupled; see that module's doc) |
+//! | [`ui::flush_window`] | `firmware/src/ui/display.rs` (the `Display::set_pixels` SPI write + the `debug_assert!` that holds the window to the active frame) |
 //! | [`ui::theme`]     | *(none — this module is already 100% pure)*                    |
 //! | [`gps`]           | `gps::GpsDriver` (UART1, baud probing, NVS baud cache)          |
 //! | [`inbound_dm`]    | *(none — this module is already 100% pure)*                    |

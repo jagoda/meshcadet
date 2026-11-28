@@ -355,9 +355,10 @@ impl<'a, 'd> LineBufferProvider for TDeckLineRenderer<'a, 'd> {
         // iteration's CAD attempt / RX poll runs.
         //
         // FIX: `TDeckDisplay::flush_line_range` now takes a plain iterator
-        // (see its doc) instead of a slice — `mipidsi::fill_contiguous`
-        // streams pixels directly into `set_pixels` and never needed a
-        // materialized buffer in the first place. Passing `.map(..)` straight
+        // (see its doc) instead of a slice — the mipidsi pixel stream
+        // (`fill_contiguous` when this fix landed, `Display::set_pixels`
+        // directly since ADR-0018 D5) never needed a materialized buffer in
+        // the first place. Passing `.map(..)` straight
         // through drops the heap Vec entirely (no replacement stack buffer
         // either — nothing needs to hold the converted pixels at all, they
         // stream straight from this lazy iterator into the SPI write), with

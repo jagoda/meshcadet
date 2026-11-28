@@ -45,6 +45,43 @@
 //! internal buffering (see `docs/perf/spi2-arbitration-r1.md` §Q5 — the
 //! bus is released and re-arbitrated after each 64-byte chunk, not once
 //! per line).
+//!
+//! # Flush window: `set_pixels`, not `fill_contiguous` (ADR-0018 D5)
+//!
+//! `flush_line_range` addresses each dirty strip through
+//! `mipidsi::Display::set_pixels` rather than `DrawTarget::fill_contiguous`.
+//! The reason is the runtime-rotation trap, not a preference:
+//! `Display::set_orientation` updates the driver's own MADCTL copy and writes
+//! the command, and nothing else, so `OriginDimensions::size()` and
+//! `orientation()` keep returning their BUILD-TIME values
+//! (`mipidsi-0.8.0/src/lib.rs:159-180`, `graphics.rs:123-126`).
+//! `fill_contiguous` intersects the requested area with that stale box
+//! (`graphics.rs:49-72`), so once the logical frame changes at runtime it
+//! clips silently — measured on the stale `Deg90` box: portrait→landscape
+//! drops the right 80 columns, landscape→portrait sends nothing at all for
+//! the rows past 240. `set_pixels` (`lib.rs:225-240`) sets the address window
+//! and streams the pixels with no clipping whatsoever.
+//!
+//! The trade is explicit: `set_pixels` performs **no bounds checking**, so the
+//! window is the only thing keeping a flush inside the frame. That window is
+//! computed by [`firmware_core::ui::flush_window::line_window`] from the
+//! active frame (host-tested in `firmware-core`, edges and off-by-ones
+//! included), and every call below is wrapped in a `debug_assert!` that it
+//! lies inside that frame — the silent clip becomes a debug-build panic (and,
+//! in `firmware-core`, a failing host test) instead of lost pixels.
+//!
+//! The offset dependency: `set_address_window` (`lib.rs:298-316`) adds
+//! `ModelOptions::display_offset`, adjusted for the rotation's mirror/reverse
+//! bits and then swapped for a vertical rotation. That whole expression
+//! collapses to exactly `(0, 0)` here — both panels declare
+//! `display_offset = (0, 0)` (`firmware_core::board`) and `.display_size()` is
+//! the native geometry, so the mirror term
+//! `FRAMEBUFFER_SIZE - (display_size + offset)` is zero as well. The logical
+//! coordinates this file hands `set_pixels` are therefore the coordinates the
+//! controller receives. That is a hard dependency, pinned by the `const`
+//! assert next to the backlight one below rather than left as a comment: a
+//! panel with a non-zero offset would translate the window out from under the
+//! frame this file validates against.
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
@@ -65,6 +102,7 @@ use firmware_core::board::{
     PanelBacklightMode, PanelColorOrder, PanelInversion, PanelProfile, PanelRotation,
     HELTEC_V4_TFT_KIT_PANEL,
 };
+use firmware_core::ui::flush_window::line_window;
 
 /// The panel facts for the selected board, read from `firmware_core::board`'s
 /// table rather than restated here. A bare-OLED panel has no ST7789 profile and
@@ -74,10 +112,19 @@ pub const PANEL: &PanelProfile = match BOARD.panel_profile() {
     None => panic!("the selected board has no ST7789 panel profile"),
 };
 
+/// The active logical (post-rotation) frame that every flush window is
+/// derived from and validated against.
+///
+/// Both shipped profiles are `PanelRotation::Deg90` over a 240x320 native
+/// panel, i.e. 320x240. ADR-0018 D5's rotation leg makes the frame a per-frame
+/// fact on the Heltec; when that lands this is the value the flush path has to
+/// re-derive from the ACTIVE frame rather than the boot default.
+const FRAME_SIZE: (u16, u16) = PANEL.logical_size();
+
 /// Display width in pixels (landscape, post-rotation logical frame).
-pub const DISPLAY_WIDTH: u32 = PANEL.logical_size().0 as u32;
+pub const DISPLAY_WIDTH: u32 = FRAME_SIZE.0 as u32;
 /// Display height in pixels (landscape, post-rotation logical frame).
-pub const DISPLAY_HEIGHT: u32 = PANEL.logical_size().1 as u32;
+pub const DISPLAY_HEIGHT: u32 = FRAME_SIZE.1 as u32;
 /// Panel SPI clock, from the board profile (40 MHz on both shipped panels).
 pub const DISPLAY_BAUD_HZ: u32 = PANEL.spi_baud_hz;
 
@@ -88,6 +135,21 @@ pub const DISPLAY_BAUD_HZ: u32 = PANEL.spi_baud_hz;
 const _: () = assert!(
     matches!(PANEL.backlight, PanelBacklightMode::Pwm),
     "TDeckDisplay requires a PWM backlight profile"
+);
+
+// The flush path hands `Display::set_pixels` logical (post-rotation) frame
+// coordinates, and `set_address_window` adds the panel's `display_offset` —
+// after its mirror/reverse adjustment and, for a vertical rotation, the axis
+// swap — with no clipping afterwards. With `display_offset = (0, 0)` that
+// expression is exactly (0, 0): the mirror term is
+// `FRAMEBUFFER_SIZE - (display_size + offset)`, and `.display_size()` here is
+// the native geometry (see the module doc's offset paragraph). A non-zero
+// offset would shift the window out from under the frame `flush_line`'s
+// `debug_assert!` checks, so a panel that needs one is a BUILD failure rather
+// than a review note.
+const _: () = assert!(
+    PANEL.offset_x == 0 && PANEL.offset_y == 0,
+    "the set_pixels flush path assumes display_offset == (0, 0) on every panel"
 );
 
 const fn mipidsi_rotation(rotation: PanelRotation) -> Rotation {
@@ -126,6 +188,60 @@ pub type TDeckDisplayInner<'d> = mipidsi::Display<
     ST7789,
     PinDriver<'d, Output>,
 >;
+
+// ── Shared flush path ───────────────────────────────────────────────────────
+
+/// Address one dirty horizontal strip through `Display::set_pixels`.
+///
+/// Shared by [`TDeckDisplay::flush_line_range`] and
+/// [`HeltecDisplay::flush_line_range`], so the window arithmetic and the frame
+/// check exist exactly once for both boards — see the module doc's "Flush
+/// window" section for why it is `set_pixels` rather than `fill_contiguous`,
+/// and what the `display_offset == (0, 0)` dependency is.
+///
+/// `line_y`/`x_start` identify the strip; `pixels`' own `len()` is its width
+/// (see [`TDeckDisplay::flush_line_range`]'s "Zero-alloc flush path").
+fn flush_line(
+    display: &mut TDeckDisplayInner<'_>,
+    line_y: u16,
+    x_start: u16,
+    pixels: impl ExactSizeIterator<Item = Rgb565>,
+) -> anyhow::Result<()> {
+    let len = pixels.len();
+    // `set_pixels` does no bounds checking, so a length that does not fit its
+    // `u16` window must be refused, never truncated: a truncated length would
+    // stream the wrong number of pixels into a window this function still
+    // believes is correct. Unreachable in practice (`platform.rs`'s line
+    // buffer is `DISPLAY_WIDTH` wide), and one comparison on a path that is
+    // about to do SPI work regardless.
+    let Ok(len) = u16::try_from(len) else {
+        return Err(anyhow::anyhow!(
+            "flush_line_range: dirty span {len} px does not fit a u16 window"
+        ));
+    };
+    // `None` = nothing to address (an empty span): the same no-op the previous
+    // `fill_contiguous` path took, where an empty area's intersection with the
+    // bounding box had no `bottom_right` and the driver wrote nothing.
+    let Some(window) = line_window(FRAME_SIZE, line_y, x_start, len) else {
+        return Ok(());
+    };
+    // The failure mode `set_pixels` introduces is exactly the one this
+    // asserts away: no clipping, so an out-of-frame window is written as
+    // given. Debug builds panic here rather than corrupt the GRAM; release
+    // builds keep the (compiled-out) assertion's frame derivation as the
+    // backstop, per ADR-0018 D5.
+    debug_assert!(
+        window.is_in_frame(FRAME_SIZE.0, FRAME_SIZE.1),
+        "flush_line_range: window {window:?} is outside the {}x{} active frame \
+         (line {line_y}, x {x_start}, len {len}) — set_pixels does not clip, \
+         so this would address pixels outside the frame",
+        FRAME_SIZE.0,
+        FRAME_SIZE.1,
+    );
+    display
+        .set_pixels(window.sx, window.sy, window.ex, window.ey, pixels)
+        .map_err(|e| anyhow::anyhow!("flush_line_range failed: {:?}", e))
+}
 
 /// Display driver wrapper with backlight control.
 pub struct TDeckDisplay<'d> {
@@ -428,9 +544,10 @@ impl<'d> TDeckDisplay<'d> {
     /// allocator round-trip cut from this hot path shortens that iteration.
     ///
     /// FIX: accept a plain pixel iterator instead of a slice. `mipidsi`'s
-    /// `fill_contiguous` (called below) already takes `impl IntoIterator<Item
-    /// = Rgb565>` and streams pixels directly into `set_pixels` — it never
-    /// needed a materialized buffer. Taking an iterator here lets
+    /// pixel write (`fill_contiguous` then, now `Display::set_pixels`
+    /// directly — ADR-0018 D5) takes `impl IntoIterator<Item = Rgb565>` and
+    /// streams pixels straight to the SPI peripheral — it never needed a
+    /// materialized buffer. Taking an iterator here lets
     /// `process_line` pass its `range.clone().map(..)` conversion straight
     /// through with no intermediate collection: same SPI window-set + pixel
     /// stream as before (identical wire bytes, identical pixels), zero heap
@@ -443,26 +560,17 @@ impl<'d> TDeckDisplay<'d> {
     /// to catch it (the old `&[Rgb565]` slice made length and content
     /// inseparable by construction; a raw `Iterator` parameter would have
     /// silently reintroduced that gap). Deriving the width from `pixels.len()`
-    /// keeps that same one-value invariant with the allocation removed.
+    /// keeps that same one-value invariant with the allocation removed — and
+    /// after the `set_pixels` migration it is what sizes the address window,
+    /// so the invariant matters even more: nothing downstream clips a mismatch
+    /// back into range.
     pub fn flush_line_range(
         &mut self,
         line_y: u16,
         x_start: u16,
         pixels: impl ExactSizeIterator<Item = Rgb565>,
     ) -> anyhow::Result<()> {
-        use embedded_graphics::primitives::Rectangle;
-
-        let len = pixels.len();
-        if len == 0 {
-            return Ok(());
-        }
-        let area = Rectangle::new(
-            Point::new(x_start as i32, line_y as i32),
-            Size::new(len as u32, 1),
-        );
-        self.inner
-            .fill_contiguous(&area, pixels)
-            .map_err(|e| anyhow::anyhow!("flush_line_range failed: {:?}", e))
+        flush_line(&mut self.inner, line_y, x_start, pixels)
     }
 }
 
@@ -619,27 +727,17 @@ impl<'d> HeltecDisplay<'d> {
         }
     }
 
-    /// Flush a partial horizontal strip to the panel. Byte-identical in
-    /// behaviour to [`TDeckDisplay::flush_line_range`].
+    /// Flush a partial horizontal strip to the panel. Identical window
+    /// arithmetic to [`TDeckDisplay::flush_line_range`] — both delegate to
+    /// `flush_line`, the one place the `set_pixels` window is computed and
+    /// checked against `FRAME_SIZE`.
     pub fn flush_line_range(
         &mut self,
         line_y: u16,
         x_start: u16,
         pixels: impl ExactSizeIterator<Item = Rgb565>,
     ) -> anyhow::Result<()> {
-        use embedded_graphics::primitives::Rectangle;
-
-        let len = pixels.len();
-        if len == 0 {
-            return Ok(());
-        }
-        let area = Rectangle::new(
-            Point::new(x_start as i32, line_y as i32),
-            Size::new(len as u32, 1),
-        );
-        self.inner
-            .fill_contiguous(&area, pixels)
-            .map_err(|e| anyhow::anyhow!("flush_line_range failed: {:?}", e))
+        flush_line(&mut self.inner, line_y, x_start, pixels)
     }
 }
 
