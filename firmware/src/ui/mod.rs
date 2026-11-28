@@ -156,6 +156,12 @@ pub use firmware_core::ui::{DeliveryState, MessageRecord};
 use firmware_core::ui::admin_menu::{battery_display_fields_changed, notif_prefs_from_toggles};
 use firmware_core::ui::buzzer::square_wave_sample;
 use firmware_core::ui::compose::{compose_return_should_send, send_nav_deferral_elapsed};
+// The on-screen-keyboard payload classifier is only reachable from
+// `handle_osk_key`, which is itself Heltec-only (ADR-0016 D6) — importing it
+// unconditionally would leave the T-Deck build with an unused-import warning
+// for code it must not contain.
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::ui::compose::{osk_key_action, OskKeyAction};
 use firmware_core::ui::keyboard::{keyboard_drain_should_stop, message_view_compose_seed};
 use firmware_core::ui::message_view::incoming_message_is_unread;
 use firmware_core::ui::orientation::{
@@ -905,6 +911,29 @@ pub struct UiRuntime<'d> {
     /// closure) to `step()`, which expands shortcodes, sends, and re-opens the
     /// thread.
     pending_compose_text: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// One payload from the Heltec's on-screen keyboard, handed off from the
+    /// screen's `'static` Slint callbacks to `step()`, which routes it through
+    /// the same code the physical keyboard path uses (see
+    /// [`Self::handle_osk_key`]).
+    ///
+    /// Queue-of-one rather than a direct call into the runtime: the callback
+    /// fires deep inside `window.dispatch_touch`, where `&mut self` is
+    /// borrowed. Same shape as `pending_nav`/`pending_compose_text` — the
+    /// queue is the boundary between a `'static` closure and this struct.
+    /// `Some("\u{8}")` is the delete key and `Some("\n")` the return key;
+    /// `firmware_core::ui::compose::osk_key_action` classifies them.
+    ///
+    /// Compiled only for the board that has an on-screen keyboard (ADR-0016
+    /// D6): the T-Deck build has no such field, no drain site, and no
+    /// `handle_osk_key`.
+    #[cfg(feature = "board-heltec-v4")]
+    pending_osk_key: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// Latch raised by the on-screen keyboard's GO key (and only there) so a
+    /// second tap inside the same deferred-navigation window cannot queue a
+    /// duplicate send — the on-screen sibling of `ComposeScreenUi`'s own
+    /// `sent` latch on the T-Deck's Send pill.
+    #[cfg(feature = "board-heltec-v4")]
+    osk_return_latched: bool,
     /// Deadline (`now_ms`) at which `step()` should perform the Compose →
     /// MessageView navigation that nav code `6` used to fire immediately.
     ///
@@ -1521,6 +1550,10 @@ impl<'d> UiRuntime<'d> {
             pin_digits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             active_convo: None,
             pending_compose_text: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            #[cfg(feature = "board-heltec-v4")]
+            pending_osk_key: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            #[cfg(feature = "board-heltec-v4")]
+            osk_return_latched: false,
             deferred_message_view_nav_at_ms: None,
             pending_compose_seed: None,
             gps_status: gps::GpsStatus::never(),
@@ -2439,6 +2472,34 @@ impl<'d> UiRuntime<'d> {
                     log::warn!("touch poll error: {:?}", e);
                     break;
                 }
+            }
+        }
+
+        // ── Drain one on-screen-keyboard payload (Heltec only) ────────────────
+        // The Heltec's `ComposeScreenUi` callbacks are `'static` closures fired
+        // from inside the `dispatch_touch` above, so they cannot call back into
+        // `&mut self`; they queue the payload here instead (same boundary
+        // pattern as `pending_nav`/`pending_compose_text`). Drained in the same
+        // `step()` as the tap, before the render at the end, so the character,
+        // the key's pressed state and the caret move land in one frame. One
+        // payload per step is enough: a tap produces one, and the render sweep
+        // repaints the touched key cell plus the draft line, not the frame.
+        //
+        // Gated on `!self.locked` for the same reason the physical-keyboard
+        // block below is (see that gate's comment): the lock overlay is the
+        // window's current component, but a queued payload would still be
+        // applied to a retained, hidden Compose underneath it.
+        #[cfg(feature = "board-heltec-v4")]
+        {
+            if !self.locked {
+                let queued = self.pending_osk_key.borrow_mut().take();
+                if let Some(payload) = queued {
+                    self.handle_osk_key(&payload);
+                }
+            } else {
+                // Drop it: a queued key must never survive the lock and land
+                // in the draft on unlock.
+                let _ = self.pending_osk_key.borrow_mut().take();
             }
         }
 
@@ -4479,6 +4540,63 @@ impl<'d> UiRuntime<'d> {
         }
     }
 
+    /// Route one on-screen-keyboard payload through the physical keyboard's
+    /// editing path (Heltec only — see `screens/compose_heltec.rs`).
+    ///
+    /// `firmware_core::ui::compose::osk_key_action` classifies the payload, and
+    /// each class then takes the same branch a physical T-Deck byte takes in
+    /// this file's keyboard block:
+    ///
+    /// * `Insert` — `window.dispatch_key(text)`: the same
+    ///   `KeyPressed`/`KeyReleased` pair `keyboard::key_text` feeds for a
+    ///   printable byte, so the focused `TextInput` places the text at the
+    ///   caret (replacing any selection) using its own semantics.
+    /// * `Backspace` — `window.dispatch_key("\u{8}")`: the `Key::Backspace`
+    ///   payload; Slint's `TextInput` deletes the selection when there is one
+    ///   and the previous character otherwise.
+    /// * `Return` — the intercepted-Return send convention: gate on
+    ///   `compose_return_should_send` (non-empty after trim), stash the draft
+    ///   for nav code `6` — exactly what the physical Return arm does.
+    ///
+    /// This is deliberately not a second insertion convention: the OSK has no
+    /// editing code of its own, and its payloads are the physical key events.
+    #[cfg(feature = "board-heltec-v4")]
+    fn handle_osk_key(&mut self, payload: &str) {
+        let ActiveScreen::Compose(ref screen) = self.active_screen else {
+            // Only the Compose screen's callbacks write the queue; reaching
+            // here means the screen was swapped between tap and drain, so the
+            // payload has nowhere legitimate to land.
+            return;
+        };
+
+        match osk_key_action(payload) {
+            OskKeyAction::Insert(text) => self.window.dispatch_key(text.into()),
+            OskKeyAction::Backspace => self.window.dispatch_key(payload.into()),
+            OskKeyAction::Return => {
+                // The GO key's own `sent` latch already stops a second tap
+                // from reaching this arm; this latch additionally guards the
+                // queued path across the one-step hand-off.
+                if self.osk_return_latched {
+                    return;
+                }
+                let draft = screen.get_draft();
+                if compose_return_should_send(&draft) {
+                    log::info!(
+                        "ui: compose GO/Return pressed ({} chars) -> send + MessageView",
+                        draft.len(),
+                    );
+                    self.osk_return_latched = true;
+                    *self.pending_compose_text.borrow_mut() = Some(draft);
+                    self.pending_nav.set(6);
+                } else {
+                    log::info!(
+                        "ui: compose GO/Return on empty/whitespace draft — ignored (no send)",
+                    );
+                }
+            }
+        }
+    }
+
     /// Navigate from the active MessageView to the Compose screen.
     ///
     /// Addresses the compose draft to [`Self::active_convo`].  Back/cancel
@@ -4557,6 +4675,34 @@ impl<'d> UiRuntime<'d> {
             *draft_slot.borrow_mut() = Some(text);
             pn_send.set(6);
         });
+
+        // On-screen keyboard (Heltec only — ADR-0016 D6). Each callback just
+        // queues its payload; `step()` drains it into `handle_osk_key`, which
+        // routes it down the same code path the physical keyboard block uses.
+        // The `'static` closure cannot borrow the runtime, which is why the
+        // queue exists at all (same boundary pattern as `pending_nav`).
+        #[cfg(feature = "board-heltec-v4")]
+        {
+            // A fresh Compose instance re-arms the GO latch (there is no Send
+            // button on this frame; see `handle_osk_key`) and starts with an
+            // empty payload queue, so a key queued against the previous
+            // instance can never land in the new draft.
+            self.osk_return_latched = false;
+            *self.pending_osk_key.borrow_mut() = None;
+
+            let slot = self.pending_osk_key.clone();
+            screen.on_osk_key(move |text| {
+                *slot.borrow_mut() = Some(text.to_string());
+            });
+            let slot = self.pending_osk_key.clone();
+            screen.on_osk_delete(move || {
+                *slot.borrow_mut() = Some(String::from('\u{8}'));
+            });
+            let slot = self.pending_osk_key.clone();
+            screen.on_osk_return(move || {
+                *slot.borrow_mut() = Some(String::from('\n'));
+            });
+        }
 
         self.active_screen = ActiveScreen::Compose(screen);
         self.apply_active_screen_orientation()?;

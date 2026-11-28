@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Compose screen — pure shortcode-prefix scan for the `:shortcode:` emoji
-//! autocomplete, the Return-to-send guard, and the post-send navigation
-//! deferral timing.
+//! autocomplete, the Return-to-send guard, the post-send navigation deferral
+//! timing, and the on-screen-keyboard payload classifier (ADR-0016 D6: the
+//! Heltec's touch keys must reach the physical keyboard's editing semantics,
+//! so their payloads are classified here and routed through the same
+//! `dispatch_key` path the physical bytes use).
 //!
 //! The `slint::slint!{}` view and the `ComposeScreen` Rust wrapper stay in
 //! `firmware/src/ui/screens/compose.rs` (they depend on Slint); only the
@@ -42,6 +45,49 @@ pub fn current_shortcode_prefix(text: &str) -> Option<&str> {
 /// (empty/whitespace must not send) is host-testable in isolation.
 pub fn compose_return_should_send(draft: &str) -> bool {
     !draft.trim().is_empty()
+}
+
+/// The draft-editing action an on-screen-keyboard payload maps to.
+///
+/// The Heltec V4 has no physical keyboard, so its on-screen keys must reach
+/// the SAME editing semantics the physical T-Deck path already has. Rather
+/// than re-implement insertion/deletion in the keyboard component, the OSK's
+/// payload is classified here and then routed exactly like a physical byte:
+///
+/// * [`OskKeyAction::Insert`] — `UiRuntime` dispatches the text as a Slint
+///   `KeyPressed`/`KeyReleased` pair (what `keyboard::key_text` produces for
+///   a printable byte), so the focused `TextInput` owns caret/selection
+///   placement.
+/// * [`OskKeyAction::Backspace`] — dispatched as the `Key::Backspace`
+///   payload (`"\u{8}"`), which is byte-for-byte the payload
+///   `keyboard::key_text(0x08)` returns. Slint's `TextInput` then deletes the
+///   selection when there is one and the previous character otherwise
+///   (`i-slint-core`'s `TextInput::select_and_delete`).
+/// * [`OskKeyAction::Return`] — `UiRuntime`'s intercepted-Return arm, gated
+///   by [`compose_return_should_send`] (the physical Return convention).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OskKeyAction<'a> {
+    /// Printable text (one character, or a single space).
+    Insert(&'a str),
+    /// The `Key::Backspace` sentinel — delete the selection, else one char.
+    Backspace,
+    /// The `Key::Return` sentinel — send the draft.
+    Return,
+}
+
+/// Classify one on-screen-keyboard payload.
+///
+/// The two sentinel strings are the same ones `slint::platform::Key::Backspace`
+/// and `Key::Return` convert to (`"\u{8}"` and `"\n"`), i.e. what the
+/// physical keyboard path already sends through `window.dispatch_key`. The
+/// OSK only produces the sentinels from its two dedicated callbacks, so a
+/// printable payload can never be mistaken for one of them.
+pub fn osk_key_action(payload: &str) -> OskKeyAction<'_> {
+    match payload {
+        "\u{8}" => OskKeyAction::Backspace,
+        "\n" => OskKeyAction::Return,
+        text => OskKeyAction::Insert(text),
+    }
 }
 
 /// Pure predicate: has `UiRuntime::step()`'s deferred post-send Compose →
@@ -103,6 +149,51 @@ mod tests {
         assert!(!compose_return_should_send(" "));
         assert!(!compose_return_should_send("   \t  "));
         assert!(!compose_return_should_send("\n"));
+    }
+
+    // ── osk_key_action ──────────────────────────────────────────────────────
+    //
+    // The Heltec's on-screen keyboard must reach the physical keyboard's
+    // editing semantics, which starts with producing the SAME payloads. These
+    // tests pin the payload strings to `slint::platform::Key`'s own sentinels
+    // (firmware's `keyboard::key_text` maps 0x08 and 0x0D to exactly these
+    // strings) so a stray `"\u{8}"`/`"\n"` typo cannot silently turn Delete
+    // into a printable character.
+
+    #[test]
+    fn osk_payloads_classify_to_the_physical_key_actions() {
+        // `slint::platform::Key::Backspace` -> "\u{8}", the byte the T-Deck
+        // keyboard driver's `key_text(0x08)` returns.
+        assert_eq!(osk_key_action("\u{8}"), OskKeyAction::Backspace);
+        // `Key::Return` -> "\n", what `key_text(0x0D | 0x0A)` returns.
+        assert_eq!(osk_key_action("\n"), OskKeyAction::Return);
+        // Printable text, a space, and a shortcode colon are all insertions.
+        assert_eq!(osk_key_action("a"), OskKeyAction::Insert("a"));
+        assert_eq!(osk_key_action("A"), OskKeyAction::Insert("A"));
+        assert_eq!(osk_key_action(" "), OskKeyAction::Insert(" "));
+        assert_eq!(osk_key_action(":"), OskKeyAction::Insert(":"));
+        // Symbol-layer caps (including quote/backslash keys) survive verbatim.
+        assert_eq!(osk_key_action("\\"), OskKeyAction::Insert("\\"));
+        assert_eq!(osk_key_action("#"), OskKeyAction::Insert("#"));
+    }
+
+    #[test]
+    fn osk_sentinels_are_not_reachable_from_a_printable_key() {
+        // The OSK's key table is printable ASCII + space; neither control
+        // character can be produced by a cap, so `Insert` can never be
+        // confused with the two actions above.
+        assert!(!'\u{8}'.is_ascii_graphic());
+        assert!(!'\n'.is_ascii_graphic());
+        for cap in "qwertyuiopasdfghjklzxcvbnm1234567890.,!?'\":;-_()/@#&%*+=$^`{}[]\\|~<> ".chars()
+        {
+            assert!(
+                !matches!(
+                    osk_key_action(&cap.to_string()),
+                    OskKeyAction::Backspace | OskKeyAction::Return
+                ),
+                "printable cap {cap:?} classified as a control action",
+            );
+        }
     }
 
     // ── send_nav_deferral_elapsed ─────────────────────────────────────────

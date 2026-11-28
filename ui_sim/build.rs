@@ -266,6 +266,7 @@ fn lint_font_provisioning() {
         "src/contact_list_promo.rs",
         "src/message_view_promo.rs",
         "src/compose_promo.rs",
+        "src/compose_heltec_promo.rs",
         "src/compose_send.rs",
         "src/gps_status_rows.rs",
         "src/list_pane_backdrop.rs",

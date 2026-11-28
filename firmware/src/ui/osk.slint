@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// osk.slint — the Heltec V4's on-screen QWERTY keyboard (ADR-0016 D6 /
+// ADR-0018 D6).
+//
+// # Why this is its own file (and why the T-Deck does not compile it)
+//
+// The T-Deck Plus has a physical QWERTY and must never gain a second text
+// path; the Heltec V4 + touch kit has no keyboard at all and must. ADR-0016
+// D6 settles that as a *compile-time* split (`TextEntry::PhysicalKeyboard`
+// vs `TextEntry::OnScreen`), not a runtime flag: the only `slint!{}` block
+// that imports this file is `screens/compose_heltec.rs`, and that module is
+// itself `#[cfg(feature = "board-heltec-v4")]`-selected in
+// `screens/mod.rs`. A default (T-Deck) build therefore never expands this
+// component at all — the crate source contains it, the T-Deck binary does
+// not (verified with `nm`/`strings` on both images; see the change's report).
+//
+// # Geometry — the arithmetic, stated honestly
+//
+// Compose is landscape 320x240 on this board (ADR-0018 D1), so the standard
+// 10-column QWERTY is available:
+//
+//   * 320 px / 10 columns = **32 px of pitch per column**. That is the
+//     arithmetic, not a choice. With a 2 px gutter (1 px inset on each
+//     side of the drawn face) the visible key face is 30 px wide and the
+//     *touch cell* — the `TouchArea`, which covers the whole 32 px pitch —
+//     is 32 px. That is below the 44 px touch-target floor the rest of this
+//     UI uses; ADR-0018 D6 records the same number and accepts it as the
+//     price of keeping the familiar key map. It is not rounded away here.
+//   * The frame is 240 px tall. 4 rows x 39 px = **156 px** of sheet, i.e.
+//     65% of the frame height, leaving 240 - 36 (header) - 156 = **48 px**
+//     for the draft strip: two 18 px caret lines plus 6 px padding. Rows at
+//     39 px are what makes a 32 px-wide key even marginally usable — the
+//     measured portrait note ("bottom sheet at 45-50% height") is a 320 px
+//     portrait ratio (157/320); at 240 px it would buy 108-120 px, i.e.
+//     three rows of 36 px with no bottom row (space/delete/return). Four
+//     rows plus a *visible, non-overlapped* draft wins, and the draft is a
+//     reserved strip rather than a sheet that covers it: a keyboard that
+//     hides what you are writing is worse than a small one.
+//   * Row widths: 10 x 32 = 320 (letters row 1 / digits / symbols); letters
+//     row 2 is 9 keys centred at x = 16; letters row 3 is shift (48) +
+//     7 letters (224) + delete (48) = 320; the bottom row is
+//     layer (48) + space (208) + return (64) = 320.
+//
+// # What the measured notes asked for, and what this file does
+//
+// Delivered: a per-key **pressed state** (`TouchArea.pressed` recolours the
+// face — no animation, so the dirty rect is one key cell), **shift/caps** as
+// a three-state shift key (off -> one-shot -> caps -> off), a **numbers /
+// symbols layer** whose punctuation covers printable ASCII (all 32
+// punctuation characters are reachable across the two symbol layers, plus a
+// deliberate duplicate of the common ones), space, delete and return.
+//
+// Deliberately not delivered in this slice, with reasons:
+//   * **Key magnifier** — it is a floating 44 px popup whose repaint crosses
+//     the draft strip above the sheet; the brief's binding requirement is a
+//     visible pressed state, which the face colour gives for one key cell.
+//   * **Long-press accents** — the mesh wire is ASCII (`keyboard::key_text`
+//     maps `0x20..=0x7E` and nothing else), so accented input would be a
+//     protocol change, not a keyboard one.
+//   * **Thumb mirror strip** — it needs a second copy of the bottom row
+//     (~39 px) and the frame has no 39 px that is not the draft.
+//
+// # Text routing
+//
+// This component does not touch the `TextInput`. It emits `key(string)` for
+// printable text, and separate `backspace` / `enter` callbacks; the compose
+// screen forwards them to Rust, which routes each one through the *same*
+// code path the physical T-Deck keyboard uses (`dispatch_key` for text and
+// `Key::Backspace`, and the intercepted-Return send convention). See
+// `screens/compose_heltec.rs` and `ui/mod.rs`'s `handle_osk_key`.
+
+import { Theme } from "theme.slint";
+
+// One key. `width` is assigned by the caller (32 px for letters, 48 px for
+// shift/delete/layer, 64 px for return, 208 px for space); the *cell* is the
+// touch target and the face is inset 1 px inside it, so the visible gap is
+// 2 px between neighbouring keys.
+component KeyCap inherits Rectangle {
+    in property <string> label;
+    // Modifier/action key (shift, layer, delete): a slightly different rest
+    // fill so the letter block reads as one group.
+    in property <bool> modifier: false;
+    // The return key: gold when it will send, flat when the draft is empty.
+    in property <bool> primary: false;
+    in property <bool> armed: false;
+
+    callback pressed;
+
+    // Face first, TouchArea last (topmost) so the whole cell is hit-tested.
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 4px;
+        background: touch.pressed
+            ? Theme.brand-signal
+            : root.primary
+                ? (root.armed ? Theme.star-gold : Theme.surface-raised)
+                : (root.modifier ? Theme.surface-alt : Theme.surface-raised);
+        Text {
+            text: root.label;
+            font-size: Theme.size-body;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            color: touch.pressed || (root.primary && root.armed)
+                ? Theme.bg-space
+                : Theme.text-primary;
+            // The space bar is mostly empty by definition; its label is a
+            // hint, not the key's content.
+            opacity: root.label == "space" ? 0.55 : 1.0;
+        }
+    }
+
+    touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.pressed(); }
+    }
+}
+
+export component OnScreenKeyboard inherits Rectangle {
+    // True when the draft has content the Return key would send — the same
+    // "armed" affordance the T-Deck's Send pill has.
+    in property <bool> send-armed: false;
+
+    // Printable text to insert (one grapheme, or " " for space).
+    callback key(string);
+    // Delete backwards. The compose screen routes this through the physical
+    // Backspace key event, which deletes the selection when there is one and
+    // the previous character otherwise.
+    callback backspace;
+    // Return: send the draft, exactly as the physical Return does.
+    callback enter;
+
+    // Width is assigned by the compose screen's VerticalLayout; the height is
+    // the fixed 4-row sheet budget (4 x 39 px, see the module doc).
+    height: 156px;
+    background: Theme.surface;
+
+    // 0 = letters, 1 = digits + common punctuation, 2 = remaining symbols.
+    in-out property <int> layer: 0;
+    // 0 = lower case, 1 = one-shot shift, 2 = caps lock.
+    in-out property <int> shift-state: 0;
+
+    // ── Key tables ────────────────────────────────────────────────────────
+    // One string per cap; the repeaters below lay them out at the fixed
+    // 32 px pitch. This is the "repeater over a data table" the brief asks
+    // for — no hand-written rectangle per key.
+    property <[string]> letters-1: ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"];
+    property <[string]> letters-2: ["a", "s", "d", "f", "g", "h", "j", "k", "l"];
+    property <[string]> letters-3: ["z", "x", "c", "v", "b", "n", "m"];
+
+    property <[string]> digits: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    property <[string]> digits-row-2: [".", ",", "!", "?", "'", "\"", ":", ";", "-", "_"];
+    property <[string]> digits-row-3: ["(", ")", "/", "@", "#", "&", "%", "*", "+", "="];
+
+    // The 12 punctuation characters the 123 layer above does not carry,
+    // followed by the common ones again (real phone keyboards duplicate the
+    // punctuation people actually type into the deeper layer).
+    property <[string]> symbols-row-1: ["$", "^", "`", "{", "}", "[", "]", "\\", "|", "~"];
+    property <[string]> symbols-row-2: ["<", ">", ".", ",", "?", "!", ":", ";", "'", "\""];
+    property <[string]> symbols-row-3: ["(", ")", "/", "@", "#", "&", "%", "*", "+", "="];
+
+    property <[string]> active-row-1: layer == 0 ? letters-1 : (layer == 1 ? digits : symbols-row-1);
+    property <[string]> active-row-2: layer == 0 ? letters-2 : (layer == 1 ? digits-row-2 : symbols-row-2);
+    property <[string]> active-row-3: layer == 0 ? letters-3 : (layer == 1 ? digits-row-3 : symbols-row-3);
+
+    property <length> row-height: 39px;
+    property <length> key-width: 32px;
+
+    // Emit one printable cap, applying the shift state on the letters layer.
+    // A one-shot shift (1) clears itself after one letter; caps (2) stays.
+    function emit-cap(c: string) {
+        if (root.layer == 0 && root.shift-state != 0) {
+            root.key(c.to-uppercase());
+        } else {
+            root.key(c);
+        }
+        if (root.layer == 0 && root.shift-state == 1) {
+            root.shift-state = 0;
+        }
+    }
+
+    // ── Row 1: 10 keys, full width ────────────────────────────────────────
+    for c[i] in active-row-1 : KeyCap {
+        x: i * root.key-width;
+        y: 0px;
+        width: root.key-width;
+        height: root.row-height;
+        label: (root.layer == 0 && root.shift-state != 0) ? c.to-uppercase() : c;
+        pressed => { root.emit-cap(c); }
+    }
+
+    // ── Row 2: 10 keys on the symbol layers, 9 centred on letters ─────────
+    for c[i] in active-row-2 : KeyCap {
+        x: (root.layer == 0 ? 16px : 0px) + i * root.key-width;
+        y: root.row-height;
+        width: root.key-width;
+        height: root.row-height;
+        label: (root.layer == 0 && root.shift-state != 0) ? c.to-uppercase() : c;
+        pressed => { root.emit-cap(c); }
+    }
+
+    // ── Row 3: shift + 7 letters + delete on letters; 10 keys on symbols ──
+    if root.layer == 0 : KeyCap {
+        x: 0px;
+        y: 2 * root.row-height;
+        width: 48px;
+        height: root.row-height;
+        label: "SH";
+        modifier: true;
+        armed: root.shift-state != 0;
+        pressed => {
+            // off -> one-shot -> caps -> off
+            root.shift-state = Math.mod(root.shift-state + 1, 3);
+        }
+    }
+    for c[i] in active-row-3 : KeyCap {
+        x: (root.layer == 0 ? 48px : 0px) + i * root.key-width;
+        y: 2 * root.row-height;
+        width: root.key-width;
+        height: root.row-height;
+        label: (root.layer == 0 && root.shift-state != 0) ? c.to-uppercase() : c;
+        pressed => { root.emit-cap(c); }
+    }
+    if root.layer == 0 : KeyCap {
+        x: 320px - 48px;
+        y: 2 * root.row-height;
+        width: 48px;
+        height: root.row-height;
+        label: "DEL";
+        modifier: true;
+        pressed => { root.backspace(); }
+    }
+
+    // ── Row 4: layer + space + return ─────────────────────────────────────
+    KeyCap {
+        x: 0px;
+        y: 3 * root.row-height;
+        width: 48px;
+        height: root.row-height;
+        label: root.layer == 0 ? "123" : (root.layer == 1 ? "#+=" : "ABC");
+        modifier: true;
+        pressed => {
+            root.layer = Math.mod(root.layer + 1, 3);
+            // A latched shift must not follow the user into the symbol
+            // layers (where upper-casing nothing is the only effect).
+            root.shift-state = 0;
+        }
+    }
+    KeyCap {
+        x: 48px;
+        y: 3 * root.row-height;
+        width: 208px;
+        height: root.row-height;
+        label: "space";
+        pressed => { root.key(" "); }
+    }
+    KeyCap {
+        x: 320px - 64px;
+        y: 3 * root.row-height;
+        width: 64px;
+        height: root.row-height;
+        label: "GO";
+        primary: true;
+        armed: root.send-armed;
+        pressed => { root.enter(); }
+    }
+}

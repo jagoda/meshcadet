@@ -187,6 +187,16 @@ pub mod message_view_promo;
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;
 
+/// Host render rig for the Heltec V4's compose screen **with its on-screen
+/// keyboard** (`firmware/src/ui/screens/compose_heltec.rs` +
+/// `firmware/src/ui/osk.slint`) — the per-board composition the T-Deck does
+/// not compile. Deliberately outside the golden gate's `RIGS` (the committed
+/// T-Deck baseline must stay untouched); bound to the firmware by
+/// `xtask verify-screen-markup-drift`, with its own assertions in
+/// `tests/compose_heltec_osk.rs` and a committed PNG under `docs/renders/`.
+/// See that module's own doc for the gating and the pixel arithmetic.
+pub mod compose_heltec_promo;
+
 /// Promotional landing-page screenshot render rig for the boot splash
 /// screen. See `contact_list_promo`'s module doc for the shared rationale.
 pub mod splash_promo;
