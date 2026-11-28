@@ -272,9 +272,9 @@ impl TDeckWindowAdapter {
     ///   only clamped to the ACTIVE logical frame here. The driver's rotation
     ///   follows the display's frame through
     ///   [`crate::ui::touch::Chsc6xTouchDriver::set_ui_orientation`]; in
-    ///   landscape that is the `[IN-TREE]` `Deg270` formula, in portrait the
-    ///   explicitly unverified `Deg180` constant (see
-    ///   `firmware_core::ui::chsc6x::CHSC6X_PORTRAIT_UI_ROTATION`).
+    ///   landscape that is `Deg270` and in portrait `Deg0`, both measured by
+    ///   the four-corner tap test (see
+    ///   `firmware_core::ui::chsc6x::ui_rotation_for`).
     ///
     /// Returns the logical `(x, y)` that was dispatched (useful for diagnostics).
     pub fn dispatch_touch(&self, ev: TouchEvent) -> (i32, i32) {

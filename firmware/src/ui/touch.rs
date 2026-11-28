@@ -354,15 +354,16 @@ use firmware_core::ui::touch::silence_implies_release;
 /// address probe and the reset pulse. Polling matches upstream's ~8 ms period
 /// (the UI task's awake tick is 8 ms on this board — see `ui_task::UI_TICK_MS`).
 ///
-/// # Rotation follows the active orientation, and portrait is UNVERIFIED
+/// # Rotation follows the active orientation, in both measured frames
 ///
 /// The transform starts on the landscape `[IN-TREE]` value
 /// (`CHSC6X_LANDSCAPE_UI_ROTATION = Deg270`) and
-/// [`Self::set_ui_orientation`] switches it with the display's frame. The
-/// landscape four-corner tap test has been run; the portrait formula
-/// (`CHSC6X_PORTRAIT_UI_ROTATION`, currently `Deg180`) has **not**. Until a
-/// portrait four-corner tap test passes, a correctly-decoded contact may still
-/// map to the wrong corner in portrait.
+/// [`Self::set_ui_orientation`] switches it with the display's frame. Both
+/// selections are measured by the four-corner tap test on the Heltec V4 R2
+/// TFT kit: landscape `Deg270` as shipped, portrait `Deg0` after the guessed
+/// `Deg180` was measured to be a 180° error (a tap on the visual top-left
+/// activated the diagonally opposite target). See those constants' docs in
+/// `firmware_core::ui::chsc6x`.
 #[cfg(feature = "board-heltec-v4")]
 pub type TouchDriver<'d> = Chsc6xTouchDriver<'d>;
 
@@ -429,8 +430,8 @@ impl<'d> Chsc6xTouchDriver<'d> {
             i2c,
             addr,
             debouncer: firmware_core::ui::chsc6x::Chsc6xDebouncer::new(),
-            // Deliberately the module's current hardware-selected constant;
-            // orientation is NOT calibrated in this slice.
+            // Landscape until `set_ui_orientation` pins the active frame;
+            // `UiRuntime::new` calls it before the first poll.
             transform: firmware_core::ui::chsc6x::Chsc6xTransform::default(),
             _rst: rst,
             logged_first: false,
@@ -445,11 +446,11 @@ impl<'d> Chsc6xTouchDriver<'d> {
 
     /// Follow the display's active frame with the raw→logical transform.
     ///
-    /// Landscape selects the `[IN-TREE]`, hardware-verified `Deg270` formula
-    /// (identical to what this driver shipped with). Portrait selects
-    /// `CHSC6X_PORTRAIT_UI_ROTATION` (`Deg180`), which is **not verified** —
-    /// see that constant's doc. One four-corner tap test in portrait decides
-    /// whether it stays `Deg180` or becomes `Deg0`; nothing else changes.
+    /// Landscape selects `Deg270` and portrait `Deg0` — both measured by the
+    /// four-corner tap test on the R2 kit; see
+    /// `firmware_core::ui::chsc6x::{CHSC6X_LANDSCAPE_UI_ROTATION,
+    /// CHSC6X_PORTRAIT_UI_ROTATION}`. Portrait's identity is what replaced the
+    /// guessed `Deg180`, whose taps landed on the diagonally opposite target.
     pub fn set_ui_orientation(&mut self, orientation: Orientation) {
         self.transform = firmware_core::ui::chsc6x::Chsc6xTransform::for_orientation(orientation);
         log::info!(

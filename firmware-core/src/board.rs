@@ -274,8 +274,9 @@ pub const T_DECK_PLUS_PANEL: PanelProfile = PanelProfile {
 ///   blue, not as cyan; the complement relationship above is inversion, not
 ///   channel order, so Rgb is kept.
 /// - `Rotation::Deg90` is the rotation the probe used to draw a 320x240
-///   landscape frame. Touch orientation is NOT yet verified (slice d1 leaves
-///   the firmware-core CHSC6x rotation constant untouched).
+///   landscape frame. Touch orientation is measured in both frames by the
+///   four-corner tap test (landscape `Deg270`, portrait `Deg0` — see
+///   `ui::chsc6x::ui_rotation_for`).
 /// - Offset 0,0: the probe drew full-screen phases with no offset window and
 ///   saw no edge band on this panel. Not independently measured beyond that.
 /// - 40 MHz SPI3, write-only (no MISO).
