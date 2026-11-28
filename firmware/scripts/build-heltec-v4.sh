@@ -29,8 +29,8 @@
 #   bash scripts/build-heltec-v4.sh --flash    # build, flash, then monitor
 #
 # This slice is UI bring-up + RX only. TX is refused in `Radio::transmit` before
-# any SPI transaction (FEM KCT8103L held in FemMode::Disabled), so a flashed
-# build cannot key the PA.
+# any SPI transaction (FEM KCT8103L held in FemMode::RxOnly: LNA on, CTX low,
+# PA path never keyed), so a flashed build cannot key the PA.
 
 set -euo pipefail
 

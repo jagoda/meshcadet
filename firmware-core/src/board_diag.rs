@@ -258,6 +258,7 @@ fn psram_mode_name(mode: PsramMode) -> &'static str {
 fn fem_mode_name(mode: FemMode) -> &'static str {
     match mode {
         FemMode::Disabled => "Disabled",
+        FemMode::RxOnly => "RxOnly",
         FemMode::Bypass => "Bypass",
         FemMode::Pa22 => "Pa22",
         FemMode::PaBoost28(_) => "PaBoost28",
@@ -398,6 +399,18 @@ mod tests {
         assert!(
             unknown_text.contains("board: tx_dbm requested=0 resolved=refused reason=TxDisabled\n")
         );
+    }
+
+    #[test]
+    fn rx_only_has_a_stable_name_and_refuses_tx() {
+        let rx = FemState::new(FemKind::Kct8103L, FemMode::RxOnly);
+        let text = format_boot_diagnostic(
+            heltec(MemoryVariant::R2, PanelVariant::TftKit),
+            Some(rx),
+            Some(9),
+        );
+        assert!(text.contains("board: fem_kind=KCT8103L fem_mode=RxOnly\n"));
+        assert!(text.contains("board: tx_dbm requested=9 resolved=refused reason=TxDisabled\n"));
     }
 
     #[test]
