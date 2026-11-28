@@ -38,6 +38,9 @@
 #   probe: i2c bus=oled ...      0x3C/0x3D would mean the BARE board
 #   probe: gpio45 ...            informational only
 #   probe: panel ...             only when the touch kit is confirmed
+#   probe: rotation ...          reference frame, pre/post-switch facts, repaints,
+#                                clipping-trap verdict and timings (landscape ↔
+#                                portrait, 3 s hold each way)
 #   probe: done                  every stage ran (stages_failed= counts failures)
 
 set -euo pipefail
