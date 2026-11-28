@@ -477,13 +477,13 @@ pub struct GpsDriver<'d> {
     /// calls below (`poll`) are two unconditional statements, not a call
     /// through `firmware_core::gps::active_window_pm_lock_action` — that
     /// pure function only *cross-checks* them, via `debug_assert_eq!`,
-    /// against what it would decide; `firmware/Cargo.toml`'s
-    /// `[profile.release]` does not set `debug-assertions = true`, so that
-    /// cross-check compiles out of release firmware entirely. In a release
-    /// build this bracket's correctness is pinned structurally only by
+    /// against what it would decide; `firmware/Cargo.toml` sets
+    /// `debug-assertions = false` in `[profile.dev]` and release does not
+    /// enable them, so that cross-check runs in **no firmware profile**. The
+    /// bracket's correctness is pinned structurally only by
     /// `xtask::pm_apb_lock_gate`'s static guard over the source, plus the
     /// pure function's own host tests against the SAME decision table —
-    /// not by anything the release binary itself runs.
+    /// not by anything the firmware binary itself runs.
     apb_lock: ApbFreqMaxLock,
 
     // ── NMEA line accumulator ─────────────────────────────────────────────────

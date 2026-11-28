@@ -22,9 +22,10 @@
 //! `None` is not "unknown" — it means **this board never sends a runtime
 //! MADCTL switch**. On the T-Deck every screen resolves to the boot frame, so
 //! the display driver is never asked to rotate. `UiRuntime::apply_orientation`
-//! treats `None` as a no-op (and debug-asserts it was already at that frame),
-//! which is what makes "the T-Deck never rotates" executable rather than a
-//! review note.
+//! treats `None` as a no-op: it logs an error and returns without changing the
+//! frame. That refusal is the enforcement of "the T-Deck never rotates"; the
+//! `debug_assert!` beside it is documentation only, because no firmware
+//! profile evaluates debug assertions.
 
 use crate::board::{BoardId, PanelRotation};
 
@@ -163,8 +164,10 @@ impl BoardOrientationPolicy {
     ///
     /// The T-Deck returns `None` for **both** orientations, not just the one
     /// it boots in — an accidental request for the other frame is a policy
-    /// violation, not a rotation. `firmware/src/ui/mod.rs` treats `None` as a
-    /// no-op and debug-asserts the frame did not change.
+    /// violation, not a rotation. `firmware/src/ui/mod.rs` logs the violation,
+    /// refuses the change and leaves the frame where it was; its
+    /// `debug_assert!` names the same contract but is documentation, not a
+    /// runtime guard (no firmware profile enables debug assertions).
     pub const fn rotation_for(self, orientation: Orientation) -> Option<PanelRotation> {
         match self.board {
             BoardId::TDeckPlus => None,

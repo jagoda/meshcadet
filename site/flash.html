@@ -139,9 +139,12 @@
             What the Heltec build does not give you: no battery level (its
             voltage divider was never measured), notifications are visual
             only (the kit has no I2S speaker), and GPS runs on the shared
-            driver but is unverified on this board. Transmit is 22&nbsp;dBm at
-            the antenna through the module's FEM — fit an antenna first,
-            because the firmware cannot detect whether one is attached.
+            driver but is unverified on this board. Transmit is approximately
+            22&nbsp;dBm at the antenna through the module's FEM — that figure is
+            derived from the FEM's 13&nbsp;dB gain, a figure not traced to a
+            datasheet in this repository, and not measured on this unit. Fit an
+            antenna first, because the firmware cannot detect whether one is
+            attached.
           </p>
           <p id="board-required-note" class="note-box">
             Select your board above to enable the install buttons.

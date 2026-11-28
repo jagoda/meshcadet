@@ -3044,10 +3044,11 @@ fn run() -> anyhow::Result<()> {
                     if n > 0 {
                         let payload_type = (tx_frame[0] >> 2) & 0x0F;
                         // RELEASE-LIVE policy enforcement (not a `debug_assert!`,
-                        // which `[profile.release]` — root `Cargo.toml` — compiles
-                        // to a no-op, since `debug-assertions` is not enabled
-                        // there): "MeshCadet never emits an ADVERT" must hold in
-                        // shipped firmware, not just debug builds.
+                        // which fires in no firmware profile: `firmware/Cargo.toml`
+                        // sets `debug-assertions = false` in `[profile.dev]` and
+                        // release does not enable them): "MeshCadet never emits an
+                        // ADVERT" must hold in shipped firmware, not just in
+                        // host tests that happen to run with assertions on.
                         // `PolicyFilter::is_advert_type` itself is unmodified; only
                         // this guard around it is new. A frame that ever reaches
                         // here with an ADVERT payload_type is a policy violation in

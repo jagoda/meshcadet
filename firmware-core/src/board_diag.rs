@@ -27,7 +27,7 @@
 //! board: begin format=1
 //! board: board_id=TDeckPlus board_variant="T-Deck Plus" memory=none panel=none
 //! board: fem_kind=none fem_mode=none
-//! board: profile flash_mb=16 psram_size_mb=8 psram_mode=Octal fem_pa_path=false
+//! board: profile flash_mb=16 psram_size_mb=8 psram_mode=Octal fem_pa_path=false text_entry=PhysicalKeyboard
 //! board: tx_dbm=none
 //! board: pin=0 role=TrackballClick kind=StrapInput
 //! ...
@@ -140,8 +140,12 @@ pub fn format_boot_diagnostic(
     };
     writeln!(
         out,
-        "{LINE_PREFIX}profile flash_mb={} psram_size_mb={} psram_mode={} fem_pa_path={}",
-        profile.flash_mb, psram_size, psram_mode, profile.fem_pa_path_capable,
+        "{LINE_PREFIX}profile flash_mb={} psram_size_mb={} psram_mode={} fem_pa_path={} text_entry={}",
+        profile.flash_mb,
+        psram_size,
+        psram_mode,
+        profile.fem_pa_path_capable,
+        profile.text_entry.as_str(),
     )
     .expect("writing to String cannot fail");
 
@@ -285,8 +289,8 @@ fn display_or_none<T: std::fmt::Display>(value: Option<T>) -> String {
 mod tests {
     use super::*;
     use crate::board::{
-        AntennaState, BoostSupply, MemoryVariant, PanelVariant, Role, ALL_BOARD_VARIANTS,
-        ALL_FEM_KINDS,
+        AntennaState, BoostSupply, MemoryVariant, PanelVariant, Role, TextEntry,
+        ALL_BOARD_VARIANTS, ALL_FEM_KINDS,
     };
 
     fn heltec(memory: MemoryVariant, panel: PanelVariant) -> BoardVariant {
@@ -309,7 +313,7 @@ mod tests {
         ));
         assert!(text.contains("board: fem_kind=none fem_mode=none\n"));
         assert!(text.contains(
-            "board: profile flash_mb=16 psram_size_mb=8 psram_mode=Octal fem_pa_path=false\n"
+            "board: profile flash_mb=16 psram_size_mb=8 psram_mode=Octal fem_pa_path=false text_entry=PhysicalKeyboard\n"
         ));
         assert!(text.contains("board: tx_dbm=none\n"));
 
@@ -337,6 +341,32 @@ mod tests {
         // changes; an accidental table edit must fail this test.
         assert!(text.contains("board: pinmap=f143f1ace524407e\n"), "{text}");
         assert!(text.ends_with("board: end pins=27\n"));
+    }
+
+    #[test]
+    fn text_entry_is_printed_for_every_variant() {
+        // The profile's board-family fact is what the diagnostics line states;
+        // `BoardVariant::text_entry()` is the per-variant UI availability
+        // (the bare Heltec OLED answers `None`). ADR-0016 D6's implementation
+        // note asks for the profile line to carry it, so the audit trail on
+        // the device names the capability the build was compiled with.
+        for &variant in ALL_BOARD_VARIANTS {
+            let text = format_boot_diagnostic(variant, None, None);
+            let expected = variant.profile().text_entry.as_str();
+            assert!(
+                text.contains(&format!(" text_entry={expected}\n")),
+                "{variant}: missing text_entry={expected}\n{text}"
+            );
+        }
+
+        let tdeck = format_boot_diagnostic(BoardVariant::TDeckPlus, None, None);
+        assert!(tdeck.contains("text_entry=PhysicalKeyboard"));
+        let heltec = format_boot_diagnostic(
+            heltec(MemoryVariant::R2, PanelVariant::TftKit),
+            Some(FemState::new(FemKind::Kct8103L, FemMode::Pa22)),
+            Some(9),
+        );
+        assert!(heltec.contains("text_entry=OnScreen"));
     }
 
     #[test]

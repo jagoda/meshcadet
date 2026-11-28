@@ -108,7 +108,7 @@ MeshCadet runs on two boards from one protocol and policy layer:
 | Shape and frame | landscape handheld, 320×240 | portrait module, 240×320; Compose is the one landscape screen |
 | Text entry | physical QWERTY, plus trackball and touch | touch only, with an on-screen QWERTY |
 | Memory | 16 MB flash, 8 MB octal PSRAM | 16 MB flash, 2 MB quad PSRAM |
-| Transmit | SX1262 directly, 22 dBm at the antenna | SX1262 driven at 9 dBm into the KCT8103L FEM PA — 22 dBm at the antenna |
+| Transmit | SX1262 directly, 22 dBm at the antenna | SX1262 driven at 9 dBm into the KCT8103L FEM PA — approximately 22 dBm at the antenna (derived from the FEM's 13 dB gain; not bench-measured) |
 | Build | default target (`cargo build`) | `--features board-heltec-v4` plus the quad-PSRAM sdkconfig overlay (`firmware/scripts/build-heltec-v4.sh`) |
 
 The two pin maps disagree about pins that would damage hardware if the
@@ -140,10 +140,13 @@ record.
   without it the PA dissipates the reflected power.
 - **Notifications are visual only.** The kit has no I2S speaker, so the
   T-Deck's audible notifier has no counterpart on this board.
-- **Transmit is 22 dBm at the antenna, through the FEM.** The SX1262 is
-  driven at 9 dBm into the KCT8103L's PA path; there is no bypass on this
-  board, and driving the radio harder instead is exactly the overdrive the
-  board table refuses. It is not a higher-power radio.
+- **Transmit is approximately 22 dBm at the antenna, through the FEM — a
+  derived figure, not a bench measurement.** The SX1262 is driven at 9 dBm
+  into the KCT8103L's PA path; the ~22 dBm figure comes from adding the FEM's
+  13 dB gain, a figure not traced to a datasheet in this repository. That
+  output has not been measured on this unit, so treat it as nominal. There is
+  no bypass on this board, and driving the radio harder instead is exactly the
+  overdrive the board table refuses. It is not a higher-power radio.
 - **No published release carries a Heltec image yet.**
   `firmware/release-container/build.sh` takes the board as an argument
   (`tdeck-plus` or `heltec-v4`) and `.github/workflows/release.yml` runs it

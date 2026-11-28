@@ -66,9 +66,14 @@
 //! window is the only thing keeping a flush inside the frame. That window is
 //! computed by [`firmware_core::ui::flush_window::line_window`] from the
 //! active frame (host-tested in `firmware-core`, edges and off-by-ones
-//! included), and every call below is wrapped in a `debug_assert!` that it
-//! lies inside that frame — the silent clip becomes a debug-build panic (and,
-//! in `firmware-core`, a failing host test) instead of lost pixels.
+//! included). Every call below also *states* the invariant in a
+//! `debug_assert!`, but that assertion is documentation rather than
+//! enforcement: `firmware/Cargo.toml` sets `debug-assertions = false` in
+//! `[profile.dev]` (the size constraint documented there) and release does not
+//! enable them, so it fires in no firmware build. The exhaustive host test in
+//! `firmware-core` is what actually enforces the property, and an out-of-frame
+//! window in shipped firmware would still be written — which is why the
+//! derivation and that test carry the weight, not the assertion.
 //!
 //! The offset dependency: `set_address_window` (`lib.rs:298-316`) adds
 //! `ModelOptions::display_offset`, adjusted for the rotation's mirror/reverse
@@ -242,10 +247,13 @@ fn flush_line(
         return Ok(());
     };
     // The failure mode `set_pixels` introduces is exactly the one this
-    // asserts away: no clipping, so an out-of-frame window is written as
-    // given. Debug builds panic here rather than corrupt the GRAM; release
-    // builds keep the (compiled-out) assertion's frame derivation as the
-    // backstop, per ADR-0018 D5.
+    // assertion names: no clipping, so an out-of-frame window is written as
+    // given. No firmware profile evaluates this `debug_assert!`
+    // (`debug-assertions = false` in both `[profile.dev]` and release), so it
+    // is documentation, not a guard. `firmware_core::ui::flush_window`'s
+    // exhaustive host test over `line_window`/`is_in_frame` is the enforcement
+    // (ADR-0018 D5); an out-of-frame window reaching this point in shipped
+    // firmware would still be written.
     debug_assert!(
         window.is_in_frame(frame_size.0, frame_size.1),
         "flush_line_range: window {window:?} is outside the {}x{} active frame \
@@ -609,8 +617,10 @@ impl<'d> TDeckDisplay<'d> {
     /// This method exists so both display types share the plumbing API, but its
     /// contract here is fixed-frame: a request for any rotation other than the
     /// boot one is an error, and the orientation policy
-    /// (`firmware_core::ui::orientation`) never produces one. `UiRuntime`
-    /// additionally debug-asserts that no rotation was requested on this board.
+    /// (`firmware_core::ui::orientation`) never produces one. The
+    /// `debug_assert_eq!` below states the same contract but is documentation,
+    /// not enforcement: it fires in no firmware profile. The `anyhow::bail!`
+    /// immediately after it is the real refusal.
     ///
     /// # ADR-0018 D5 invariants this method must not break
     ///

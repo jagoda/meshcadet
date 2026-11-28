@@ -151,8 +151,10 @@ pub const PA_HP_MAX: u8 = 0x07;
 /// This is **not** the board's antenna power. On the T-Deck (direct path, no
 /// FEM) the two happen to be equal: 22 dBm. On the Heltec it is **9 dBm** —
 /// `radio_dbm_for_antenna(22, Kct8103L, Pa22)` — and the FEM's 13 dB PA gain
-/// supplies the rest. Writing the 22 dBm antenna figure here on that board is
-/// the documented way to destroy the PA input; `checked_radio_dbm` refuses it
+/// (a figure not cited to a datasheet in this tree) supplies the rest of the
+/// nominal 22 dBm antenna output, which has not been bench-measured on this
+/// unit. Writing the 22 dBm antenna figure here on that board is the
+/// documented way to destroy the PA input; `checked_radio_dbm` refuses it
 /// before any SPI and `board_pins` rejects it at compile time.
 pub const TX_POWER_DBM: u8 = crate::board_pins::RADIO_POWER_DBM;
 /// `SetTxParams` power code, in dBm (1 dBm per LSB: 22 = 0x16, 9 = 0x09).
