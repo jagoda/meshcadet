@@ -34,10 +34,14 @@ all three in sync.
   note — and linked from the top nav in the same order; add a new one the
   same way and it shows up in nav + on the page without touching anything
   else. `#about` ("What it does") is a `.card-grid` of the core feature/policy
-  points. `#screenshots` is a responsive `.screenshot-grid` of five
-  device-resolution (320x240) PNGs, each in a subtle rounded-corner +
-  drop-shadow `.screenshot-card` frame (`styles.css`) — see the `assets/`
-  bullet below for their provenance. `#getting-started` is the flash →
+  points. `#screenshots` holds one gallery per board: a `.screenshot-grid`
+  of five device-resolution (320x240) T-Deck renders, then a
+  `.screenshot-grid-portrait` of seven 240x320 Heltec renders plus the
+  single landscape Compose frame (`.screenshot-card-landscape`) — each in a
+  subtle rounded-corner + drop-shadow `.screenshot-card` frame
+  (`styles.css`); the portrait grid caps its images at their native 240px so
+  nothing is upscaled. See the `assets/` bullet below for provenance and
+  regeneration. `#getting-started` is the flash →
   provision → message flow: three numbered `.steps` cards, each with a CTA to
   `flash.html` / `provisioner.html` / the project docs, plus a subtle Web
   Serial browser-requirement note. `#design` closes the page with the
@@ -63,7 +67,13 @@ all three in sync.
   image's board slug and partition fit before any device I/O (see
   `esp-app-descriptor.js` / `partition-layout.js` below). A wrong-board write
   is a damage path (SPI/I2C onto power-rail and FEM-control pins), not just a
-  boot failure. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
+  boot failure. An on-page **"Which board do I have?"** helper (`#which-board`)
+  answers it from the device itself — physical shape and screen orientation,
+  keyboard presence, and whether the display was a kit the owner fitted — and
+  names the Heltec build's known gaps (no battery level, visual-only
+  notifications, unverified GPS, no antenna detection) and that no release
+  publishes a Heltec image yet, rather than leaving them for the user to
+  discover after flashing. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
   not CDN-imported — see that file's own header and `flash.js`'s header for
   why: meshcadet-flasher-cdn-import-unpinned-integrity, same rationale as
   `provisioner.js`'s `qrcode` vendoring below), since this page's entire
