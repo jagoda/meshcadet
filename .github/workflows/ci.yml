@@ -716,6 +716,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Host-runnable coverage for the two release-container scripts that
+      # decide board/feature/overlay/artifact names and the app-only Update
+      # gate, before the (slow) image build. build.test.sh uses build.sh
+      # --dry-run, which never sources the esp toolchain or touches firmware/.
+      - name: Self-test release-container build/update-metadata scripts
+        run: |
+          set -euo pipefail
+          firmware/release-container/build.test.sh
+          firmware/release-container/generate-update-meta.test.sh
+
       - name: docker build firmware/release-container/Dockerfile
         run: |
           set -euo pipefail

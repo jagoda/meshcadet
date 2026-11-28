@@ -33,15 +33,17 @@ function ok(actual, label) {
 const CHIP = "ESP32-S3";
 
 // A well-formed T-Deck Plus build exactly as release.yml's "Generate
-// esp-web-tools manifest.json" step emits it.
+// esp-web-tools manifest.json" step emits it. New releases name every asset
+// with its board; the unsuffixed name is covered separately below as the
+// immutable legacy shape old releases still carry.
 const TDECK_BUILD = {
   chipFamily: CHIP,
   board: "tdeck-plus",
-  parts: [{ path: "meshcadet-v0.4.0-merged.bin", offset: 0 }],
+  parts: [{ path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 0 }],
 };
 
-// The same for the Heltec V4 R2 + TFT kit — its asset name carries the board
-// slug, the T-Deck Plus's (above) keeps the historical unsuffixed name.
+// The same for the Heltec V4 R2 + TFT kit — both boards' new asset names
+// carry the board slug; the legacy T-Deck shape is covered separately below.
 const HELTEC_BUILD = {
   chipFamily: CHIP,
   board: "heltec-v4",
@@ -52,11 +54,26 @@ const TDECK_MANIFEST = { name: "MeshCadet", version: "v0.4.0", builds: [TDECK_BU
 const HELTEC_MANIFEST = { name: "MeshCadet", version: "v0.4.0", builds: [HELTEC_BUILD] };
 const BOTH_MANIFEST = { name: "MeshCadet", version: "v0.4.0", builds: [TDECK_BUILD, HELTEC_BUILD] };
 
+// A release published before per-board asset names: the T-Deck Plus's merged
+// image has no board suffix. Those assets are immutable, so the flasher must
+// keep accepting this shape for the T-Deck Plus (and only for it).
+const LEGACY_TDECK_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.3.0",
+  builds: [
+    {
+      chipFamily: CHIP,
+      board: "tdeck-plus",
+      parts: [{ path: "meshcadet-v0.3.0-merged.bin", offset: 0 }],
+    },
+  ],
+};
+
 // ── Happy paths: each board gets its own build ────────────────────────────
 
 eq(
   resolveFreshInstallParts(TDECK_MANIFEST, CHIP, "tdeck-plus"),
-  [{ path: "meshcadet-v0.4.0-merged.bin", offset: 0 }],
+  [{ path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 0 }],
   "accepts a well-formed T-Deck Plus manifest and returns its parts"
 );
 
@@ -74,20 +91,38 @@ eq(
 
 eq(
   resolveFreshInstallParts(BOTH_MANIFEST, CHIP, "tdeck-plus"),
-  [{ path: "meshcadet-v0.4.0-merged.bin", offset: 0 }],
+  [{ path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 0 }],
   "picks the T-Deck Plus build when that board is selected"
+);
+
+eq(
+  resolveFreshInstallParts(LEGACY_TDECK_MANIFEST, CHIP, "tdeck-plus"),
+  [{ path: "meshcadet-v0.3.0-merged.bin", offset: 0 }],
+  "accepts an already-published unsuffixed T-Deck Plus asset from a legacy release"
+);
+
+isNull(
+  resolveFreshInstallParts(
+    {
+      ...LEGACY_TDECK_MANIFEST,
+      builds: LEGACY_TDECK_MANIFEST.builds.map((build) => ({ ...build, board: "heltec-v4" })),
+    },
+    CHIP,
+    "heltec-v4"
+  ),
+  "does not accept the unsuffixed legacy name for the Heltec V4"
 );
 
 {
   const multiPart = { ...TDECK_MANIFEST, builds: [{ ...TDECK_BUILD, parts: [
-    { path: "meshcadet-v0.4.0-merged.bin", offset: 0 },
-    { path: "meshcadet-v0.4.0-merged.bin", offset: 4096 },
+    { path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 0 },
+    { path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 4096 },
   ] }] };
   eq(
     resolveFreshInstallParts(multiPart, CHIP, "tdeck-plus"),
     [
-      { path: "meshcadet-v0.4.0-merged.bin", offset: 0 },
-      { path: "meshcadet-v0.4.0-merged.bin", offset: 4096 },
+      { path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 0 },
+      { path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: 4096 },
     ],
     "accepts (and preserves order of) multiple valid parts"
   );
@@ -221,7 +256,7 @@ isNull(
   resolveFreshInstallParts(
     {
       ...TDECK_MANIFEST,
-      builds: [{ ...TDECK_BUILD, parts: [{ path: "meshcadet-v0.4.0-merged.bin", offset: -1 }] }],
+      builds: [{ ...TDECK_BUILD, parts: [{ path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: -1 }] }],
     },
     CHIP,
     "tdeck-plus"
@@ -233,7 +268,7 @@ isNull(
   resolveFreshInstallParts(
     {
       ...TDECK_MANIFEST,
-      builds: [{ ...TDECK_BUILD, parts: [{ path: "meshcadet-v0.4.0-merged.bin", offset: "0" }] }],
+      builds: [{ ...TDECK_BUILD, parts: [{ path: "meshcadet-v0.4.0-tdeck-plus-merged.bin", offset: "0" }] }],
     },
     CHIP,
     "tdeck-plus"
@@ -260,8 +295,10 @@ isNull(
   eq(radioValues, BOARD_SLUGS, "flash.html's board radios offer exactly the boards flash-manifest.js knows");
   ok(!/<input[^>]*name="board"[^>]*checked/.test(html), "no board radio is preselected — a default could silently be wrong");
   eq(BOARDS.length, 2, "exactly two boards are supported today");
-  eq(boardBySlug("tdeck-plus").assetSuffix, "", "the T-Deck Plus keeps release.yml's unsuffixed asset name");
+  eq(boardBySlug("tdeck-plus").assetSuffix, "-tdeck-plus", "new T-Deck Plus assets carry its board slug");
+  eq(boardBySlug("tdeck-plus").legacyAssetSuffix, "", "the T-Deck Plus still accepts its historical unsuffixed asset name");
   eq(boardBySlug("heltec-v4").assetSuffix, "-heltec-v4", "the Heltec V4's assets carry its board slug");
+  eq(boardBySlug("heltec-v4").legacyAssetSuffix, null, "the Heltec V4 has no legacy unsuffixed assets");
   eq(boardBySlug("nope"), null, "unknown board slugs resolve to null");
 }
 

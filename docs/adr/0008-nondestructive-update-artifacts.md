@@ -234,8 +234,7 @@ itself.
 ### D4 — `update-meta.json`: machine-readable compatibility metadata
 
 A small JSON asset, written by `build.sh` (where the raw bootloader/
-partition-table bytes are available) and published unmodified by
-`release.yml`:
+partition-table bytes are available) and published by `release.yml`:
 
 ```json
 {
@@ -243,8 +242,12 @@ partition-table bytes are available) and published unmodified by
   "layout_hash": "<sha256 hex of bootloader.bin || partition-table.bin>",
   "layout_baseline": "<sha256 hex from firmware/layout-baseline.txt>",
   "upgrade_safe": true,
-  "app_asset": "meshcadet-vX.Y.Z-app.bin",
-  "app_offset": 65536
+  "app_asset": "meshcadet-vX.Y.Z-tdeck-plus-app.bin",
+  "app_offset": 65536,
+  "builds": [
+    { "board": "tdeck-plus", "app_asset": "meshcadet-vX.Y.Z-tdeck-plus-app.bin", "app_offset": 65536 },
+    { "board": "heltec-v4", "app_asset": "meshcadet-vX.Y.Z-heltec-v4-app.bin", "app_offset": 65536 }
+  ]
 }
 ```
 
@@ -256,16 +259,31 @@ does not need to hardcode the app-asset naming convention or offset
 separately from this file — `update-meta.json` alone is sufficient to
 locate and gate the update artifact.
 
-### D5 — Checksums + provenance cover all six assets
+**Per-board extension (both boards):** the layout fields are shared because
+`firmware/partitions.csv` and the bootloader are identical for both boards;
+only the app image differs. `build.sh` runs once per board and writes a
+`update-meta-<board>.json` fragment carrying the shared gate plus that
+board's `app_asset`/`app_offset`; `release.yml` merges the fragments
+(`generate-update-meta.sh --merge`), asserting their layout fields agree.
+`builds[]` selects the app asset for the board the user chose. The T-Deck's
+fields stay at top level as well, so a consumer written against the original
+single-app shape still reads the same keys; legacy releases with no
+`builds[]` remain valid, and their unsuffixed T-Deck app asset is still
+resolved only for the T-Deck Plus.
+
+### D5 — Checksums + provenance cover every published asset
 
 `SHA256SUMS` and the `actions/attest-build-provenance` subject list both
 extend from the original three assets (merged image, `manifest.json`,
 `SHA256SUMS` itself is not self-listed as a provenance subject, obviously)
-to all six published assets: `meshcadet-vX.Y.Z-merged.bin`,
-`meshcadet-vX.Y.Z-app.bin`, `manifest.json`, `manifest-update.json`,
-`update-meta.json`, `SHA256SUMS`. No asset is published without both a
-checksum entry and a provenance attestation — the same invariant ADR-0004
-§8 established for the original three, just widened.
+to every published asset: one
+`meshcadet-vX.Y.Z-<board>-merged.bin` and
+`meshcadet-vX.Y.Z-<board>-app.bin` per board (`tdeck-plus`, `heltec-v4`),
+plus `manifest.json`, `manifest-update.json`, `update-meta.json`,
+`SHA256SUMS`. No asset is published without both a checksum entry and a
+provenance attestation — the same invariant ADR-0004 §8 established for the
+original three, just widened. Releases published before board-aware builds
+keep their historical unsuffixed T-Deck names.
 
 ## Consequences
 

@@ -74,8 +74,10 @@ all three in sync.
   `firmware/<tag>/manifest.json`'s merged-image parts for the selected board
   (Fresh, shape-checked by `flash-manifest.js`'s `resolveFreshInstall`) or
   `firmware/<tag>/<app_asset>` from `firmware/<tag>/update-meta.json`
-  (Upgrade, gated on `upgrade_safe`, shape-checked by `upgrade-gate.js`'s
-  `isValidUpdateMeta`) — **not** directly at the GitHub Release asset, which
+  (Upgrade, gated on the shared `upgrade_safe` and resolved per board through
+  its `builds[]` entries, shape-checked by `upgrade-gate.js`'s
+  `isValidUpdateMeta`/`resolveUpdateMetaApp`) — **not** directly at the
+  GitHub Release asset, which
   is cross-origin-blocked (no `Access-Control-Allow-Origin` on the
   release-asset redirect chain, verified live). See ADR-0006
   (`docs/adr/0006-web-flasher.md`) for the version-selector/mirror design,
@@ -130,13 +132,16 @@ all three in sync.
   preselected), run by `pages-check.yml`'s `check` job — see
   `docs/adr/0011-unified-esptool-js-flasher.md`.
 - `upgrade-gate.js` — DOM-free validation for the Upgrade path's
-  `update-meta.json` gate: `isValidUpdateMeta` checks both `upgrade_safe` and
-  that `app_asset`/`app_offset` have the exact shape `flash.js`'s Upgrade
-  flow expects, failing closed (Fresh install only) on anything else — a
-  missing field, a wrong offset, or an `app_asset` that doesn't match
-  `release.yml`'s naming convention (guards against path traversal via a
-  malformed/corrupted metadata file). Tested under plain `node` via
-  `upgrade-gate.test.mjs`, run by `pages-check.yml`'s `check` job — see
+  `update-meta.json` gate: `isValidUpdateMeta` checks the shared
+  `upgrade_safe` and top-level `app_asset`/`app_offset` shape, and
+  `resolveUpdateMetaApp` picks the SELECTED board's
+  `{board, app_asset, app_offset}` out of `builds[]` (falling back to the
+  legacy top-level unsuffixed T-Deck app for old releases). Both fail closed
+  (Fresh install only) on anything else — a missing field, a wrong offset, a
+  board/asset mismatch, or an asset name that doesn't match `release.yml`'s
+  naming convention (guards against path traversal via a malformed/corrupted
+  metadata file). Tested under plain `node` via `upgrade-gate.test.mjs`, run
+  by `pages-check.yml`'s `check` job — see
   `docs/adr/0009-two-path-flasher.md` D2.
 - `provisioner/codec.js` — pure-JS port of the USB-serial provisioning wire
   protocol (`protocol/src/provisioning.rs`): frame encode/decode, CRC-16/ARC,
