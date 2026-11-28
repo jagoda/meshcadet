@@ -3,7 +3,8 @@
 🌐 **[Project website](https://jagoda.github.io/meshcadet/)**
 
 A polished, deliberately-limited **MeshCore-interop firmware** for the
-**LilyGo T-Deck Plus**, written in Rust (esp-idf / std, ESP32-S3 / Xtensa).
+**LilyGo T-Deck Plus** and the **Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit**,
+written in Rust (esp-idf / std, ESP32-S3 / Xtensa).
 
 MeshCadet is a fully compliant [MeshCore](https://github.com/meshcore-dev/MeshCore)
 citizen on the air — it interoperates byte-exact with an existing MeshCore mesh —
@@ -98,6 +99,63 @@ posture is detailed in [`SECURITY.md`](SECURITY.md).
 See [`docs/adr/0001-charter.md`](docs/adr/0001-charter.md) for the complete
 behavioral contract.
 
+## Supported boards
+
+MeshCadet runs on two boards from one protocol and policy layer:
+
+| | LilyGo T-Deck Plus | Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit |
+|---|---|---|
+| Shape and frame | landscape handheld, 320×240 | portrait module, 240×320; Compose is the one landscape screen |
+| Text entry | physical QWERTY, plus trackball and touch | touch only, with an on-screen QWERTY |
+| Memory | 16 MB flash, 8 MB octal PSRAM | 16 MB flash, 2 MB quad PSRAM |
+| Transmit | SX1262 directly, 22 dBm at the antenna | SX1262 driven at 9 dBm into the KCT8103L FEM PA — 22 dBm at the antenna |
+| Build | default target (`cargo build`) | `--features board-heltec-v4` plus the quad-PSRAM sdkconfig overlay (`firmware/scripts/build-heltec-v4.sh`) |
+
+The two pin maps disagree about pins that would damage hardware if the
+images were mixed up (display SPI onto power-rail and FEM-control pins), so
+the images are **not interchangeable**: the build selects one board at
+compile time, and the web flasher makes you say which board you are flashing
+before it writes anything.
+
+The application is the same on both boards — the MeshCore wire protocol,
+allowlist provisioning over USB (host CLI or browser), the
+Contacts/Groups/messaging UI, room servers as a guest, pull-only telemetry,
+the PIN-gated admin menu, and the screen lock. What differs is how much of it
+has been **measured** on real hardware, which is what the caveats below
+record.
+
+### Heltec V4 R2 + TFT kit: what to expect
+
+- **No battery reporting.** The pack's ADC divider was never measured on
+  this board, so the Heltec build ships a stub that reports an unknown
+  battery status — no percentage, no charging state, no voltage — rather
+  than borrowing the T-Deck's 2:1 divider. One consequence: with no voltage
+  guard, a weak cell can brown out during a transmit.
+- **GPS is unverified here.** The shared GPS driver opens the kit's GNSS
+  UART pins on the same boot path as the T-Deck, and the portrait GPS-status
+  screen exists, but no fix has been measured on this board. Treat its
+  output as unproven until it is.
+- **No antenna-attached detection.** Nothing in the firmware can tell
+  whether an antenna is fitted, so fit one before the first transmit —
+  without it the PA dissipates the reflected power.
+- **Notifications are visual only.** The kit has no I2S speaker, so the
+  T-Deck's audible notifier has no counterpart on this board.
+- **Transmit is 22 dBm at the antenna, through the FEM.** The SX1262 is
+  driven at 9 dBm into the KCT8103L's PA path; there is no bypass on this
+  board, and driving the radio harder instead is exactly the overdrive the
+  board table refuses. It is not a higher-power radio.
+- **The firmware image is not published yet.**
+  `firmware/release-container/build.sh` still builds the T-Deck Plus only, so
+  current releases carry no Heltec image and the web flasher refuses that
+  selection instead of writing nothing. Build it from source with
+  `firmware/scripts/build-heltec-v4.sh` until that follow-up lands.
+- **Build it with the R2 overlay or it will refuse to start.** The repo
+  default `sdkconfig.defaults` is the T-Deck's 8 MB octal PSRAM
+  configuration, which on this quad-PSRAM part drives GPIO33-37 as an octal
+  bus (GPIO33 is the panel's MOSI). `build-heltec-v4.sh` applies
+  `sdkconfig.heltec-v4.defaults`; the firmware checks the initialised PSRAM
+  size at boot and refuses to run the UI on a mismatch.
+
 ## Room servers (read/post client only)
 
 MeshCadet can join a [MeshCore Room Server](https://github.com/meshcore-dev/MeshCore)
@@ -187,8 +245,8 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
   A lost or stolen device should be treated as having disclosed its keys;
   rotate channels/keys on the rest of the mesh if that happens. See
   [`SECURITY.md`](SECURITY.md) for the full threat model.
-- **Single-device project.** MeshCadet has been built and tested one T-Deck
-  Plus at a time; multi-device fleets are not a tested configuration.
+- **Single-device project.** MeshCadet has been built and tested one device
+  at a time; multi-device fleets are not a tested configuration.
 - **CI covers the host-native workspace, fmt/clippy, and a firmware build
   gate — hardware testing stays local.** `.github/workflows/ci.yml` runs
   `cargo test --workspace`, `cargo fmt --all -- --check`, and
@@ -205,8 +263,14 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
 
 ## Hardware prerequisites
 
+Either supported board (see [Supported boards](#supported-boards) for what
+works on each and the honest caveats):
+
 - A **[LilyGo T-Deck Plus](https://github.com/Xinyuan-LilyGO/T-Deck)**
   (ESP32-S3, SX1262 LoRa radio, touch display, physical keyboard, GPS module).
+- A **Heltec WiFi LoRa 32 V4 R2** (ESP32-S3, 2 MB quad PSRAM) with the
+  **TFT/touch expansion kit** fitted, and an antenna — the firmware cannot
+  check whether one is attached.
 - A USB-C cable capable of data transfer (not charge-only) — used both to
   flash the board and to run the host provisioning CLI.
 - At least one other MeshCore-speaking node (another MeshCadet, or a stock
@@ -219,7 +283,7 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
 |-------|------|-------------|
 | `protocol/` | MeshCore wire port (framing, crypto, codec); byte-exact v1.15, wire-compatible through v1.18.0 (released 2026-10-15); shared | stable, host-native |
 | `firmware-core/` | Decoupled, host-testable half of firmware logic (dispatcher, PIN-menu, notifications, GPS/battery/runtime-settings parsing+codecs) — no `esp-idf-*`/Slint dep; also a `path` dep of `firmware/` (see ADR-0005) | stable, host-native |
-| `firmware/` | T-Deck device app (radio, GPS, touch UI, storage, admin menu) | `esp` toolchain, `xtensa-esp32s3-espidf` |
+| `firmware/` | Device app for both board targets (radio, GPS, UI, storage, admin menu) | `esp` toolchain, `xtensa-esp32s3-espidf` |
 | `host/` | Admin CLI (`meshcadet`): USB provisioning, history export, PIN reset | stable, host-native |
 | `xtask/` | Host-side glyph-coverage verification harness | stable, host-native |
 | `ui_sim/` | Host-sim render rig for the Slint image-asset pipeline + shared motif library (see `ui_sim/README.md`) | stable, host-native |
@@ -245,7 +309,7 @@ cargo test --workspace
 `rust-toolchain.toml` at the repo root pins stable Rust automatically via
 `rustup`; no manual toolchain step is needed for this part.
 
-### 2. Firmware (flashing a T-Deck Plus)
+### 2. Firmware (flashing a device)
 
 The firmware crate cross-compiles for `xtensa-esp32s3-espidf` and needs the
 Espressif Rust toolchain plus a couple of small helper tools.
@@ -313,6 +377,24 @@ scripts before every build; run it by hand if a plain `cargo build`/`cargo run`
 leaves `firmware/target` growing. An absolute `CARGO_TARGET_DIR` avoids the
 problem only if it points outside `firmware/`.
 
+#### Heltec V4 R2 + TFT kit
+
+The Heltec is a separate board target behind the `board-heltec-v4` feature,
+plus a quad-PSRAM `sdkconfig` overlay (the repo default is the T-Deck's octal
+configuration). The script applies both, and stamps which PSRAM mode the image
+was compiled with into the boot log:
+
+```sh
+cd firmware
+. "$HOME/export-esp.sh"
+bash scripts/build-heltec-v4.sh          # build only
+bash scripts/build-heltec-v4.sh --flash  # build, flash, then monitor
+```
+
+What that build does and does not do yet — battery reporting, GPS, antenna
+detection, TX power — is recorded in
+[Supported boards](#supported-boards).
+
 ### 3. Provisioning a device (the admin CLI)
 
 The `host` crate provides `meshcadet`, a USB-serial CLI an admin uses to set
@@ -374,9 +456,9 @@ GPLv3 — see [`LICENSE`](LICENSE). Chosen because `firmware/` reaches into
 license Slint offers for that with no separate royalty/registration agreement.
 Upstream attribution (MeshCore, RadioLib): [`NOTICE`](NOTICE).
 
-MeshCore, MeshCadet, T-Deck, LILYGO, ESP32, Espressif, LoRa, and Semtech are
-trademarks of their respective owners; use here is nominative and implies no
-affiliation or endorsement.
+MeshCore, MeshCadet, T-Deck, LILYGO, Heltec, ESP32, Espressif, LoRa, and
+Semtech are trademarks of their respective owners; use here is nominative
+and implies no affiliation or endorsement.
 
 ## Contributing
 
