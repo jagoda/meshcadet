@@ -65,10 +65,20 @@ export MESHCADET_HELTEC_PROBE_PSRAM_MODE=quad
 
 if [ "${1:-}" = "--flash" ]; then
     echo "=== heltec-probe: build + flash + monitor (quad PSRAM overlay) ==="
+    cargo build --target "$TARGET" --features heltec-probe
+    # Image identity gate BEFORE anything is written to flash: the probe runs
+    # on the Heltec V4, so its image must carry "heltec-v4" rather than the
+    # base sdkconfig's "tdeck-plus" (see scripts/verify-board-image.sh).
+    bash "$SCRIPT_DIR/verify-board-image.sh" heltec-probe \
+        "target/$TARGET/debug/meshcadet-firmware"
     cargo run --target "$TARGET" --features heltec-probe
 elif [ $# -eq 0 ]; then
     echo "=== heltec-probe: build (quad PSRAM overlay) ==="
     cargo build --target "$TARGET" --features heltec-probe
+    # Image identity gate: `esp_app_desc.version` must be the slug of the board
+    # this probe identifies (see scripts/verify-board-image.sh).
+    bash "$SCRIPT_DIR/verify-board-image.sh" heltec-probe \
+        "target/$TARGET/debug/meshcadet-firmware"
     echo
     echo "Built: target/$TARGET/debug/meshcadet-firmware"
     echo "Flash + monitor with: bash scripts/build-heltec-probe.sh --flash"

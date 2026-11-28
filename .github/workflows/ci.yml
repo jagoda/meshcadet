@@ -637,8 +637,15 @@ jobs:
       # firmware/sdkconfig.defaults — see xtask/src/app_desc.rs for why a
       # value that cannot go stale beats a fresh one that can). Convert the
       # just-built debug ELF to an app image and fail unless the descriptor
-      # reads "tdeck-plus"; the header timing fields esptool writes here are
-      # irrelevant to the descriptor, which always starts at 0x20.
+      # reads the T-Deck's slug; the header timing fields esptool writes here
+      # are irrelevant to the descriptor, which always starts at 0x20.
+      #
+      # `--board tdeck-plus` (not `--expect tdeck-plus`) resolves the expected
+      # slug from xtask/src/board_slug.rs's BOARD_BUILDS matrix, so this step,
+      # the two Heltec steps below, and the per-board build scripts all share
+      # ONE board→slug table. `xtask verify-board-slugs` guards the sdkconfig
+      # overlays that produce those slugs (it runs in the guard battery step at
+      # the top of this job).
       - name: Verify app descriptor board slug (tdeck-plus)
         run: |
           set -euo pipefail
@@ -648,7 +655,28 @@ jobs:
           "$idf_python" -m esptool --chip esp32s3 elf2image \
             -o "$app_bin" firmware/target/xtensa-esp32s3-espidf/debug/meshcadet-firmware
           cargo run -p xtask --bin xtask -- verify-app-desc \
-            --bin "$app_bin" --expect tdeck-plus
+            --bin "$app_bin" --board tdeck-plus
+
+      # The Heltec V4 board build and the Heltec probe build are the other two
+      # images whose `esp_app_desc.version` decides what a flasher is allowed to
+      # write where (both boards are ESP32-S3 with the same USB VID/PID). They
+      # had no descriptor gate at all, which is how the first Heltec board image
+      # shipped booting `App version: tdeck-plus`: the overlay flipped the PSRAM
+      # mode but never restated the slug, and sdkconfig defaults inherit.
+      #
+      # These build the REAL per-board images (overlay applied) through the same
+      # scripts a developer flashes with, and those scripts run
+      # scripts/verify-board-image.sh (elf2image + `verify-app-desc --board`) as
+      # their last step — so CI and a local build are gated by one code path.
+      # MUST stay after the T-Deck descriptor step above: each of these links
+      # target/xtensa-esp32s3-espidf/debug/meshcadet-firmware, the same path,
+      # under a different sdkconfig (esp-idf-sys keys its build dir by sdkconfig
+      # content, so these are independent ESP-IDF builds — budget for it).
+      - name: Build + verify Heltec V4 board image slug (heltec-v4)
+        run: cd firmware && bash scripts/build-heltec-v4.sh
+
+      - name: Build + verify Heltec V4 probe image slug (heltec-v4)
+        run: cd firmware && bash scripts/build-heltec-probe.sh
 
       # Recomputes the actual RELEASE app-image size from a fresh build and
       # diffs it against the committed baseline

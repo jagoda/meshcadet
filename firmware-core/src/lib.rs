@@ -93,6 +93,7 @@ pub mod notification;
 pub mod perf;
 pub mod pin_menu;
 pub mod prov_diag;
+pub mod psram_seam;
 pub mod radio_wait;
 pub mod region_admin;
 pub mod region_scope;

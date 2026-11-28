@@ -61,6 +61,35 @@ export MESHCADET_RELEASE_VERSION="$VERSION"
 export SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH_ARG"
 export RUSTFLAGS="--remap-path-prefix=/build=. --remap-path-prefix=${CARGO_HOME}=/cargo-home ${RUSTFLAGS:-}"
 
+# ── Per-board image-identity preflight ────────────────────────────────────
+#
+# `esp_app_desc.version` is a STATIC per-board slug
+# (CONFIG_APP_PROJECT_VER_FROM_CONFIG in firmware/sdkconfig.defaults; see
+# xtask/src/app_desc.rs). Each board's slug lives in its sdkconfig overlay, and
+# overlays INHERIT: an overlay that forgets to restate
+# CONFIG_APP_PROJECT_VER keeps the base file's "tdeck-plus" without failing
+# anything — exactly how a Heltec board image shipped booting
+# `App version: tdeck-plus`. This container builds the T-Deck image and checks
+# its descriptor below; this preflight is the cheap host-only guard over the
+# WHOLE board matrix (tdeck-plus, heltec-v4, heltec-probe), so a release build
+# cannot be produced while any board's overlay would embed the wrong slug.
+#
+# Where each descriptor check runs:
+#   tdeck-plus    — HERE, on the image this container builds (below)
+#   heltec-v4     — CI's firmware job: `cd firmware && bash
+#                   scripts/build-heltec-v4.sh`, whose last step is
+#                   scripts/verify-board-image.sh
+#   heltec-probe  — CI's firmware job: same, via build-heltec-probe.sh
+# Heltec images are not built (or shipped) by this container: its artifacts are
+# the ADR-0008 T-Deck merged/app pair, and two more full ESP-IDF builds here
+# would only slow the release lane down for .bins nobody downloads. Their
+# overlays are still gated here; the images themselves are gated by CI and by
+# the build scripts a device image actually comes from.
+(
+  cd /build
+  cargo run --locked -p xtask --bin xtask -- verify-board-slugs
+)
+
 echo "=== cargo build --release (target pinned by firmware/.cargo/config.toml) ==="
 cargo build --release --locked
 
@@ -160,13 +189,16 @@ MERGED_BIN="/build/dist/meshcadet-${VERSION}-merged.bin"
 # in firmware/sdkconfig.defaults), not a git-describe-derived release version.
 # Refuse to publish an image whose descriptor does not carry the T-Deck slug:
 # both supported boards are ESP32-S3 with the same USB VID/PID, so this field
-# is the only pre-flash way to tell their images apart. Uses the host-native
-# xtask crate from /build (not firmware/, whose .cargo/config.toml would
-# force the Xtensa target onto this host binary).
+# is the only pre-flash way to tell their images apart. `--board tdeck-plus`
+# resolves the expected slug from xtask/src/board_slug.rs's BOARD_BUILDS matrix
+# (the table `verify-board-slugs` above checked) instead of a literal here, so
+# the two cannot drift. Uses the host-native xtask crate from /build (not
+# firmware/, whose .cargo/config.toml would force the Xtensa target onto this
+# host binary).
 (
   cd /build
   cargo run --locked -p xtask --bin xtask -- verify-app-desc \
-    --bin "$APP_BIN" --expect tdeck-plus
+    --bin "$APP_BIN" --board tdeck-plus
 )
 
 # Offsets are firmware/partitions.csv's fixed, documented layout (see that

@@ -663,8 +663,9 @@ fn main() {
         // describe, refreshed every incremental build by build.rs). Use THIS line
         // to confirm `cargo run` landed the latest build. The esp-idf
         // "App version" boot tag is NOT build identity: it is a static per-board
-        // slug from sdkconfig.defaults (`tdeck-plus`, or `heltec-v4` in the probe
-        // overlay), so it cannot tell two builds of the same board apart.
+        // slug from sdkconfig.defaults (`tdeck-plus`; each Heltec overlay restates
+        // it as `heltec-v4`), so it cannot tell two builds of the same board
+        // apart.
         log::info!("firmware build: {}", env!("MESHCADET_BUILD_VERSION"));
 
         // Heltec V4 build witness: the `board-heltec-v4` feature plus the
