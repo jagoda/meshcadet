@@ -6,9 +6,12 @@
 //! screens/message_view.rs` cannot itself be compiled on the host (the
 //! `firmware` crate cross-compiles for `xtensa-esp32s3-espidf` only), so
 //! this module copies `MessageViewScreenUi`'s markup VERBATIM in full —
-//! every bubble, the header, the Write button — because the deliverable is
+//! the header, the Write button — because the deliverable is
 //! a promotional screenshot of the REAL screen, not a narrow proof of one
-//! mechanism. Imports the REAL `theme.slint` / `motifs.slint` by relative
+//! mechanism. The bubbles themselves are not copied: this rig imports the
+//! shared `MessageBubble` component from
+//! `firmware/src/ui/message_bubble.slint`, the same file `message_view.rs`
+//! imports. Imports the REAL `theme.slint` / `motifs.slint` by relative
 //! path (not forked token values or re-derived components).
 //!
 //! Seeded with a tasteful, OSS-appropriate sample conversation (space
@@ -31,12 +34,13 @@ pub const HEIGHT: u32 = 240;
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
+    import { MessageBubble } from "../../firmware/src/ui/message_bubble.slint";
     import { CometOnNotify, RocketOnSend, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
     import { SignalMeter } from "../../firmware/src/ui/signal_meter.slint";
     import { BatteryIndicator } from "../../firmware/src/ui/battery_indicator.slint";
 
     // Verbatim copy of `message_view.rs`'s markup — see this file's module
-    // doc for why a copy (not an import) is used here.
+    // doc for why a copy (not a direct compile) is used here.
 
     struct MessageEntry {
         text:         string,
@@ -54,88 +58,11 @@ slint::slint! {
         mention_tier: int,
     }
 
-    component MessageBubble {
-        in property <string>  text;
-        in property <string>  from_name;
-        in property <string>  time_str;
-        in property <bool>    is_ours;
-        in property <int>     delivery_state;
-        in property <int>     mention_tier;
-
-        height: content.preferred-height;
-
-        content := HorizontalLayout {
-            alignment: is_ours ? end : start;
-            padding-left:  is_ours ? 48px : 8px;
-            padding-right: is_ours ? 8px  : 48px;
-
-            VerticalLayout {
-                spacing: 2px;
-
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 6px;
-
-                    Rectangle {
-                        background: mention_tier == 2
-                            ? #0d3a52
-                            : (is_ours ? Theme.nebula-violet : Theme.surface-raised);
-                        border-radius: 10px;
-                        border-width: mention_tier == 0 ? 0px : (mention_tier == 2 ? 2px : 1px);
-                        border-color: Theme.brand-signal;
-
-                        HorizontalLayout {
-                            padding-left: 20px;
-                            padding-right: 20px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-
-                            if from_name == "" : Text {
-                                text: text;
-                                font-size: Theme.size-body;
-                                color: Theme.text-primary;
-                                wrap: word-wrap;
-                            }
-                            if from_name != "" : HorizontalLayout {
-                                spacing: 4px;
-
-                                Text {
-                                    text: from_name + ":";
-                                    font-size: Theme.size-body;
-                                    font-weight: 700;
-                                    color: Theme.text-primary;
-                                }
-
-                                Text {
-                                    text: text;
-                                    font-size: Theme.size-body;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                    }
-
-                    if is_ours : Text {
-                        text: "✓";
-                        font-size: Theme.size-caption;
-                        color: delivery_state == 1 ? Theme.brand-signal : (
-                            delivery_state == 2 ? Theme.alert : Theme.text-secondary
-                        );
-                        animate color { duration: 150ms; easing: ease-out; }
-                    }
-                }
-
-                Text {
-                    text: time_str;
-                    font-size: Theme.size-caption;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: right;
-                }
-            }
-        }
-    }
+    // `MessageBubble` is the SAME shared component the real screen imports
+    // (`firmware/src/ui/message_bubble.slint`) — the extraction moved the
+    // bubble markup into the component layer instead of keeping a second
+    // copy here, so this rig and `message_view.rs` cannot drift apart on
+    // bubble structure.
 
     // See `message_view.rs`'s identical component for the edge-alignment
     // mission's rationale (highlight hugs the glyph, touch target unchanged).

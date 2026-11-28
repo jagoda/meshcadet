@@ -7,7 +7,7 @@
 //!   tab — see [`firmware_core::ui::contact_list::route_contact`].
 //! - **Groups** — a UNION of two data stores: provisioned `Channel`s and
 //!   role=`room` contacts, rendered as one list. The two kinds are visually
-//!   distinct (see `ContactRow`'s `is_room` styling below) but share
+//!   distinct (see `contact_row.slint`'s `is_room` styling) but share
 //!   identical unread-badge / new-message notification semantics —
 //!   [`ChannelItem::is_room`] is a rendering hint only, never a wire or
 //!   provisioning-API identifier.
@@ -32,126 +32,38 @@
 //! change and are already translucent, so the backdrop shows through both
 //! without further changes — this screen was only missing the shared
 //! full-window layer underneath.
+//!
+//! # Shared `ContactRow` component
+//!
+//! The row markup used to be declared inline in this file's `slint!{}` block.
+//! It now lives in `ui/contact_row.slint` as an exported component, because a
+//! second (PORTRAIT) device frame is being added and the two frames are
+//! TRANSPOSES rather than scales — see that file's module doc for the full
+//! argument. This screen still owns the composition (tab bar, header, list,
+//! debug overlay); it only instantiates `ContactRow` and picks its numbers.
+//! Every dimension the component needs defaults to the value hard-coded here
+//! before the extraction, so this screen renders byte-identically: the
+//! `ui_sim` golden-framebuffer gate passed with NO golden update, and
+//! `xtask`'s `verify-screen-markup-drift` guard still binds
+//! `ui_sim/src/contact_list_promo.rs`'s markup to this file's. The one
+//! number this screen overrides is `row-height` — it is now driven from this
+//! screen's own `row_height` property, which is also
+//! `scroll_selected_into_view()`'s stride, closing a hand-synced `54px`
+//! duplication that predates the extraction.
 
 slint::slint! {
     import { Theme } from "../theme.slint";
+    import { ContactRow } from "../contact_row.slint";
     import { Starfield, CometOnNotify, SpaceBackdrop } from "../motifs.slint";
     import { SignalMeter } from "../signal_meter.slint";
     import { BatteryIndicator } from "../battery_indicator.slint";
 
-    // A single row in the Contacts or Groups list.
-    component ContactRow {
-        in property <string>  name;
-        in property <string>  initial;
-        in property <string>  preview;
-        in property <string>  time_str;
-        in property <int>     unread;
-        in property <string>  unread_str;
-        in property <bool>    selected;
-        // Groups-tab visual-distinction flag: `true` for a room-server
-        // entry, `false` for a true channel (always `false` on the
-        // Contacts tab). Only tints the avatar circle — no new glyph, so
-        // no `gen_emoji_font.c` registration is needed (see this file's
-        // module doc).
-        in property <bool>    is_room: false;
-        callback clicked;
-
-        height: 54px;
-
-        // Rest-state fill is a subtle widened-palette wash —
-        // `nebula-violet-deep` at low
-        // alpha over the `bg-space` window backdrop, distinguishing rows
-        // from the surrounding chrome without touching the
-        // selected/hover states' existing, already-legible tokens.
-        Rectangle {
-            background: selected ? Theme.surface-raised : (touch_area.has-hover ? Theme.surface : Theme.nebula-violet-deep.with-alpha(0.12));
-            border-radius: 0px;
-
-            // Bottom separator
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 8px;
-
-                // Avatar circle (first letter of name). A room-server entry
-                // in the Groups tab fills with `Theme.nebula-violet` instead
-                // of the standard `Theme.select` — the "two entry types
-                // visually distinct in the list" requirement, done with an
-                // existing color token rather than a new font glyph.
-                Rectangle {
-                    width: 36px;
-                    height: 36px;
-                    border-radius: 18px;
-                    background: is_room ? Theme.nebula-violet : Theme.select;
-
-                    Text {
-                        text: initial;
-                        font-size: Theme.size-title;
-                        font-weight: 700;
-                        color: Theme.brand-signal-bright;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 2px;
-                    alignment: center;
-
-                    HorizontalLayout {
-                        Text {
-                            text: name;
-                            font-size: Theme.size-body-lg;
-                            font-weight: 600;
-                            color: Theme.text-primary;
-                            horizontal-stretch: 1.0;
-                        }
-                        Text {
-                            text: time_str;
-                            font-size: Theme.size-meta;
-                            color: Theme.text-secondary;
-                        }
-                    }
-                    HorizontalLayout {
-                        Text {
-                            text: preview;
-                            font-size: Theme.size-preview;
-                            color: Theme.text-secondary;
-                            horizontal-stretch: 1.0;
-                            overflow: elide;
-                        }
-                        if unread > 0 : Rectangle {
-                            width: 20px;
-                            height: 20px;
-                            border-radius: 10px;
-                            background: Theme.brand-signal;
-                            Text {
-                                text: unread_str;
-                                font-size: Theme.size-caption;
-                                font-weight: 700;
-                                color: Theme.text-primary;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-            }
-
-            touch_area := TouchArea {
-                clicked => { root.clicked(); }
-            }
-        }
-    }
+    // A single row in the Contacts or Groups list is `ContactRow` from
+    // `ui/contact_row.slint` — extracted so a portrait frame can compose the
+    // SAME row with different numbers instead of forking this markup. Every
+    // dimension it needs defaults to the value that used to be hard-coded
+    // here, so this screen still renders byte-identically (proven by the
+    // `ui_sim` golden-framebuffer gate with no golden update).
 
     // A header icon button (gear / back).  Mirrors the proven ContactRow
     // touch pattern: a forwarded `clicked` callback on a TouchArea that
@@ -195,7 +107,7 @@ slint::slint! {
 
     // A Groups-tab entry — either a true channel or a room server unioned
     // into the same list; `is_room` is the visual-distinction flag (see
-    // `ContactRow.is_room`'s doc above).
+    // `ContactRow.is_room`'s doc, in `ui/contact_row.slint`).
     struct ChannelEntry {
         name:    string,
         initial: string,
@@ -273,6 +185,14 @@ slint::slint! {
         // `UiRuntime::contact_list_selected`'s doc).
         in property <int> selected_index: -1;
 
+        // Row height, in one place. `ContactRow`'s own default is the same
+        // 54px, but a composition that changes it MUST also change
+        // `scroll_selected_into_view`'s stride, so the two are driven from
+        // this single screen-level value instead of being kept in sync by
+        // hand. Was a bare `54px` literal in both places before the
+        // `ContactRow` extraction.
+        in property <length> row_height: 54px;
+
         callback contact_selected(int);  // emits contact hash
         callback channel_selected(int);  // emits channel hash
         callback settings_pressed;       // settings / PIN-menu entry
@@ -280,16 +200,16 @@ slint::slint! {
         // Scroll `main_flick` so `selected_index`'s row is in view. Called
         // from Rust right after `set_selected_index` — same "Rust drives a
         // public function after a model/property update" pattern as
-        // `MessageViewScreenUi.scroll_to_bottom()`. `54px` mirrors
-        // `ContactRow.height` below (kept in sync by hand; the two can't share
-        // a named constant across Slint components here).
+        // `MessageViewScreenUi.scroll_to_bottom()`. The stride is
+        // `row_height` above, which is also what every `ContactRow` is given,
+        // so the two can never drift apart.
         public function scroll_selected_into_view() {
             if selected_index < 0 {
                 return;
             }
             main_flick.viewport-y = max(
                 min(0px, main_flick.height - main_flick.viewport-height),
-                -(selected_index * 54px),
+                -(selected_index * row_height),
             );
         }
 
@@ -508,6 +428,7 @@ slint::slint! {
                             unread:     c.unread;
                             unread_str: c.unread_str;
                             selected:   i == root.selected_index;
+                            row-height: root.row_height;
                             clicked => { root.contact_selected(c.hash); }
                         }
                     }
@@ -521,6 +442,7 @@ slint::slint! {
                             unread_str: ch.unread_str;
                             selected:   i == root.selected_index;
                             is_room:    ch.is_room;
+                            row-height: root.row_height;
                             clicked => { root.channel_selected(ch.hash); }
                         }
                     }

@@ -10,11 +10,15 @@
 //! `xtensa-esp32s3-espidf` only (see `lib.rs`'s module doc for the full
 //! explanation). Unlike this crate's other narrow, single-mechanism proof
 //! rigs (`compose_send.rs`, `gps_status_rows.rs`, …), this module copies
-//! `ContactListScreenUi`'s markup VERBATIM in full — every row, the tab
-//! bar, the header icon button, the header `SignalMeter` (ADR-0010), the
-//! full-window backdrop — because the
+//! `ContactListScreenUi`'s markup VERBATIM in full — the tab bar, the header
+//! icon button, the header `SignalMeter` (ADR-0010), the full-window backdrop
+//! — because the
 //! deliverable here is a promotional screenshot of the REAL screen, not a
-//! narrow proof of one previously-unproven mechanism. Imports the REAL
+//! narrow proof of one previously-unproven mechanism. The individual ROWS are
+//! not copied at all: this rig imports the shared `ContactRow` component from
+//! `firmware/src/ui/contact_row.slint`, which is the very file
+//! `contact_list.rs` imports — strictly stronger than a copy, since the two
+//! cannot disagree about row structure. Imports the REAL
 //! `theme.slint` / `motifs.slint` by relative path (not forked token values
 //! or re-derived components) — single source of truth, same technique
 //! every other `ui_sim` render module uses.
@@ -40,111 +44,21 @@ pub const HEIGHT: u32 = 240;
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
+    import { ContactRow } from "../../firmware/src/ui/contact_row.slint";
     import { Starfield, CometOnNotify, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
     import { SignalMeter } from "../../firmware/src/ui/signal_meter.slint";
     import { BatteryIndicator } from "../../firmware/src/ui/battery_indicator.slint";
 
     // Verbatim copy of `contact_list.rs`'s markup — see this file's module
-    // doc for why a copy (not an import) is used here.
+    // doc for why a copy (not a direct compile) is used here.
 
-    component ContactRow {
-        in property <string>  name;
-        in property <string>  initial;
-        in property <string>  preview;
-        in property <string>  time_str;
-        in property <int>     unread;
-        in property <string>  unread_str;
-        in property <bool>    selected;
-        // Mirrors `contact_list.rs`'s `ContactRow.is_room` — see this file's
-        // module doc for why a copy (not an import).
-        in property <bool>    is_room: false;
-        callback clicked;
-
-        height: 54px;
-
-        Rectangle {
-            background: selected ? Theme.surface-raised : (touch_area.has-hover ? Theme.surface : Theme.nebula-violet-deep.with-alpha(0.12));
-            border-radius: 0px;
-
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 8px;
-
-                Rectangle {
-                    width: 36px;
-                    height: 36px;
-                    border-radius: 18px;
-                    background: is_room ? Theme.nebula-violet : Theme.select;
-
-                    Text {
-                        text: initial;
-                        font-size: Theme.size-title;
-                        font-weight: 700;
-                        color: Theme.brand-signal-bright;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 2px;
-                    alignment: center;
-
-                    HorizontalLayout {
-                        Text {
-                            text: name;
-                            font-size: Theme.size-body-lg;
-                            font-weight: 600;
-                            color: Theme.text-primary;
-                            horizontal-stretch: 1.0;
-                        }
-                        Text {
-                            text: time_str;
-                            font-size: Theme.size-meta;
-                            color: Theme.text-secondary;
-                        }
-                    }
-                    HorizontalLayout {
-                        Text {
-                            text: preview;
-                            font-size: Theme.size-preview;
-                            color: Theme.text-secondary;
-                            horizontal-stretch: 1.0;
-                            overflow: elide;
-                        }
-                        if unread > 0 : Rectangle {
-                            width: 20px;
-                            height: 20px;
-                            border-radius: 10px;
-                            background: Theme.brand-signal;
-                            Text {
-                                text: unread_str;
-                                font-size: Theme.size-caption;
-                                font-weight: 700;
-                                color: Theme.text-primary;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-            }
-
-            touch_area := TouchArea {
-                clicked => { root.clicked(); }
-            }
-        }
-    }
+    // `ContactRow` is the SAME shared component the real screen imports
+    // (`firmware/src/ui/contact_row.slint`) — the extraction moved the row
+    // markup into the component layer instead of keeping a second copy
+    // here, so this rig and `contact_list.rs` cannot drift apart on row
+    // structure. The screen's own `slint!{}` block still holds everything
+    // else, which is what the drift guard compares; the import path above
+    // is the guard's documented firmware->rig rewrite.
 
     component HeaderIconButton {
         in property <string> icon;
@@ -218,25 +132,25 @@ slint::slint! {
         // Critical/Low/Medium/High. See `BatteryIndicator`'s embedding below.
         in property <int> battery_level: 0;
 
+        // Trackball row highlight, index into whichever list `show_contacts`
+        // currently selects. `-1` = no highlight.
         in property <int> selected_index: -1;
+
+        // Row height, in one place — mirrors `contact_list.rs`'s identical
+        // screen-level property (the stride below is driven from it).
+        in property <length> row_height: 54px;
 
         callback contact_selected(int);
         callback channel_selected(int);
         callback settings_pressed;
 
-        // Scroll `main_flick` so `selected_index`'s row is in view. Called
-        // from Rust right after `set_selected_index` — same "Rust drives a
-        // public function after a model/property update" pattern as
-        // `MessageViewScreenUi.scroll_to_bottom()`. `54px` mirrors
-        // `ContactRow.height` below (kept in sync by hand; the two can't share
-        // a named constant across Slint components here).
         public function scroll_selected_into_view() {
             if selected_index < 0 {
                 return;
             }
             main_flick.viewport-y = max(
                 min(0px, main_flick.height - main_flick.viewport-height),
-                -(selected_index * 54px),
+                -(selected_index * row_height),
             );
         }
 
@@ -384,6 +298,7 @@ slint::slint! {
                             unread:     c.unread;
                             unread_str: c.unread_str;
                             selected:   i == root.selected_index;
+                            row-height: root.row_height;
                             clicked => { root.contact_selected(c.hash); }
                         }
                     }
@@ -397,6 +312,7 @@ slint::slint! {
                             unread_str: ch.unread_str;
                             selected:   i == root.selected_index;
                             is_room:    ch.is_room;
+                            row-height: root.row_height;
                             clicked => { root.channel_selected(ch.hash); }
                         }
                     }

@@ -4,8 +4,9 @@
 //! checks over `firmware/`, a crate whose own `#[cfg(test)]` blocks are
 //! type-checked but never executed (`harness = false`):
 //!
-//! - **verify-glyphs** — every (codepoint, font-size) pair used in a screen's
-//!   Slint literal is registered and rasterised (see `xtask::check`'s doc).
+//! - **verify-glyphs** — every (codepoint, font-size) pair used in a screen's or
+//!   shared Slint component's literal is registered and rasterised (see
+//!   `xtask::check`'s doc).
 //! - **verify-ui-event-parity** — the room-post notification-surface contract
 //!   in `UiRuntime::handle_event` (see `xtask::ui_event_parity`'s doc).
 //! - **verify-font-table-counts** — each `gen_emoji_font.c` `#define N_*`
@@ -246,7 +247,7 @@ fn main() -> ExitCode {
 
     let glyph = xtask::check(&repo_root);
     if glyph.is_empty() {
-        println!("xtask verify-glyphs: OK — every (codepoint, size) used in firmware/src/ui/screens/*.rs is covered.");
+        println!("xtask verify-glyphs: OK — every (codepoint, size) used in firmware/src/ui/screens/*.rs and firmware/src/ui/*.slint is covered.");
     } else {
         ok = false;
         eprintln!(
