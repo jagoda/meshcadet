@@ -51,6 +51,11 @@ cd "$FIRMWARE_DIR"
 
 TARGET=xtensa-esp32s3-espidf
 
+# Self-heal the recursive `out/target` directory copies the esp-idf-sys
+# partitions.csv glob creates under the target dir before cargo starts.
+# Idempotent and a no-op on a clean target; see the script header.
+bash "$SCRIPT_DIR/prune-nested-targets.sh"
+
 # Applied by esp-idf-sys (later files win); the probe overlay only flips the
 # PSRAM bus mode to quad.
 export ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.heltec-probe.defaults"
