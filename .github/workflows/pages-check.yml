@@ -68,13 +68,36 @@ jobs:
         # independent of a browser/DOM, same pattern as validation.js below.
         run: node site/upgrade-gate.test.mjs
 
-      - name: flash-manifest.js picks the right Fresh-install flash address before a byte is written
-        # site/flash-manifest.js's resolveFreshInstallParts is the Fresh-
-        # install counterpart to upgrade-gate.js above: it decides which
-        # bytes get written to which flash address from manifest.json, and
-        # fails closed on anything malformed/unexpected — see
+      - name: flash-manifest.js picks the right board's build and flash address before a byte is written
+        # site/flash-manifest.js's resolveFreshInstall/resolveFreshInstallParts
+        # is the Fresh-install counterpart to upgrade-gate.js above: it decides
+        # WHICH BOARD's build and which bytes get written to which flash
+        # address from manifest.json, and fails closed on anything
+        # malformed/unexpected — including a manifest that carries no `board`
+        # field at all (never assumed to be the default board) — see
         # docs/adr/0011-unified-esptool-js-flasher.md.
         run: node site/flash-manifest.test.mjs
+
+      - name: esp-app-descriptor.js refuses a board-mismatched image before it is written
+        # site/esp-app-descriptor.js reads the `esp_app_desc_t.version` static
+        # board slug out of the downloaded image and compares it with the
+        # board the user selected on flash.html. Both supported devices are
+        # ESP32-S3 with the same USB VID/PID (303A:1001), so this descriptor is
+        # the only pre-flash channel that identifies the board — and a
+        # wrong-board write is a damage path, not just a boot failure. The test
+        # also asserts the constants still match xtask/src/app_desc.rs (the
+        # build/release-time half of the same guard).
+        run: node site/esp-app-descriptor.test.mjs
+
+      - name: partition-layout.js refuses an app image bigger than the factory partition
+        # The check whose absence let a 6.8 MB Heltec app be written into a
+        # 6 MiB `factory` partition (espflash compared against the chip's
+        # 16 MB flash instead; the bootloader then refused to boot). Reads the
+        # partition table out of a merged image, or the mirrored
+        # firmware/partitions.csv bounds for an app-only image, and refuses an
+        # oversized app loudly. The test also parses partitions.csv and asserts
+        # the site's mirrored constants still agree with it.
+        run: node site/partition-layout.test.mjs
 
       - name: flash-image-encoding.js's ui8ToBstr matches esptool-js's writeFlash data-type contract
         # site/flash-image-encoding.js converts each downloaded firmware
