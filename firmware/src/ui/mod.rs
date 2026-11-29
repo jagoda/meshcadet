@@ -1272,9 +1272,11 @@ pub struct UiRuntime<'d> {
     /// tick, seeded on the FIRST `step()` call rather than at construction —
     /// same rationale as `last_activity_ms`: `UiRuntime::new` runs before
     /// `main.rs`'s radio/provisioning bring-up. Used ONLY by the
-    /// `SPLASH_MAX_MS` defensive cap (a later fix moved the animation's own
+    /// `SPLASH_MAX_MS` defensive cap, and therefore only while the intro
+    /// animation has NOT started (a later fix moved the animation's own
     /// timing off this clock and onto `splash_animation_started_ms` — see
-    /// that field's doc — so this one no longer gates the animation itself).
+    /// that field's doc — and `splash_should_dismiss` now treats the cap as a
+    /// "never started" wedge guard rather than a second dismissal deadline).
     splash_started_ms: u64,
     /// `false` until the first `step()` call seeds `splash_started_ms`.
     splash_clock_started: bool,
@@ -1429,6 +1431,15 @@ impl<'d> UiRuntime<'d> {
     /// and this floor keeps the SAME 450 ms settled hold after the last ring
     /// finishes (1750 - 1300). Measured from the same animation clock as the
     /// landscape value.
+    ///
+    /// This is the deadline that actually dismisses the splash, always: once
+    /// the animation has started, `splash_should_dismiss` measures only this
+    /// floor, so the on-screen total is `boot-to-mark_app_ready + MIN` — on the
+    /// Heltec ~1.2 s + 1750 ms. `SPLASH_MAX_MS` below cannot cut into it (see
+    /// `splash_should_dismiss`'s doc for the regression that used to happen
+    /// here: the cap, measured from the splash's first tick, landed ~430 ms
+    /// before this floor on every Heltec boot and dismissed a mid-hold
+    /// animation).
     #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_MIN_MS: u64 = 1600;
     #[cfg(feature = "board-heltec-v4")]
@@ -1448,11 +1459,23 @@ impl<'d> UiRuntime<'d> {
     ///
     /// PORTRAIT (Heltec): 2500 ms, moved with the portrait floor above — a
     /// 750 ms cap-above-floor margin (the landscape pair's is 800 ms), still
-    /// the documented "~2-2.5 s max" envelope's ceiling. The cap can only
-    /// ever cut the settled hold short for a boot that marks the app ready
-    /// within 1200 ms (2500 - 1300); past that point it may also truncate the
-    /// ripple, exactly as the landscape pair's 2400 - 1150 = 1250 ms window
-    /// does.
+    /// the documented "~2-2.5 s max" envelope's ceiling.
+    ///
+    /// BUG FIX: this cap is a **wedge guard for "`AppReady` never arrived"**,
+    /// not a second dismissal deadline. It is measured from
+    /// `splash_started_ms` (the splash's first `step()` tick) while the floor
+    /// above is measured from the animation's own, later start; on the Heltec
+    /// the gap between them is the whole radio/GPS/history bring-up (~1.2 s),
+    /// so 2500 ms from the first tick landed ~430 ms *before* the portrait
+    /// floor and every boot dismissed mid-hold, logging
+    /// "splash SPLASH_MAX_MS (2500 ms) reached before the intro animation
+    /// settled (app_ready=true) — dismissing anyway". `splash_should_dismiss`
+    /// now consults this cap only while the animation has not started, so the
+    /// splash still clears on its own if `mark_app_ready()` never comes, and
+    /// can no longer truncate an animation that started late. Do NOT
+    /// "fix" a future version of that log by raising this constant: the total
+    /// splash time is `boot-to-ready + SPLASH_MIN_MS`, and raising the cap only
+    /// re-hides the same clock mismatch.
     #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_MAX_MS: u64 = 2400;
     #[cfg(feature = "board-heltec-v4")]
@@ -1962,9 +1985,12 @@ impl<'d> UiRuntime<'d> {
     ///   device; there is no radio/GPS bring-up to wait on.
     ///
     /// A missed or delayed call does not wedge the UI: `SPLASH_MAX_MS` in
-    /// `step()` dismisses the splash unconditionally past that cap, even if
-    /// the intro animation never got to start (and hence `run_splash_ripple`
-    /// never got called) at all.
+    /// `step()` dismisses the splash unconditionally past that cap when the
+    /// intro animation never got to start (and hence `run_splash_ripple`
+    /// never got called) at all. A call that arrives LATE (after that cap) is
+    /// not a wedge either — it starts the animation, and the dismissal then
+    /// waits for the animation's own `SPLASH_MIN_MS` floor, exactly as on a
+    /// fast boot.
     pub fn mark_app_ready(&mut self) {
         self.app_ready = true;
     }
@@ -2301,11 +2327,16 @@ impl<'d> UiRuntime<'d> {
             let animation_elapsed = self.splash_animation_started
                 .then(|| now_ms.saturating_sub(self.splash_animation_started_ms));
             if splash_should_dismiss(elapsed, animation_elapsed, Self::SPLASH_MIN_MS, Self::SPLASH_MAX_MS) {
-                let animation_settled = matches!(animation_elapsed, Some(ms) if ms >= Self::SPLASH_MIN_MS);
-                if !animation_settled {
+                // The settle branch needs no log line (dismissing a settled
+                // splash is the normal path). The cap branch does: with
+                // `splash_should_dismiss`'s exclusive branches it is reachable
+                // ONLY when the animation never started, i.e. `AppReady`
+                // never arrived — the one case where the static logo alone
+                // would otherwise wedge the UI. Say so loudly and once.
+                if animation_elapsed.is_none() {
                     log::warn!(
-                        "ui: splash SPLASH_MAX_MS ({} ms) reached before the intro animation \
-                         settled (app_ready={}) — dismissing anyway",
+                        "ui: splash SPLASH_MAX_MS ({} ms) reached with the intro animation \
+                         never started (app_ready={}) — dismissing the static logo anyway",
                         Self::SPLASH_MAX_MS,
                         self.app_ready,
                     );

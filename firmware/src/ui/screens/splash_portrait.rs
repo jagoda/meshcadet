@@ -118,6 +118,20 @@
 //! run_splash_ripple()` spins its dedicated render loop for
 //! `SPLASH_RIPPLE_TOTAL_MS`, which is 1300ms on this board.
 //!
+//! On this board the cap is a wedge guard, not the dismissal deadline. It is
+//! measured from the splash's first `step()` tick, while `mark_app_ready()`
+//! (and with it the ripple's own clock) only arrives after the radio/GPS/
+//! history bring-up, ~1.2s later. The 2500ms cap therefore expired ~430ms
+//! before this board's 1750ms floor used to be reached, so every boot
+//! dismissed mid-hold and logged `splash SPLASH_MAX_MS (2500 ms) reached
+//! before the intro animation settled` — the 450ms settled hold was never
+//! actually shown here. `splash_should_dismiss` now consults the cap only
+//! while the animation has not started, so dismissal is the 1750ms floor on
+//! the animation's own clock: roughly 1.2s of static logo plus the 1300ms
+//! ripple cycle plus the 450ms settled hold, ~2.95s in total. That is the
+//! honest cost of the design's settled hold on this board, not a raised
+//! timeout.
+//!
 //! # Legibility at 240px
 //!
 //! Measured on the committed render (`docs/renders/portrait-screens/splash.png`,

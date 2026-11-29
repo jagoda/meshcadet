@@ -1,8 +1,9 @@
 # Interrupt budget: how many CPU interrupt lines are left on each board
 
-**Status:** current as of the arm-once / UART1-ordering fix (branch
-`fix-isr-order`, base `heltec-v4` @ `ff3a8dc`). Re-measure on hardware with
-`esp_intr_dump()` if a driver is added.
+**Status:** current as of the buzzer LEDC fade-free duty-write fix and the
+arm-once / UART1-ordering fix (branch `fix-buzzer-ledc`, base `heltec-v4` @
+`4d23cc5`). Re-measure on hardware with `esp_intr_dump()` if a driver is
+added.
 
 This note exists because the budget is **full, not merely tight**, and the
 first symptom of exceeding it is a boot that dies in an unrelated driver. It
@@ -115,11 +116,19 @@ Two things follow, and both are in the code now:
    used `esp-idf-hal`'s `LedcDriver`, whose `new` unconditionally calls
    `ledc_fade_func_install(0)`: a `LOWMED` line for a fade engine this firmware
    never uses. `ui/heltec_buzzer.rs` now configures the channel through
-   `ledc_channel_config`/`ledc_set_duty_and_update`/`ledc_set_freq` directly
-   (`LEDC_INTR_DISABLE`), which is what makes the fixed order fit at all:
-   without it, deferring the arm merely moves the failure from UART1 to the
-   DIO1 interrupt (pinned by
+   `ledc_timer_config`/`ledc_channel_config` (`LEDC_INTR_DISABLE`) and writes
+   duty with the fade-free `ledc_set_duty` + `ledc_update_duty` pair, which is
+   what makes the fixed order fit at all: without it, deferring the arm merely
+   moves the failure from UART1 to the DIO1 interrupt (pinned by
    `lazy_arming_alone_is_not_enough_on_the_heltec_the_ledc_line_must_go`).
+   Note that `ledc_set_duty_and_update` — the thread-safe duty write, and the
+   one a straightforward port of `LedcDriver::set_duty` reaches for — is **not**
+   fade-free: it validates through `ledc_fade_channel_init_check` and returns
+   `ESP_FAIL` with `Fade service not installed` on every call when the service
+   is absent. Since the service is deliberately never installed here, the duty
+   write must be the plain `ledc_set_duty` + `ledc_update_duty` pair; a
+   `ledc_set_duty_and_update` call would fail at runtime without changing the
+   line count either way.
 
 Consequence worth stating plainly: on the Heltec the DIO1 interrupt now runs
 at **level 3** (intno 23) and the GNSS UART at level 2 — the only lines left.

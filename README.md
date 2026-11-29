@@ -284,6 +284,33 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
   [`CONTRIBUTING.md`](CONTRIBUTING.md#continuous-integration) for the full
   breakdown and known gaps.
 
+### Interrupt budget: 11/11 lines on core 0, zero spare (both boards)
+
+Both supported boards have **all eleven** of core 0's level-1–3 CPU interrupt
+lines (`ESP_INTR_FLAG_LOWMED`, priorities 1, 2 and 3) allocated. A new
+peripheral driver that installs an interrupt on that core therefore does not
+make the budget tight — it fails, and it fails in whichever driver asks last.
+The allocations are order-sensitive, so the symptom lands in an unrelated
+subsystem: when the radio's DIO1 GPIO ISR was moved ahead of GNSS bring-up,
+UART1 asked twelfth and boot died with
+`E intr_alloc: No free interrupt inputs for UART1 interrupt (flags 0xE)`,
+`uart_driver_install` returning `ESP_ERR_NOT_FOUND`, and the fatal
+`error in run(): ESP_ERR_NOT_FOUND`. That is why DIO1 is armed **lazily, on
+its first blocking wait**, rather than in `Radio::init`: UART1 has to get its
+line first.
+
+If a feature needs an interrupt on core 0, free one before adding it — the
+per-board ledgers in [`docs/interrupt-budget.md`](docs/interrupt-budget.md)
+name what holds each line, which allocation is marginal, and what to share.
+Core 1 is where the room is (2 of its 12 lines used on the Heltec, 3 on the
+T-Deck), at the cost of changing which core a consumer's ISR runs on. The
+budget is machine-checked in `firmware-core/src/interrupt_budget.rs`: add the
+consumer to the ledger there and `cargo test -p firmware-core --locked` fails
+if the plan stops fitting. The kit's piezo buzzer is the counter-example worth
+copying: LEDC PWM with `LEDC_INTR_DISABLE` and no fade service, so it takes no
+CPU interrupt line at all (the T-Deck's I2S speaker holds one for its DMA
+channel).
+
 ## Hardware prerequisites
 
 Either supported board (see [Supported boards](#supported-boards) for what

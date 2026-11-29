@@ -28,15 +28,40 @@
 /// Dismiss once EITHER:
 /// - `animation_elapsed_ms` is `Some(ms)` with `ms >= min_ms` (normal path:
 ///   the one-shot splash animation has started AND had time to finish), OR
-/// - `elapsed_ms >= max_ms`, unconditionally (defensive cap — covers both
-///   "animation never started" and "started too late to have settled yet").
+/// - the animation has NOT started and `elapsed_ms >= max_ms` (defensive cap).
+///
+/// The two branches are **exclusive, not additive**: once the animation has
+/// started, only its own clock decides. `max_ms` is a wedge guard for "boot
+/// never reached `mark_app_ready()` at all", not a second, earlier settle
+/// deadline. It used to be an unconditional second chance to dismiss, which
+/// made the cap, not the animation, the normal dismissal path on any board
+/// whose bring-up reached `mark_app_ready()` later than `max_ms - min_ms`
+/// after the splash's first tick — on the Heltec V4 (portrait: `min_ms`
+/// 1750, `max_ms` 2500, i.e. a 750 ms window) bring-up takes ~1.2 s, so the
+/// cap always landed ~430 ms *before* the 1750 ms floor and every boot
+/// dismissed mid-hold with
+/// `splash SPLASH_MAX_MS reached before the intro animation settled`. The
+/// animation's clock is monotonic and its floor is always reached, so the
+/// exclusive form still cannot wedge the UI; it only stops the cap from
+/// truncating an animation that legitimately started late.
+///
+/// Consequence worth knowing when reading boot timings: a boot that marks the
+/// app ready at `t_ready` ms keeps the splash for `t_ready + min_ms` (bounded,
+/// because `t_ready` is bounded by whenever the caller gives up on boot), and
+/// only a boot that never marks ready is bounded by `max_ms`.
 pub fn splash_should_dismiss(
     elapsed_ms: u64,
     animation_elapsed_ms: Option<u64>,
     min_ms: u64,
     max_ms: u64,
 ) -> bool {
-    matches!(animation_elapsed_ms, Some(ms) if ms >= min_ms) || elapsed_ms >= max_ms
+    match animation_elapsed_ms {
+        // Started: the animation's own clock is the settle deadline, and it
+        // always reaches it. `elapsed_ms`/`max_ms` are not consulted.
+        Some(ms) => ms >= min_ms,
+        // Never started: the only way out is the defensive cap.
+        None => elapsed_ms >= max_ms,
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +142,75 @@ mod tests {
     fn max_cap_dismisses_even_when_animation_never_started() {
         assert!(splash_should_dismiss(MAX_MS, None, MIN_MS, MAX_MS));
         assert!(splash_should_dismiss(MAX_MS + 1000, None, MIN_MS, MAX_MS));
+    }
+
+    // The Heltec V4 field regression this branch fixes. The cap is measured
+    // from the splash's first `step()` tick; `mark_app_ready()` (and with it
+    // the animation's own clock) arrives only after the radio/GPS/history
+    // bring-up, ~1.2 s later. The 2500 ms cap therefore landed before the
+    // portrait floor of 1750 ms had elapsed on the animation's clock, and
+    // every boot dismissed by cap while logging
+    // "SPLASH_MAX_MS (2500 ms) reached before the intro animation settled".
+    // The cap must NOT preempt a started animation.
+    #[test]
+    fn the_cap_never_preempts_a_started_animation() {
+        assert!(!splash_should_dismiss(MAX_MS, Some(0), MIN_MS, MAX_MS));
+        assert!(!splash_should_dismiss(
+            MAX_MS,
+            Some(MIN_MS - 1),
+            MIN_MS,
+            MAX_MS
+        ));
+        assert!(!splash_should_dismiss(
+            MAX_MS + 10_000,
+            Some(MIN_MS - 1),
+            MIN_MS,
+            MAX_MS
+        ));
+        // ... and the very next millisecond of the animation's own clock
+        // dismisses, so the exclusive form is not a hidden extension.
+        assert!(splash_should_dismiss(
+            MAX_MS + 10_000,
+            Some(MIN_MS),
+            MIN_MS,
+            MAX_MS
+        ));
+    }
+
+    #[test]
+    fn a_late_app_ready_still_gets_the_portrait_settled_hold() {
+        // Numbers from the Heltec boot log that opened this bug: the ripple's
+        // dedicated render loop reported `done (1318 ms elapsed)` and the gate
+        // then logged the cap firing. Model it as ~1.2 s to `mark_app_ready()`
+        // plus one full 1300 ms ripple cycle on the animation's own clock.
+        const APP_READY_MS: u64 = 1200;
+        const RIPPLE_TOTAL_MS: u64 = 1300;
+        // The gate's first post-ripple tick: the boot clock has reached the
+        // cap, the animation clock has finished its first cycle but not the
+        // settled hold. Must NOT dismiss (this is the logged bug).
+        assert!(!splash_should_dismiss(
+            APP_READY_MS + RIPPLE_TOTAL_MS,
+            Some(RIPPLE_TOTAL_MS),
+            PORTRAIT_MIN_MS,
+            PORTRAIT_MAX_MS
+        ));
+        // 450 ms later the animation's own floor is reached and the splash
+        // dismisses as *settled*, past the cap and (correctly) regardless of
+        // it.
+        assert!(splash_should_dismiss(
+            APP_READY_MS + PORTRAIT_MIN_MS,
+            Some(PORTRAIT_MIN_MS),
+            PORTRAIT_MIN_MS,
+            PORTRAIT_MAX_MS
+        ));
+        // Same boot if `mark_app_ready()` never arrives: the cap still clears
+        // the static logo on its own.
+        assert!(splash_should_dismiss(
+            PORTRAIT_MAX_MS,
+            None,
+            PORTRAIT_MIN_MS,
+            PORTRAIT_MAX_MS
+        ));
     }
 
     // Pins the coordination constraint between the two thresholds
