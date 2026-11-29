@@ -80,6 +80,10 @@
 //! exit path drops the duty to zero: the terminal `Player` step, an explicit
 //! `silence()`, and this type's `Drop` — a tone that was started is never
 //! left energised by an early return or a panic unwinding through the UI task.
+//! A *failed* LEDC write parks the channel harder than that (output disabled,
+//! idle level LOW) before the error is returned, and the same parking runs on
+//! the drop of a sink whose construction failed — the pin is idle low on every
+//! path, not just the graceful ones.
 
 use core::marker::PhantomData;
 
@@ -90,7 +94,7 @@ use esp_idf_hal::ledc::{
 };
 use esp_idf_hal::sys::{
     ledc_channel_config, ledc_channel_config_t, ledc_channel_t, ledc_intr_type_t_LEDC_INTR_DISABLE,
-    ledc_set_duty_and_update, ledc_set_freq, ledc_stop, ledc_timer_t, EspError,
+    ledc_set_duty, ledc_set_freq, ledc_stop, ledc_timer_t, ledc_update_duty, EspError,
 };
 use esp_idf_hal::units::FromValueType;
 use firmware_core::notification::ToneBurst;
@@ -124,13 +128,37 @@ pub struct PiezoBuzzer<'d> {
 /// `lazy_arming_alone_is_not_enough_on_the_heltec_the_ledc_line_must_go`
 /// pins that the DIO1 interrupt cannot be allocated while this line is held.
 ///
-/// Dropping `LedcDriver` in favour of the four raw calls below is therefore
-/// not a style preference — it is what leaves room for **both** UART1 and the
-/// radio's DIO1 interrupt on this board. Nothing here needs the fade engine:
-/// `LedcDriver::new`'s other effects are reproduced 1:1 (a
-/// `ledc_timer_config` via `LedcTimerDriver`, then `ledc_channel_config` with
-/// `LEDC_INTR_DISABLE`, duty 0, hpoint 0; `set_duty` becomes
-/// `ledc_set_duty_and_update`, the thread-safe duty write the HAL uses).
+/// Dropping `LedcDriver` in favour of the raw calls below is therefore not a
+/// style preference — it is what leaves room for **both** UART1 and the
+/// radio's DIO1 interrupt on this board.
+///
+/// # The fade service is not merely unused here — it is never installed
+///
+/// Because `ledc_fade_func_install` is what the interrupt line buys, this
+/// module deliberately never installs it. That makes the whole fade-service
+/// API surface unusable, including the one call that *looks* like a plain
+/// duty write: `ledc_set_duty_and_update` validates its target through
+/// `ledc_fade_channel_init_check`, which fails with
+/// `ledc: Fade service not installed, call ledc_fade_func_install` and
+/// `ESP_FAIL` on every call when the service is absent (ESP-IDF v5.2.2
+/// `components/driver/ledc/ledc.c`). Using it here — as this module first
+/// did, copying `LedcDriver::set_duty` — made `PiezoBuzzer::new` fail its
+/// initial-silence write and the whole sink stay unconstructed, i.e. a
+/// silent buzzer on a board with zero spare interrupt lines.
+///
+/// So the duty write is the plain, fade-free pair:
+/// `ledc_set_duty` (stage the duty, leaving hpoint unchanged at the 0
+/// `ledc_channel_config` wrote) followed by `ledc_update_duty` (latch it).
+/// Neither consults the fade service. The pair is documented as *not*
+/// thread-safe by IDF, and is used here only because this channel is owned
+/// exclusively by this struct, which the UI task alone drives: no second
+/// task and no ISR touches it (`LEDC_INTR_DISABLE`). The thread-safe variant
+/// is `ledc_set_duty_and_update`, and it is exactly the one that needs the
+/// fade service this build cannot afford.
+///
+/// Everything else `LedcDriver` did is reproduced 1:1: a `ledc_timer_config`
+/// via `LedcTimerDriver`, then `ledc_channel_config` with `LEDC_INTR_DISABLE`,
+/// duty 0, hpoint 0.
 struct PiezoPwm<'d> {
     channel: ledc_channel_t,
     timer: ledc_timer_t,
@@ -188,21 +216,49 @@ impl<'d> PiezoPwm<'d> {
         })
     }
 
-    /// Duty write, clamped to the configured resolution: the same
-    /// `duty.min(max_duty)` + `ledc_set_duty_and_update(mode, channel, duty,
-    /// hpoint)` pair `LedcDriver::set_duty` performs.
+    /// Duty write, clamped to the configured resolution: the plain
+    /// `ledc_set_duty` + `ledc_update_duty` pair, in place of
+    /// `LedcDriver::set_duty`'s fade-service
+    /// `ledc_set_duty_and_update` (see the type doc for why that call is
+    /// unusable on this board).
+    ///
+    /// A failure parks the channel at its idle (LOW) level before returning,
+    /// so no caller can leave a half-applied write driving the pin: the two
+    /// calls are separate, and a write that stages a duty and then fails to
+    /// latch it must not be left to whatever the register happens to hold.
     fn set_duty(&mut self, duty: u32) -> Result<(), EspError> {
-        // SAFETY: plain IDF driver call on this struct's own channel, which
-        // `new` configured; the thread-safe variant, so no separate
-        // `ledc_update_duty` is needed.
-        unsafe {
-            EspError::convert(ledc_set_duty_and_update(
+        // SAFETY: plain IDF driver calls on this struct's own channel, which
+        // `new` configured; single-task use only (see the type doc), so the
+        // non-thread-safe pair is what this channel needs.
+        let result = unsafe {
+            EspError::convert(ledc_set_duty(
                 LowSpeed::SPEED_MODE,
                 self.channel,
                 duty.min(Self::MAX_DUTY),
-                0,
             ))
+            .and_then(|()| {
+                EspError::convert(ledc_update_duty(LowSpeed::SPEED_MODE, self.channel))
+            })
+        };
+        if result.is_err() {
+            self.park_idle_low();
         }
+        result
+    }
+
+    /// Disable the channel's output and drive the pin to its idle (LOW) level
+    /// — what `LedcDriver::drop` does, and the terminal state of every failure
+    /// path in this module.
+    ///
+    /// Idempotent, and safe to call on a channel whose duty writes are
+    /// failing: it is the driver call that needs no staged duty, so it is the
+    /// one that can still put the pin in a known state (idle low, output
+    /// disabled) when `ledc_set_duty`/`ledc_update_duty` cannot. A later
+    /// `set_duty` re-enables the output via `ledc_update_duty`, so parking is
+    /// not a one-way state.
+    fn park_idle_low(&mut self) {
+        // SAFETY: plain IDF driver call on this struct's own channel.
+        let _ = unsafe { EspError::convert(ledc_stop(LowSpeed::SPEED_MODE, self.channel, 0)) };
     }
 
     /// Retune the channel's timer.
@@ -215,10 +271,11 @@ impl<'d> PiezoPwm<'d> {
 impl Drop for PiezoPwm<'_> {
     /// What `LedcDriver::drop` does: disable the channel's output and drive
     /// the pin to its idle (LOW) level. `PiezoBuzzer::drop` has already taken
-    /// the duty to zero, so the unenergised invariant holds on every path.
+    /// the duty to zero, so the unenergised invariant holds on every path —
+    /// including a `PiezoBuzzer::new` that fails after the channel was bound,
+    /// where this runs on the way out and leaves the pin idle low.
     fn drop(&mut self) {
-        // SAFETY: plain IDF driver call on this struct's own channel.
-        let _ = unsafe { EspError::convert(ledc_stop(LowSpeed::SPEED_MODE, self.channel, 0)) };
+        self.park_idle_low();
     }
 }
 
@@ -244,6 +301,19 @@ impl<'d> PiezoBuzzer<'d> {
     /// `ledc.timer0`) — see this module's doc for why those two are free on
     /// this board. The timer's period and resolution belong to this sink, so
     /// it configures them itself rather than trusting the call site.
+    ///
+    /// # All-or-nothing, and silent on every failure path
+    ///
+    /// There is no partially-initialised sink: the timer is configured first
+    /// (nothing is bound to the pin yet, so a failure there leaves the pin
+    /// untouched), then the channel is bound *and* proven at 0 % duty inside
+    /// this call. If either the bind or the initial-silence write fails, the
+    /// `Err` return drops the half-built `PiezoPwm`, whose `Drop` parks the
+    /// channel — output disabled, idle level 0 — and `PiezoPwm::set_duty`
+    /// parks it directly on a failed write too. So the pin ends **idle low**
+    /// on every failure path, never driven at whatever duty register a failed
+    /// sequence left behind. The caller (`UiRuntime::new`) logs the returned
+    /// error and runs the UI visual-only; nothing retries and nothing sounds.
     pub fn new<C, T>(channel: C, timer: T, pin: impl OutputPin + 'd) -> anyhow::Result<Self>
     where
         C: LedcChannel<SpeedMode = LowSpeed> + 'd,
@@ -253,6 +323,8 @@ impl<'d> PiezoBuzzer<'d> {
             .map_err(|e| anyhow::anyhow!("buzzer LEDC init failed: {:?}", e))?;
         // The channel is configured at duty 0 by `PiezoPwm::new`, but state
         // it: "constructed silent" is the invariant every later path keeps.
+        // A failure here parks the channel in `set_duty` itself, so the
+        // `?` cannot return a sink whose pin is driving.
         pwm.set_duty(0)
             .map_err(|e| anyhow::anyhow!("buzzer LEDC initial silence failed: {:?}", e))?;
         log::info!(
@@ -307,12 +379,12 @@ impl<'d> PiezoBuzzer<'d> {
             }
         };
         if let Err(e) = result {
-            // A failed write leaves the pin wherever the last successful call
-            // put it, so fail *silent*: the sequence is abandoned rather than
-            // retried, and the log names the tone that was dropped.
+            // The failed write has already parked the channel at its idle
+            // (LOW) level with its output disabled (see `PiezoPwm::set_duty`),
+            // so fail *silent*: the sequence is abandoned rather than retried,
+            // and the log names the tone that was dropped.
             log::warn!("buzzer LEDC write failed ({out:?}): {:?}", e);
             self.player.silence();
-            let _ = self.set_duty(0);
         }
     }
 
