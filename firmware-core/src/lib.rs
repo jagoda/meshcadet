@@ -54,6 +54,7 @@
 //! | [`ui::flush_window`] | `firmware/src/ui/display.rs` (the `Display::set_pixels` SPI write + a `debug_assert!` that names, but does not enforce, the in-frame window invariant) |
 //! | [`ui::theme`]     | *(none — this module is already 100% pure)*                    |
 //! | [`gps`]           | `gps::GpsDriver` (UART1, baud probing, NVS baud cache)          |
+//! | [`gnss_power`]   | `firmware::gnss_power` (the three control-line `PinDriver`s + the `FreeRtos` settle waits; the level/order/init decisions are all here) |
 //! | [`inbound_dm`]    | *(none — this module is already 100% pure)*                    |
 //! | [`inbound_replay`] | `firmware/src/main.rs`'s `handle_dm` gate + `inbound_replay_store.rs` (a small dedicated per-contact NVS store) |
 //! | [`battery`]       | `battery::BatteryDriver` (ADC1 sampling)                        |
@@ -82,6 +83,7 @@ pub mod board;
 pub mod board_diag;
 pub mod config_store;
 pub mod dispatcher;
+pub mod gnss_power;
 pub mod gps;
 /// `heltec-probe` hardware-identify build: output formatting + verdicts.
 #[cfg(feature = "heltec-probe")]

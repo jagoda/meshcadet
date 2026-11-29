@@ -137,6 +137,7 @@ mod battery;
 // this file is named by `Role`, never by number — see that module's doc.
 mod board_pins;
 mod dispatcher;
+mod gnss_power;
 mod gps;
 mod gps_baud_store;
 // Persisted self-advert anti-replay timestamp — production builds only
@@ -1861,6 +1862,29 @@ fn run() -> anyhow::Result<()> {
         log::info!("radio: continuous RX armed (SetRx 0xFFFFFF) — listening for frames");
     }
 
+    // 5.9. GNSS module power/reset bring-up — BEFORE the UART is opened.
+    //
+    // Ordering is the contract (`firmware_core::gnss_power::bring_up_plan`):
+    // reset held → enable asserted → settle → standby released (awake) → reset
+    // pulse → settle. Only after that is UART1 constructed, so no command and
+    // no parse can precede a powered, out-of-reset, awake module.
+    //
+    // Heltec V4: drives `Role::GnssEn` (34), `Role::GnssRst` (42) and
+    // `Role::GnssStandby` (40) with the active levels sourced in
+    // `firmware_core::board::GnssPowerLines`. Without this the module's power
+    // gate is never asserted, the receiver never runs, the UART sees silence
+    // forever and the GPS screen shows "never" — the field symptom this
+    // closes.
+    //
+    // T-Deck Plus: `firmware_core::board::gnss_power(TDeckPlus)` is
+    // `GnssPower::AlwaysPowered`, the plan is empty and `bring_up` constructs
+    // no `PinDriver` at all — that board gains no GPIO write, by construction
+    // rather than by care. Same for a board whose control-line polarity is not
+    // sourced (`GnssPower::Unsourced`, fail closed, loud log).
+    let gnss_power = crate::gnss_power::GnssPowerControl::bring_up(
+        firmware_core::board::gnss_power(board_pins::BOARD),
+    )?;
+
     // 6. Initialise GPS UART1 (`Role::GnssTx` / `Role::GnssRx`; baud
     //    auto-probed — see below).
     //
@@ -1883,7 +1907,10 @@ fn run() -> anyhow::Result<()> {
     // detected rate is the L76K's, or the u-blox `$PUBX,40` sequence
     // otherwise — see `gps::L76K_INIT_COMMANDS`'s doc for why an init
     // sequence is required at all (this fixed a real-world "receiver emits
-    // zero NMEA sentences" defect).
+    // zero NMEA sentences" defect). The Heltec V4 differs on purpose: it
+    // listens first and only escalates through those families while the
+    // receiver is silent, so a module that already emits GGA/RMC is never
+    // sent a family-specific command — see `gps::heltec_identify_and_init`.
     let uart_config = UartConfig::new().baudrate(gps::GPS_BAUD.Hz());
     let gps_uart = UartDriver::new(
         peripherals.uart1,
@@ -1898,10 +1925,18 @@ fn run() -> anyhow::Result<()> {
     // ACTIVE window (meshcadet-power-optimization Phase 7 — `pm.rs`'s
     // module doc; constraint P1, the UART baud divisor is APB-derived).
     let gps_apb_lock = pm::ApbFreqMaxLock::create(b"gps_apb\0")?;
-    let mut gps = GpsDriver::new(gps_uart, now0, nvs_partition.clone(), gps_apb_lock);
+    let mut gps = GpsDriver::new(
+        gps_uart,
+        now0,
+        nvs_partition.clone(),
+        gps_apb_lock,
+        gnss_power,
+    );
     log::info!(
-        "GPS UART1 initialised — GPIO43 TX / GPIO44 RX / baud auto-detected (cached in NVS; \
+        "GPS UART1 initialised — GPIO{} TX / GPIO{} RX / baud auto-detected (cached in NVS; \
          see \"GPS: baud\" log lines above) (active window: {}s every {}s duty cycle)",
+        board_pins::gpio(Role::GnssTx),
+        board_pins::gpio(Role::GnssRx),
         gps::GPS_ACTIVE_WINDOW_MS / 1000,
         (gps::GPS_ACTIVE_WINDOW_MS + gps::GPS_QUIET_INTERVAL_MS) / 1000,
     );

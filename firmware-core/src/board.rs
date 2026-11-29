@@ -1768,6 +1768,192 @@ pub const fn radio_dbm_for_antenna(
     checked_radio_dbm(radio_dbm, kind, resolved)
 }
 
+// ── GNSS module power control ────────────────────────────────────────────────
+
+/// The electrical sense of a board-controlled digital line: which level
+/// *asserts* it.
+///
+/// This type exists so polarity is a **named board fact** rather than being
+/// folded into a claim row's `Kind::Output`, where it is invisible. A `Kind`
+/// records that a pin is driven; it cannot say what a level *means*, and
+/// driving an unknown-polarity rail is exactly how a GNSS module ends up left
+/// powered with its reset asserted — or never powered at all — for a whole
+/// boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActiveLevel {
+    /// Asserted by driving the line LOW (e.g. a P-channel MOSFET gate).
+    Low,
+    /// Asserted by driving the line HIGH.
+    High,
+}
+
+impl ActiveLevel {
+    /// The level `PinDriver::set_level` takes (`true` = HIGH) that ASSERTS the
+    /// line.
+    pub const fn asserted(self) -> bool {
+        matches!(self, Self::High)
+    }
+
+    /// The level that DE-ASSERTS the line.
+    pub const fn deasserted(self) -> bool {
+        !self.asserted()
+    }
+
+    /// Stable spelling for boot/diagnostic logs (`active-low`/`active-high`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "active-low",
+            Self::High => "active-high",
+        }
+    }
+}
+
+/// The GNSS module control lines a board wires, with each line's **sourced**
+/// active level.
+///
+/// Every field's level is the level that ASSERTS the line:
+///
+/// - `enable` asserted = module powered;
+/// - `reset` asserted = module held in reset;
+/// - `standby` asserted = module idle (standby); de-asserted = awake.
+///
+/// # Sources for the Heltec V4 levels
+///
+/// Two independent upstream firmware trees agree on all three, and the module's
+/// own hardware-design manual agrees on two of them:
+///
+/// | line | level | source |
+/// |------|-------|--------|
+/// | enable (GPIO34) | **active LOW** | Meshtastic `variants/esp32s3/heltec_v4/variant.h`: `#define PIN_GPS_EN (34)` + `#define GPS_EN_ACTIVE LOW`; MeshCore `variants/heltec_v4/platformio.ini`: `-D PIN_GPS_EN_ACTIVE=LOW`. The gate is a P-channel MOSFET (OpenELAB's V4 schematic walk-through names Q7/AO3401A feeding the GNSS connector's VDD), so LOW = enabled — Meshtastic issue #8310 documents the inversion on this board. |
+/// | reset (GPIO42) | **active LOW** | same Meshtastic header: `#define GPS_RESET_MODE LOW` (driven to that level for >100 ms, then released); MeshCore: `-D PIN_GPS_RESET_ACTIVE=LOW`; Quectel `L76K_Hardware_Design` V1.0 §4.2.1: "The module can be reset by driving RESET_N low for at least 100 ms and then releasing it." |
+/// | standby (GPIO40) | **active LOW** | same Meshtastic header: `#define PIN_GPS_STANDBY (40) // An output to wake GPS, low means allow sleep, high means force wake`; Quectel `L76K_Hardware_Design` V1.0 §4.2.2 (`WAKEUP`, pin 5): "Pulling down the WAKEUP pin will make the module enter the Standby mode; after releasing the WAKEUP pin, the module will return to the Continuous mode." |
+///
+/// `reset`/`standby` are `Option` because the V4-R8 memory variant removes both
+/// (Heltec's published V4/V4-R8 pin map: `GNSS_RST | GPIO42 | Removed`), and
+/// the T-Deck wires neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GnssPowerLines {
+    /// Module supply gate (`Role::GnssEn`).
+    pub enable: ActiveLevel,
+    /// Module reset (`Role::GnssRst`).
+    pub reset: Option<ActiveLevel>,
+    /// Module standby/wake (`Role::GnssStandby`).
+    pub standby: Option<ActiveLevel>,
+}
+
+/// Heltec V4 **R2** GNSS control-line facts — the levels are sourced in
+/// [`GnssPowerLines`]'s doc.
+pub const HELTEC_V4_R2_GNSS_POWER: GnssPowerLines = GnssPowerLines {
+    enable: ActiveLevel::Low,
+    reset: Some(ActiveLevel::Low),
+    standby: Some(ActiveLevel::Low),
+};
+
+/// Heltec V4 **R8** GNSS control-line facts: the enable moved to GPIO42 and
+/// both reset and standby were removed (Heltec's published V4-R8 pin map;
+/// Meshtastic `variants/esp32s3/heltec_v4_r8/variant.h` defines only
+/// `PIN_GPS_EN (42)` + `GPS_EN_ACTIVE LOW`).
+pub const HELTEC_V4_R8_GNSS_POWER: GnssPowerLines = GnssPowerLines {
+    enable: ActiveLevel::Low,
+    reset: None,
+    standby: None,
+};
+
+/// What this board lets the firmware do to its GNSS module's power lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GnssPower {
+    /// No enable/reset/standby line runs from the ESP32 to the module — the
+    /// T-Deck Plus. Meshtastic's T-Deck variant defines neither `PIN_GPS_EN`
+    /// nor `PIN_GPS_STANDBY`, and ADR-0014 D5 row 9 records the same hardware
+    /// fact from this project's own power campaign. The firmware must not
+    /// touch any GPIO for GNSS power: the module sits on an always-on rail and
+    /// runs from board power-up.
+    AlwaysPowered,
+    /// Control lines are wired AND their active levels are sourced (see
+    /// [`GnssPowerLines`]): the boot sequence may drive them.
+    Controlled(GnssPowerLines),
+    /// The claim table assigns GNSS control roles to this variant, but no
+    /// sourced active levels exist for it. **Fail closed**: drive nothing.
+    /// This is where a newly added board lands if someone writes
+    /// `Kind::Output` rows without recording polarity — see
+    /// [`gnss_power_decision`].
+    Unsourced,
+}
+
+impl GnssPower {
+    /// The sourced line facts, when this board may be driven at all.
+    pub const fn lines(self) -> Option<GnssPowerLines> {
+        match self {
+            Self::Controlled(lines) => Some(lines),
+            Self::AlwaysPowered | Self::Unsourced => None,
+        }
+    }
+
+    /// Stable spelling for the boot log.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysPowered => "always-powered",
+            Self::Controlled(_) => "controlled",
+            Self::Unsourced => "unsourced (fail-closed)",
+        }
+    }
+}
+
+/// Decide what may be driven, from (a) whether the claim table assigns any
+/// GNSS control role to the variant and (b) whether sourced active levels
+/// exist for it.
+///
+/// Split out of [`gnss_power`] so the fail-closed branch is host-testable
+/// without needing a board that actually has unsourced lines. It is
+/// deliberately total: a claim without sourced levels can never reach
+/// [`GnssPower::Controlled`].
+pub const fn gnss_power_decision(
+    claims_control: bool,
+    sourced: Option<GnssPowerLines>,
+) -> GnssPower {
+    match (claims_control, sourced) {
+        (true, Some(lines)) => GnssPower::Controlled(lines),
+        (true, None) => GnssPower::Unsourced,
+        (false, _) => GnssPower::AlwaysPowered,
+    }
+}
+
+/// This variant's GNSS power model — see [`GnssPower`].
+pub fn gnss_power(variant: BoardVariant) -> GnssPower {
+    let claims_control = [Role::GnssEn, Role::GnssRst, Role::GnssStandby]
+        .iter()
+        .any(|&role| claims_role(variant, role));
+    gnss_power_decision(claims_control, sourced_gnss_lines(variant))
+}
+
+/// Whether any reachable FEM state claims `role` on `variant`.
+pub fn claims_role(variant: BoardVariant, role: Role) -> bool {
+    ALL_FEM_KINDS
+        .iter()
+        .any(|&fem| variant.gpio_for(role, fem).is_some())
+}
+
+/// Sourced control-line levels for `variant`, or `None` when they are not
+/// established from a source.
+///
+/// **This is the table to extend when a board gains GNSS control lines** — not
+/// the claim table alone. A claim row without an entry here makes
+/// [`gnss_power`] answer [`GnssPower::Unsourced`], which the firmware treats as
+/// "drive nothing".
+const fn sourced_gnss_lines(variant: BoardVariant) -> Option<GnssPowerLines> {
+    match variant {
+        BoardVariant::TDeckPlus => None,
+        BoardVariant::HeltecV4 {
+            memory: MemoryVariant::R2,
+            ..
+        } => Some(HELTEC_V4_R2_GNSS_POWER),
+        BoardVariant::HeltecV4 {
+            memory: MemoryVariant::R8,
+            ..
+        } => Some(HELTEC_V4_R8_GNSS_POWER),
+    }
+}
+
 // ── Board profiles ───────────────────────────────────────────────────────────
 
 pub const T_DECK_PLUS_PROFILE: BoardProfile = BoardProfile {
@@ -3382,6 +3568,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── GNSS power model ─────────────────────────────────────────────────────
+
+    #[test]
+    fn gnss_power_is_always_powered_only_for_boards_with_no_control_lines() {
+        assert_eq!(
+            gnss_power(BoardVariant::TDeckPlus),
+            GnssPower::AlwaysPowered
+        );
+        for &variant in ALL_BOARD_VARIANTS {
+            let no_claims = [Role::GnssEn, Role::GnssRst, Role::GnssStandby]
+                .iter()
+                .all(|&role| !claims_role(variant, role));
+            assert_eq!(
+                gnss_power(variant) == GnssPower::AlwaysPowered,
+                no_claims,
+                "{variant}: a board with no GNSS control line must be AlwaysPowered, \
+                 and a board with one must not be"
+            );
+        }
+    }
+
+    #[test]
+    fn every_gnss_control_claim_has_a_sourced_level_and_vice_versa() {
+        for &variant in ALL_BOARD_VARIANTS {
+            let power = gnss_power(variant);
+            assert_ne!(
+                power,
+                GnssPower::Unsourced,
+                "{variant}: GNSS control roles are claimed without sourced active \
+                 levels — record them in sourced_gnss_lines() (see GnssPowerLines's doc \
+                 for the evidence a source must supply)"
+            );
+            let lines = power.lines();
+            for role in [Role::GnssEn, Role::GnssRst, Role::GnssStandby] {
+                let claimed = claims_role(variant, role);
+                let modelled = match (lines, role) {
+                    (Some(_), Role::GnssEn) => true,
+                    (Some(l), Role::GnssRst) => l.reset.is_some(),
+                    (Some(l), Role::GnssStandby) => l.standby.is_some(),
+                    _ => false,
+                };
+                assert_eq!(
+                    claimed, modelled,
+                    "{variant}: {role:?} is claimed={claimed} but modelled={modelled}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn heltec_gnss_levels_are_pinned_to_their_sourced_polarities() {
+        // Pinned so a silent "simplification" cannot re-assume a polarity. If
+        // one of these must change, the evidence in `GnssPowerLines`'s doc has
+        // changed too: re-source it rather than editing the expectation.
+        let r2 = GnssPowerLines {
+            enable: ActiveLevel::Low,
+            reset: Some(ActiveLevel::Low),
+            standby: Some(ActiveLevel::Low),
+        };
+        for &variant in &[
+            heltec(MemoryVariant::R2, PanelVariant::Bare),
+            heltec(MemoryVariant::R2, PanelVariant::TftKit),
+        ] {
+            assert_eq!(gnss_power(variant), GnssPower::Controlled(r2), "{variant}");
+        }
+
+        let r8 = GnssPowerLines {
+            enable: ActiveLevel::Low,
+            reset: None,
+            standby: None,
+        };
+        for &variant in &[
+            heltec(MemoryVariant::R8, PanelVariant::Bare),
+            heltec(MemoryVariant::R8, PanelVariant::TftKit),
+        ] {
+            assert_eq!(gnss_power(variant), GnssPower::Controlled(r8), "{variant}");
+        }
+    }
+
+    #[test]
+    fn gnss_power_fails_closed_without_sourced_levels() {
+        // This is the branch a newly added board lands in when it claims GNSS
+        // control roles but records no polarity: the firmware must drive
+        // nothing (see `firmware_core::gnss_power`).
+        assert_eq!(gnss_power_decision(true, None), GnssPower::Unsourced);
+        assert_eq!(
+            gnss_power_decision(true, Some(HELTEC_V4_R2_GNSS_POWER)),
+            GnssPower::Controlled(HELTEC_V4_R2_GNSS_POWER)
+        );
+        // No claim: never driven, whatever levels happen to be on file.
+        assert_eq!(
+            gnss_power_decision(false, Some(HELTEC_V4_R2_GNSS_POWER)),
+            GnssPower::AlwaysPowered
+        );
+        assert_eq!(GnssPower::Unsourced.lines(), None);
+        assert_eq!(GnssPower::AlwaysPowered.lines(), None);
+        assert!(GnssPower::Unsourced.as_str().contains("fail-closed"));
+    }
+
+    #[test]
+    fn active_level_helpers_track_the_declared_sense() {
+        assert!(!ActiveLevel::Low.asserted());
+        assert!(ActiveLevel::Low.deasserted());
+        assert!(ActiveLevel::High.asserted());
+        assert!(!ActiveLevel::High.deasserted());
+        assert_eq!(ActiveLevel::Low.as_str(), "active-low");
+        assert_eq!(ActiveLevel::High.as_str(), "active-high");
     }
 
     #[test]
