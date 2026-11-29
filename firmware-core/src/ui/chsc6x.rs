@@ -102,6 +102,14 @@
 //!   raw=[00 00 01 00 78 00 00 C8 00 00 00 00 00 00 00 00]
 //! ```
 //!
+//! The driver also logs the active transform once per boot, e.g.
+//! `chsc6x transform: rotation=Deg0 native=(240, 320) screen=(240, 320)`.
+//! That line is built by [`Chsc6xTransform::log_line`] so its `screen` field
+//! is exactly the extent [`Chsc6xTransform::screen_extent`] produces
+//! (portrait `(240, 320)`, landscape `(320, 240)`) — a fact pinned by a host
+//! test, because a number printed here is a number a later debugging session
+//! will trust.
+//!
 //! Then run the **4-corner tap test**: tap all four corners of the *visible
 //! landscape UI* and check each transformed point lands within a few pixels
 //! of `(0,0)`, `(319,0)`, `(0,239)`, `(319,239)`. That is the acceptance
@@ -964,6 +972,25 @@ impl Chsc6xTransform {
             Chsc6xRotation::Deg0 | Chsc6xRotation::Deg180 => self.native,
             Chsc6xRotation::Deg90 | Chsc6xRotation::Deg270 => (self.native.1, self.native.0),
         }
+    }
+
+    /// The one line the driver logs once per boot: the selected rotation, the
+    /// controller's native extent, and the screen extent that rotation
+    /// produces.
+    ///
+    /// Built here rather than from a hand-written argument list at the
+    /// `log::info!` call site so the text is host-tested and `screen` cannot
+    /// drift from [`Chsc6xTransform::screen_extent`] — in portrait (`Deg0`)
+    /// `screen` must repeat the native `(240, 320)`, and in the landscape
+    /// cases it must be `(320, 240)`. Someone debugging touch later will read
+    /// these numbers as facts, so the exact line is pinned by
+    /// `boot_log_line_names_the_native_and_screen_extents`.
+    pub fn log_line(&self) -> String {
+        let (screen_w, screen_h) = self.screen_extent();
+        format!(
+            "chsc6x transform: rotation={:?} native=({}, {}) screen=({}, {})",
+            self.rotation, self.native.0, self.native.1, screen_w, screen_h,
+        )
     }
 
     /// Map raw controller coordinates to UI pixel coordinates.
@@ -1868,6 +1895,47 @@ mod tests {
     }
 
     // ── transform: the four rotation cases ──────────────────────────────
+
+    #[test]
+    fn boot_log_line_names_the_native_and_screen_extents() {
+        // The exact text a bring-up reads. `screen` is the extent the
+        // transform produces, never a point and never a truncated `native`:
+        // in portrait it repeats (240, 320); in landscape it swaps.
+        for (rotation, line) in [
+            (
+                Chsc6xRotation::Deg0,
+                "chsc6x transform: rotation=Deg0 native=(240, 320) screen=(240, 320)",
+            ),
+            (
+                Chsc6xRotation::Deg90,
+                "chsc6x transform: rotation=Deg90 native=(240, 320) screen=(320, 240)",
+            ),
+            (
+                Chsc6xRotation::Deg180,
+                "chsc6x transform: rotation=Deg180 native=(240, 320) screen=(240, 320)",
+            ),
+            (
+                Chsc6xRotation::Deg270,
+                "chsc6x transform: rotation=Deg270 native=(240, 320) screen=(320, 240)",
+            ),
+        ] {
+            assert_eq!(
+                Chsc6xTransform::new(rotation, CHSC6X_NATIVE_EXTENT).log_line(),
+                line,
+            );
+        }
+    }
+
+    #[test]
+    fn boot_log_line_screen_field_tracks_a_non_default_native_extent() {
+        // Not hard-coded to the shipped panel: a differently-sized controller
+        // states its own native extent and the logged `screen` follows.
+        let t = Chsc6xTransform::new(Chsc6xRotation::Deg90, (123, 456));
+        assert_eq!(
+            t.log_line(),
+            "chsc6x transform: rotation=Deg90 native=(123, 456) screen=(456, 123)",
+        );
+    }
 
     #[test]
     fn deg0_is_the_identity_in_portrait() {
