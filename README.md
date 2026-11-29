@@ -138,17 +138,28 @@ record.
 - **No antenna-attached detection.** Nothing in the firmware can tell
   whether an antenna is fitted, so fit one before the first transmit —
   without it the PA dissipates the reflected power.
-- **Notifications are audible only if you fitted the kit's buzzer.** The kit
+- **Audible notifications need the kit's optional buzzer module.** The kit
   has no I2S speaker, so the T-Deck's speaker does not apply here — the sound
   comes from Heltec's buzzer module slotted into one of the expansion box's
   five rear bays (passive piezo, ~4 kHz resonance, ≤ 5 mA at 3 V; driven as
-  LEDC PWM on GPIO6 at the notification tone frequency, idle low). With the
-  module fitted, the audible events match the T-Deck's exactly (incoming DM,
-  incoming group message, PIN error, PIN success; the ack and telemetry ticks
-  stay muted by default on both boards). With no module fitted nothing sounds
-  and nothing is harmed — the bay's line is a B2B slot, not a load. The
-  firmware only drives that line on the TFT-kit variant: a bare V4 leaves
-  GPIO6 alone.
+  LEDC PWM on the kit's buzzer line at the notification tone frequency, idle
+  low). With the module fitted, the audible events match the T-Deck's exactly
+  (incoming DM, incoming group message, PIN error, PIN success; the ack and
+  telemetry ticks stay muted by default on both boards). **Visual
+  notifications do not need it:** with the screen asleep, an incoming message
+  pulses the panel's backlight over the black fill, so a unit without the
+  module still gives a visible cue. With no module fitted nothing sounds and
+  nothing is harmed — the bay's line is a B2B slot, not a load. The firmware
+  only drives that line on the TFT-kit variant: a bare V4 leaves it alone.
+  **There is no runtime detection.** A bay with no module is electrically
+  indistinguishable from a bay whose module is simply not sounding, so the
+  firmware cannot tell which case it is looking at — a silent unit looks
+  exactly like a muted event. To check the part itself, build the
+  `diagnostics` variant (`--features board-heltec-v4,diagnostics`, the same
+  build documented under
+  [Heltec touch calibration](#heltec-touch-calibration-the-diagnostics-build)):
+  it plays one 150 ms ~4 kHz burst on the first UI tick after boot. A fitted,
+  working module gives a single short beep; that is the whole test.
 - **Transmit is approximately 22 dBm at the antenna, through the FEM — a
   derived figure, not a bench measurement.** The SX1262 is driven at 9 dBm
   into the KCT8103L's PA path; the ~22 dBm figure comes from adding the FEM's
@@ -247,11 +258,14 @@ is no on-device path to set or change it.
   safety-of-life device (see the [Disclaimer](#-disclaimer--no-warranty-no-guarantee-of-safety-use-at-your-own-risk)
   above).
 - **Notifications still fire while locked.** A message received while locked
-  still chirps and bumps the lock screen's badge, but discloses a **count
-  only** — no sender name, no message preview. An in-flight Compose draft
-  survives a lock/unlock cycle, and the device boots locked whenever the lock
-  is enabled. Five consecutive wrong PINs trigger an escalating backoff
-  (30/60/120/300 s, capped); nothing about a wrong PIN is written to flash.
+  still notifies — a chirp where an audible sink exists (the T-Deck's speaker,
+  or the Heltec with its optional buzzer module fitted), plus a backlight
+  pulse while the screen is asleep — and bumps the lock screen's badge, but
+  discloses a **count only** — no sender name, no message preview. An
+  in-flight Compose draft survives a lock/unlock cycle, and the device boots
+  locked whenever the lock is enabled. Five consecutive wrong PINs trigger an
+  escalating backoff (30/60/120/300 s, capped); nothing about a wrong PIN is
+  written to flash.
 
 See [`docs/adr/0013-screen-lock-policy-layer.md`](docs/adr/0013-screen-lock-policy-layer.md)
 for the full design rationale, and
@@ -469,6 +483,15 @@ cargo run --target xtensa-esp32s3-espidf --features board-heltec-v4,diagnostics
 attached, which is where the calibration lines are printed. The same
 permutation is compiled by `firmware/check-all-features.sh` (`[7/9]`), so it
 cannot rot unnoticed between measurements.
+
+**The same build answers "is my buzzer module fitted?"** On the first UI tick
+after boot it plays one 150 ms burst at ~4 kHz (`play_diagnostic_burst` in
+`firmware/src/ui/heltec_buzzer.rs`), so the owner hears a single short beep
+from a working module without decoding a log line. Silence means either no
+module in the bay or a module that is not being driven; as the caveat above
+says, the firmware cannot distinguish those two. That self-test is
+`diagnostics`-only by construction — it is never part of a production boot —
+so the check leaves no tone in a shipped image.
 
 ### 3. Provisioning a device (the admin CLI)
 
