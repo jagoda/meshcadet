@@ -409,6 +409,57 @@ isNull(
   "rejects a part missing its path"
 );
 
+// ── The real v0.10.0 manifest: first release with a two-segment minor ─────
+//
+// Verbatim from the published (mirrored) firmware/v0.10.0/manifest.json —
+// the first release that is BOTH per-board and `v0.10.0`. Every fixture
+// above uses a single-digit minor (v0.1.0 … v0.4.0), so nothing else in this
+// file exercises `mergedAssetRe` against a version whose minor is two digits:
+// a regex tightened to `v\d\.\d\.\d` (or any parser that splits the tag
+// naively) would pass every existing case and refuse this real release
+// outright. It also pins the cross-resolve rule against the real
+// per-board asset names rather than synthetic ones.
+const REAL_V010_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.10.0",
+  builds: [
+    {
+      chipFamily: CHIP,
+      board: "tdeck-plus",
+      parts: [{ path: "meshcadet-v0.10.0-tdeck-plus-merged.bin", offset: 0 }],
+    },
+    {
+      chipFamily: CHIP,
+      board: "heltec-v4",
+      parts: [{ path: "meshcadet-v0.10.0-heltec-v4-merged.bin", offset: 0 }],
+    },
+  ],
+};
+
+{
+  const tdeck = resolveFreshInstall(REAL_V010_MANIFEST, CHIP, "tdeck-plus");
+  const heltec = resolveFreshInstall(REAL_V010_MANIFEST, CHIP, "heltec-v4");
+  ok(tdeck.ok, "resolves the real v0.10.0 T-Deck Plus build (two-digit minor)");
+  ok(heltec.ok, "resolves the real v0.10.0 Heltec V4 build (two-digit minor)");
+  eq(
+    tdeck.parts,
+    [{ path: "meshcadet-v0.10.0-tdeck-plus-merged.bin", offset: 0 }],
+    "v0.10.0 resolves the T-Deck Plus merged image at offset 0"
+  );
+  eq(
+    heltec.parts,
+    [{ path: "meshcadet-v0.10.0-heltec-v4-merged.bin", offset: 0 }],
+    "v0.10.0 resolves the Heltec V4 merged image at offset 0"
+  );
+  eq(tdeck.legacyBoardLess, false, "the real v0.10.0 manifest is board-qualified, not the legacy shape");
+  eq(heltec.legacyBoardLess, false, "the real v0.10.0 manifest is board-qualified, not the legacy shape");
+  ok(
+    !tdeck.parts.some((part) => part.path.includes("heltec")) &&
+      !heltec.parts.some((part) => part.path.includes("tdeck")),
+    "the real v0.10.0 manifest never cross-resolves one board's image onto the other"
+  );
+}
+
 // ── The board table matches the page's selector ───────────────────────────
 
 {

@@ -25,6 +25,7 @@ import {
   verifyBoardSlug,
 } from "./esp-app-descriptor.js";
 import { resolveFreshInstall } from "./flash-manifest.js";
+import { isValidUpdateMeta, resolveUpdateMetaApp } from "./upgrade-gate.js";
 
 let checks = 0;
 function ok(actual, label) {
@@ -278,6 +279,108 @@ const LEGACY_TDECK = resolveFreshInstall(LEGACY_V010_MANIFEST, "ESP32-S3", "tdec
   ok(
     result.message.includes("Refusing to write"),
     "legacy missing-descriptor message says it is refusing to write"
+  );
+}
+
+// ── The Upgrade path's legacy release: offered, then always refused ──────
+//
+// Found by running this module and site/upgrade-gate.js against the REAL
+// published v0.9.0 artifacts (downloaded from the live Pages mirror) — the
+// newest release whose images are still the pre-per-board shape. This is the Upgrade-path
+// counterpart of the Fresh-path v0.1.0 block above, and it is the one place
+// where the real data reaches a branch nothing else covers:
+//
+//   - v0.9.0's update-meta.json is the legacy shape (no `builds[]`):
+//     isValidUpdateMeta() accepts it and resolveUpdateMetaApp() resolves its
+//     unsuffixed app asset for the T-Deck Plus, so flash.js ENABLES the
+//     Upgrade radio and the "Connect & Upgrade" button for this version
+//     (site/flash.js's updateUpgradeConnectEnabled / applyUpdateMeta) — which
+//     is what ADR-0009 D2 asks for.
+//   - v0.9.0's published app image carries ESP-IDF's pre-slug `version` "1"
+//     (ADR-0004's per-board amendment landed after it), exactly like its
+//     merged image.
+//   - runUpgradeFlash then calls
+//     verifyBoardSlug(appBytes, board, [APP_IMAGE_DESC_OFFSET]) with NO
+//     options, so `allowPreSlugLegacy` is never set on this path and the
+//     pre-slug value is always refused — after the download, after the
+//     device is selected, with a message that says a pre-slug image "is
+//     accepted only for the T-Deck Plus from a board-less pre-per-board
+//     release", which is precisely the release it is refusing.
+//
+// Net: "Upgrade to v0.9.0 (or any pre-per-board release) with the T-Deck
+// Plus" is presented as available and cannot succeed. Fixing it is a
+// flash.js change (pass the legacy flag when the selected version's
+// update-meta.json is the legacy shape), so it is deliberately NOT applied
+// here — these checks pin today's behaviour (including the exact argument
+// list at the call site) so the dead end cannot shift silently.
+const REAL_V090_UPDATE_META = {
+  version: "v0.9.0",
+  layout_hash: "011e0de9f9a66590aeaaf6a4bf0653306f0c81933f343ad5f7557387c203c0b2",
+  layout_baseline: "011e0de9f9a66590aeaaf6a4bf0653306f0c81933f343ad5f7557387c203c0b2",
+  upgrade_safe: true,
+  app_asset: "meshcadet-v0.9.0-app.bin",
+  app_offset: 65536,
+};
+
+{
+  ok(isValidUpdateMeta(REAL_V090_UPDATE_META), "the real v0.9.0 update-meta.json passes the Upgrade gate");
+  eq(
+    resolveUpdateMetaApp(REAL_V090_UPDATE_META, "tdeck-plus"),
+    { app_asset: "meshcadet-v0.9.0-app.bin", app_offset: 65536 },
+    "the real v0.9.0 release resolves an Upgrade asset for the T-Deck Plus (so flash.js enables Upgrade)"
+  );
+  eq(
+    resolveUpdateMetaApp(REAL_V090_UPDATE_META, "heltec-v4"),
+    null,
+    "the real v0.9.0 release resolves no Upgrade asset for the Heltec V4"
+  );
+
+  // The real v0.9.0 -app.bin's esp_app_desc_t: magic 0xabcd5432, version "1",
+  // project_name "libespidf" — read out of the published 4.67 MB asset.
+  const legacyAppImage = syntheticImage(APP_IMAGE_DESC_OFFSET, "1", {
+    projectName: "libespidf",
+  });
+
+  // KNOWN GAP: this is the exact call site (`runUpgradeFlash`, no options) and
+  // its current outcome.
+  const asShipped = verifyBoardSlug(legacyAppImage, "tdeck-plus", [APP_IMAGE_DESC_OFFSET]);
+  eq(
+    asShipped.ok,
+    false,
+    "GAP PIN: runUpgradeFlash's optionless call refuses the real v0.9.0 app image it just offered"
+  );
+  ok(
+    asShipped.message.includes("not a board slug"),
+    "the refusal is the pre-slug branch, not a board mismatch — the image IS the right board's"
+  );
+
+  // The module already supports the one-argument fix the Upgrade path omits:
+  // with the flag set (what the Fresh path does for this same release), the
+  // identical bytes are accepted as the legacy T-Deck Plus image.
+  const withLegacyFlag = verifyBoardSlug(legacyAppImage, "tdeck-plus", [APP_IMAGE_DESC_OFFSET], {
+    allowPreSlugLegacy: true,
+  });
+  ok(withLegacyFlag.ok, "the same bytes pass once allowPreSlugLegacy is set (the fix's one flag)");
+  eq(withLegacyFlag.preSlugLegacy, true, "and are reported as the legacy pre-slug path, not a slug match");
+  eq(withLegacyFlag.version, "1", "reading the real v0.9.0 app image's published version value");
+}
+
+{
+  // KNOWN GAP PIN — the call site, not just the module. Reading flash.js's
+  // own source (same source-guard pattern as this suite's flash.html radio
+  // check and csp.test.mjs) is what makes this fail the moment someone fixes
+  // the wiring, instead of the module-level facts above silently staying
+  // true. Remove this block and the `asShipped` assertions above when the
+  // Upgrade path starts passing the legacy flag.
+  const source = readFileSync(new URL("./flash.js", import.meta.url), "utf-8");
+  const upgradeBody = source.slice(source.indexOf("async function runUpgradeFlash()"));
+  const call = upgradeBody.match(/verifyBoardSlug\(([^)]*)\)/);
+  assert.ok(call, "runUpgradeFlash still calls verifyBoardSlug");
+  const args = call[1].split(",").map((arg) => arg.trim());
+  eq(
+    args,
+    ["appBytes", "board", "[APP_IMAGE_DESC_OFFSET]"],
+    "GAP PIN: runUpgradeFlash still passes no allowPreSlugLegacy, so a legacy release's app image is always refused"
   );
 }
 
