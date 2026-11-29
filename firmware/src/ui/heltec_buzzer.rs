@@ -64,6 +64,24 @@
 //! `ui_task`'s backlight timer construction and then reset on drop). This sink
 //! takes **timer 0 / channel 0**, which nothing else in this build touches.
 //!
+//! # Pitch: the shared policy's frequencies are for the T-Deck's speaker
+//!
+//! The notification policy's tones (220–1 320 Hz) were chosen for the
+//! T-Deck Plus's broadband I2S speaker and are exactly what that sink keeps
+//! playing. **Pitch is a property of the transducer, not of the pattern**, and
+//! this sink's transducer is a ~4 kHz resonator: driving it at 784 Hz (the
+//! admin-menu `PinSuccess` confirmation) is far off resonance and effectively
+//! inaudible — the hardware-observed silence this sink fixes.
+//!
+//! So this sink renders every `ToneBurst`'s pitch through
+//! [`firmware_core::ui::piezo::piezo_freq_hz`], a host-tested linear map from
+//! the policy's 220–1 320 Hz range onto 3 700–4 300 Hz (±7.5 % around the
+//! module's nominal 4 kHz resonance). The map preserves order and relative
+//! spacing, so the two-tone chirps still sound low-then-high; `freq_hz == 0`
+//! stays silent. The *pattern* — tones, order, durations, gaps — is untouched
+//! and still comes from [`firmware_core::ui::buzzer`]. The T-Deck's I2S path
+//! never sees this map.
+//!
 //! # Non-blocking, and how a tone is guaranteed to end
 //!
 //! `play()` only *starts* a sequence: it applies the first step and returns.
@@ -98,7 +116,13 @@ use esp_idf_hal::sys::{
 };
 use esp_idf_hal::units::FromValueType;
 use firmware_core::notification::ToneBurst;
-use firmware_core::ui::buzzer::{Output, Player};
+use firmware_core::ui::buzzer::{total_duration_ms, Output, Player};
+use firmware_core::ui::piezo;
+
+/// The module's nominal resonance frequency, from Heltec's product entry
+/// (~4 000 Hz). Both the idle timer period and the diagnostics self-test
+/// burst use it; orthogonally, the policy map's band is centred on it.
+const PIEZO_RESONANCE_HZ: u32 = 4_000;
 
 /// One buzzer module's PWM sink on the kit's buzzer pin.
 ///
@@ -108,6 +132,19 @@ use firmware_core::ui::buzzer::{Output, Player};
 pub struct PiezoBuzzer<'d> {
     pwm: PiezoPwm<'d>,
     player: Player,
+    /// Which pitch space the player's current sequence is expressed in.
+    pitch: Pitch,
+}
+
+/// Which pitch space [`PiezoBuzzer::apply`] should interpret a tone in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pitch {
+    /// Shared notification-policy frequencies — map into the piezo band.
+    Policy,
+    /// Already in the piezo band (the diagnostics boot burst) — drive as-is.
+    /// Gated with its only producer so a production build has no dead variant.
+    #[cfg(feature = "diagnostics")]
+    Band,
 }
 
 /// The channel's PWM, configured through the raw LEDC driver calls rather
@@ -282,7 +319,8 @@ impl Drop for PiezoPwm<'_> {
 impl<'d> PiezoBuzzer<'d> {
     /// PWM resolution. 10 bits is the same choice the T-Deck's backlight
     /// timer makes; at the ESP32-S3's 80 MHz APB clock it caps the timer at
-    /// ~78 kHz, far above the ≤ 1 320 Hz the notification policy asks for.
+    /// ~78 kHz, far above the ≤ 4 300 Hz every pitched tone this sink drives
+    /// asks for (`firmware_core::ui::piezo::BAND_MAX_HZ`).
     const RESOLUTION: Resolution = Resolution::Bits10;
 
     /// Timer frequency configured at construction — the module's own ~4 kHz
@@ -291,7 +329,7 @@ impl<'d> PiezoBuzzer<'d> {
     ///
     /// The duty is 0 from construction onwards: this is the *timer* period,
     /// not an output.
-    const IDLE_FREQ_HZ: u32 = 4_000;
+    const IDLE_FREQ_HZ: u32 = PIEZO_RESONANCE_HZ;
 
     /// Build the sink: configure LEDC timer 0 at [`Self::IDLE_FREQ_HZ`] and
     /// bind channel 0 to `pin` (`Role::Buzzer`, GPIO6 on the R2 TFT kit) at
@@ -335,6 +373,7 @@ impl<'d> PiezoBuzzer<'d> {
         Ok(Self {
             pwm,
             player: Player::new(),
+            pitch: Pitch::Policy,
         })
     }
 
@@ -343,7 +382,53 @@ impl<'d> PiezoBuzzer<'d> {
     /// Returns once the first step is on the pin — the rest of the sequence is
     /// driven by [`Self::poll`].
     pub fn play(&mut self, sequence: &'static [ToneBurst]) {
+        self.pitch = Pitch::Policy;
         let out = self.player.start(sequence, crate::uptime_ms());
+        // Once per sequence, never per tick: a notification is a rare event,
+        // but this runs on the UI task's stdio path, so it carries the same
+        // "no hot-path logging" discipline as the interrupt budget. Event
+        // names are not available at this layer (the dispatcher slot has
+        // already been consumed), so report the facts that identify the
+        // sequence: its first *rendered* pitch, its burst count, and its
+        // total planned duration.
+        if let Some(first) = sequence.first() {
+            log::info!(
+                "buzzer: piezo sequence — {} burst(s), {} ms total, first tone {} Hz (policy {} Hz; band {}–{} Hz)",
+                sequence.len(),
+                total_duration_ms(sequence),
+                piezo::piezo_freq_hz(first.freq_hz),
+                first.freq_hz,
+                piezo::BAND_MIN_HZ,
+                piezo::BAND_MAX_HZ,
+            );
+        }
+        self.apply(out);
+    }
+
+    /// Play one short in-band burst for the `diagnostics` build's boot
+    /// self-test.
+    ///
+    /// This is deliberately **not** a notification: no dispatcher event, no
+    /// policy sequence, no `tone_sequence` table entry. It starts one 150 ms
+    /// burst at the element's nominal resonance ([`PIEZO_RESONANCE_HZ`]) in
+    /// [`Pitch::Band`], i.e. without the policy-to-band map, and is armed
+    /// exactly once per boot by `UiRuntime::step()` (the caller) so a bench
+    /// observer can confirm the transducer is fitted and driven before
+    /// testing the notification path. Playback still ends through the same
+    /// [`Player`] terminal-silence contract as every other tone.
+    #[cfg(feature = "diagnostics")]
+    pub fn play_diagnostic_burst(&mut self) {
+        static BURST: [ToneBurst; 1] = [ToneBurst {
+            freq_hz: PIEZO_RESONANCE_HZ,
+            dur_ms: 150,
+        }];
+        self.pitch = Pitch::Band;
+        let out = self.player.start(&BURST, crate::uptime_ms());
+        log::info!(
+            "buzzer: diagnostics boot burst — {} Hz for {} ms (transducer self-test)",
+            BURST[0].freq_hz,
+            BURST[0].dur_ms,
+        );
         self.apply(out);
     }
 
@@ -372,10 +457,22 @@ impl<'d> PiezoBuzzer<'d> {
         let result = match out {
             Output::Silence => self.set_duty(0),
             Output::Tone { freq_hz } => {
-                let half = PiezoPwm::MAX_DUTY / 2;
-                self.set_duty(0)
-                    .and_then(|()| self.retune(freq_hz))
-                    .and_then(|()| self.set_duty(half))
+                let hz = match self.pitch {
+                    Pitch::Policy => piezo::piezo_freq_hz(freq_hz),
+                    #[cfg(feature = "diagnostics")]
+                    Pitch::Band => freq_hz,
+                };
+                // `Player` reports gaps as `Output::Silence`, never as a
+                // zero-frequency tone, but zero must still mean silence here:
+                // `ledc_set_freq(0)` is not a valid retune.
+                if hz == 0 {
+                    self.set_duty(0)
+                } else {
+                    let half = PiezoPwm::MAX_DUTY / 2;
+                    self.set_duty(0)
+                        .and_then(|()| self.retune(hz))
+                        .and_then(|()| self.set_duty(half))
+                }
             }
         };
         if let Err(e) = result {
@@ -392,11 +489,12 @@ impl<'d> PiezoBuzzer<'d> {
         self.pwm.set_duty(duty)
     }
 
-    /// Retune the channel's LEDC timer to `freq_hz`.
+    /// Retune the channel's LEDC timer to `freq_hz`, which [`Self::apply`]
+    /// has already mapped into the piezo band when appropriate.
     ///
     /// A retune always passes through 0 % duty first (see [`Self::apply`]);
     /// the timer stays at [`Self::RESOLUTION`] bits, whose period range admits
-    /// every frequency the notification policy uses.
+    /// every mapped frequency (≤ 4 300 Hz).
     fn retune(&mut self, freq_hz: u32) -> Result<(), EspError> {
         self.pwm.set_frequency(freq_hz)
     }
