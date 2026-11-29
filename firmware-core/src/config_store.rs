@@ -750,8 +750,7 @@ pub fn serialize_config_into(cfg: &ProvisionedConfig, out: &mut [u8]) -> Option<
     out[31] = room_count as u8;
 
     let mut off = CFG_HEADER_LEN;
-    for i in 0..contact_count {
-        let c = &cfg.contacts[i];
+    for c in &cfg.contacts[..contact_count] {
         out[off..off + 32].copy_from_slice(&c.pubkey);
         out[off + 32] = c.telemetry_enable as u8;
         // Normalise the role to a value the reader accepts (an unknown role
@@ -766,8 +765,7 @@ pub fn serialize_config_into(cfg: &ProvisionedConfig, out: &mut [u8]) -> Option<
         out[off + 35..off + CONTACT_ENTRY_LEN].copy_from_slice(&c.display_name);
         off += CONTACT_ENTRY_LEN;
     }
-    for i in 0..channel_count {
-        let ch = &cfg.channels[i];
+    for ch in &cfg.channels[..channel_count] {
         out[off..off + 32].copy_from_slice(&ch.secret);
         // The reader accepts only the two real widths; `key_len_resolved` is
         // the same clamp every on-air consumer already uses.
@@ -777,8 +775,7 @@ pub fn serialize_config_into(cfg: &ProvisionedConfig, out: &mut [u8]) -> Option<
         out[off + 35..off + CHANNEL_ENTRY_LEN].copy_from_slice(&ch.name);
         off += CHANNEL_ENTRY_LEN;
     }
-    for i in 0..room_count {
-        let r = &cfg.room_extras[i];
+    for r in &cfg.room_extras[..room_count] {
         out[off..off + 32].copy_from_slice(&r.pubkey);
         out[off + 32] = r.guest_password_len.min(MAX_LOGIN_PASSWORD_LEN as u8);
         out[off + 33..off + 33 + MAX_LOGIN_PASSWORD_LEN].copy_from_slice(&r.guest_password);

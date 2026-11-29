@@ -76,12 +76,7 @@ impl DuplicateFilter {
     pub fn is_duplicate(&self, frame: &[u8]) -> bool {
         let h = packet_dedup_key(frame);
         let n = self.count.min(DEDUP_SLOTS);
-        for i in 0..n {
-            if self.slots[i] == h {
-                return true;
-            }
-        }
-        false
+        self.slots[..n].iter().any(|s| s == &h)
     }
 
     /// Record `frame` as seen.  Oldest entry is evicted when the ring is full.
@@ -156,8 +151,7 @@ impl AirtimeBudget {
         let cutoff = now_ms.saturating_sub(BUDGET_WINDOW_MS);
         let n = self.count.min(BUDGET_SLOTS);
         let mut total: u64 = 0;
-        for i in 0..n {
-            let r = &self.records[i];
+        for r in &self.records[..n] {
             if r.start_ms >= cutoff {
                 total += r.duration_ms as u64;
             }
