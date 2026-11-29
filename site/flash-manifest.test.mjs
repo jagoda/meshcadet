@@ -460,6 +460,44 @@ const REAL_V010_MANIFEST = {
   );
 }
 
+// ── The real v0.9.0 manifest: the legacy shape, still flashable ───────────
+//
+// Verbatim from the published (mirrored) firmware/v0.9.0/manifest.json — the
+// newest release that predates per-board images, so the Fresh path's
+// board-less rule and the pre-slug descriptor rule are what keep it in the
+// version dropdown at all. The Upgrade path derives the same rule from that
+// release's update-meta.json (see esp-app-descriptor.test.mjs); this is the
+// Fresh half, unchanged by that fix.
+const REAL_V090_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.9.0",
+  builds: [
+    {
+      chipFamily: CHIP,
+      parts: [{ path: "meshcadet-v0.9.0-merged.bin", offset: 0 }],
+    },
+  ],
+};
+
+{
+  const tdeck = resolveFreshInstall(REAL_V090_MANIFEST, CHIP, "tdeck-plus");
+  ok(tdeck.ok, "the real v0.9.0 board-less manifest still resolves for the T-Deck Plus");
+  eq(
+    tdeck.parts,
+    [{ path: "meshcadet-v0.9.0-merged.bin", offset: 0 }],
+    "…to its unsuffixed legacy merged image at offset 0"
+  );
+  eq(tdeck.legacyBoardLess, true, "…reported as the board-less legacy shape");
+
+  const heltec = resolveFreshInstall(REAL_V090_MANIFEST, CHIP, "heltec-v4");
+  eq(heltec.ok, false, "the real v0.9.0 manifest is still refused for the Heltec V4");
+  ok(heltec.message.includes('no "board" field'), "…naming the missing board field");
+  isNull(
+    resolveFreshInstallParts(REAL_V090_MANIFEST, CHIP, "heltec-v4"),
+    "…and returns no parts for it"
+  );
+}
+
 // ── The board table matches the page's selector ───────────────────────────
 
 {
