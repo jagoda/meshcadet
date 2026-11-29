@@ -66,16 +66,21 @@
 
 #[cfg(feature = "board-heltec-v4")]
 use crate::board_pins::FemTxGate;
+use core::sync::atomic::{AtomicBool, Ordering};
 use esp_idf_hal::{
     delay::{FreeRtos, TickType},
     gpio::{Input, InterruptType, Output, PinDriver},
     spi::{SpiDeviceDriver, SpiDriver},
+    sys::EspError,
     task::notification::Notification,
 };
 use firmware_core::board::TcxoVoltage;
 #[cfg(feature = "board-heltec-v4")]
 use firmware_core::board::{checked_radio_dbm, FemKind, FemMode, RadioClampError};
-use firmware_core::radio_wait::{Dio1Wait, Dio1WaitKind, Dio1WaitOutcome};
+use firmware_core::radio_wait::{
+    ArmOnceState, Dio1Wait, Dio1WaitKind, Dio1WaitOutcome, InterruptAction,
+};
+use std::sync::Arc;
 
 // ── Pin assignments ───────────────────────────────────────────────────────────
 
@@ -331,7 +336,39 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 /// cannot matter, because arming after the fact still observes the latched
 /// level. The `is_high()` check in [`GpioDio1Wait::wait_high`] below is
 /// therefore NOT required for correctness — it is kept purely as a fast
-/// path that skips the ISR round trip when the answer is already known.
+/// path that skips the ISR round trip when the answer is already known, and
+/// (under the arm-once policy below) skips the re-enable too.
+///
+/// # Arm-once, never arm-per-wait
+///
+/// The pin interrupt is armed **exactly once**, in [`GpioDio1Wait::new`]
+/// (`set_interrupt_type` + `enable_interrupt`). It is never armed again from
+/// `wait_high`.
+///
+/// This is a correctness requirement, not a micro-optimisation.
+/// `esp-idf-hal`'s `PinDriver::enable_interrupt` re-enters ESP-IDF's GPIO ISR
+/// service / handler-registration path, which can log; ESP-IDF's logger
+/// shares the newlib stdout recursive mutex with the application logger
+/// (`serial_console::locked_vprintf` and `EspStdout`). Arming per wait put
+/// that path on the continuous-RX hot path, so a per-poll driver log could
+/// collide with an ordinary UI `log::info!`; on the Heltec V4 it did, and
+/// both cores ended up spinning in `xPortEnterCriticalTimeout` until the
+/// interrupt WDT fired on both. The arm-once policy removes every per-poll
+/// call into that path.
+///
+/// Re-arming after a fire is still required, because `esp-idf-hal`'s ISR
+/// entry point calls `gpio_intr_disable` on EVERY fire before invoking the
+/// subscribed callback (`handle_isr`). The ISR closure below therefore sets
+/// [`GpioDio1Wait::fired`]; before the next blocking wait, `wait_high` flips
+/// the pin's interrupt-enable bit back on with the register-level
+/// `gpio_intr_enable` — one call per actual assertion, never per wait, and
+/// no handler re-registration, allocation or logging. The decision is
+/// [`ArmOnceState`]'s (host-tested in `firmware_core::radio_wait`): ordinary
+/// waits, including every timeout in the waiting-for-a-packet steady state,
+/// take [`InterruptAction::Block`] and make no GPIO/ISR call at all. A failed
+/// one-time arm, or a failed re-enable, selects the bounded spin-poll for
+/// every subsequent wait (see "Fallback") and logs that transition exactly
+/// once.
 ///
 /// # Lost-wakeup semantics of the ISR → task signal
 ///
@@ -359,9 +396,7 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 /// Because the notification above is sticky, a call to `Notification::wait`
 /// can return due to a notification left over from an EARLIER,
 /// already-serviced-and-cleared DIO1 assertion — one whose line has since
-/// gone low again (the seed: a DIO1 edge landing in the gap between this
-/// wait's own timeout and the `disable_interrupt()` that follows it; see
-/// "Timeout path" below). [`GpioDio1Wait::wait_high`] therefore never treats
+/// gone low again. [`GpioDio1Wait::wait_high`] therefore never treats
 /// a wake as proof by itself: every wake, genuine or stale, is followed by
 /// re-reading `is_high()` before reporting `Asserted`, and a stale wake
 /// (line still low) loops back and keeps waiting out the *remaining*
@@ -370,25 +405,29 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 ///
 /// # Timeout path
 ///
-/// On timeout, [`GpioDio1Wait::wait_high`] disables the interrupt before
-/// returning [`Dio1WaitOutcome::TimedOut`], rather than leaving it armed. A
-/// caller that times out (`try_receive`'s per-poll cadence, `channel_
-/// activity_detection`'s 20 ms CAD window) always re-arms on its NEXT
-/// `wait_high` call, so nothing is missed by disabling — but leaving a
-/// level-triggered interrupt armed with no one waiting on its notification
-/// would otherwise re-fire and re-disable itself in a loop the instant the
-/// SPI-side latch next asserts, for no reason (the driver framework already
-/// self-disables per-fire; see `esp-idf-hal`'s `PinDriver::enable_interrupt`
-/// doc — this is belt-and-suspenders tidiness, not a correctness fix).
+/// On timeout, [`GpioDio1Wait::wait_high`] deliberately LEAVES the interrupt
+/// armed and returns [`Dio1WaitOutcome::TimedOut`]. Disarming would mean a
+/// handler re-registration (`enable_interrupt`) on the next wait, i.e. the
+/// per-poll path this type exists to remove. Leaving a level-triggered
+/// interrupt armed with no one waiting is bounded and cheap: it fires at most
+/// once per assertion, self-disables in `handle_isr`, sets the sticky
+/// notification/`fired` latch, and is only re-enabled by the next blocking
+/// wait. A caller that times out (`try_receive`'s per-poll cadence,
+/// `channel_activity_detection`'s 20 ms CAD window) simply calls `wait_high`
+/// again, and that next call is a no-op driver-wise unless a fire happened in
+/// between.
 ///
 /// # Fallback
 ///
-/// If arming the interrupt itself fails (`set_interrupt_type`/
+/// If the one-time arm in `new` fails (`set_interrupt_type`/
 /// `enable_interrupt` return an `EspError` — e.g. the ISR service is out of
-/// slots), this falls back to the exact spin-poll the driver used before
-/// this mission rather than silently hanging: an interrupt-driven radio that
-/// can miss a wakeup is strictly worse than a spin-poll that cannot, and
-/// that is true of a failed-to-arm interrupt too.
+/// slots), or a per-fire `gpio_intr_enable` fails, this falls back to the
+/// exact bounded spin-poll the driver used before the interrupt work: check
+/// the line, sleep 1 ms, honour the absolute deadline. That is strictly
+/// safer than an interrupt path that may have missed a wakeup. The failure
+/// is logged once at the transition (in `new`, or at the failed re-enable);
+/// it is never logged per wait, because the fallback itself is the steady
+/// state from then on.
 ///
 /// # Task affinity
 ///
@@ -401,12 +440,25 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 struct GpioDio1Wait<'d> {
     dio1: PinDriver<'d, Input>,
     notification: Notification,
+    /// Set by the ISR closure before it signals `notification`. `esp-idf-hal`'s
+    /// ISR entry point disables the pin interrupt on every fire, so this
+    /// records "the hardware interrupt is off; flip it back on before the
+    /// next block". It is the only per-fire driver work the wait does — never
+    /// per wait. `Arc<AtomicBool>` because the closure lives in `PinDriver`'s
+    /// ISR registration while the task reads it here.
+    fired: Arc<AtomicBool>,
+    /// Arm-once decision state — see `firmware_core::radio_wait::ArmOnceState`
+    /// and this type's "Arm-once" doc. Lives in `firmware-core` so its
+    /// decisions are host-tested; this struct drives it at runtime.
+    arm: ArmOnceState,
 }
 
 impl<'d> GpioDio1Wait<'d> {
     fn new(mut dio1: PinDriver<'d, Input>) -> Result<Self, RadioError> {
         let notification = Notification::new();
         let notifier = notification.notifier();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_in_isr = Arc::clone(&fired);
         // SAFETY: `notifier` is an `Arc<Notifier>` that must not outlive the
         // task that created its `Notification` (see `Notifier::notify`'s own
         // safety doc). That task is the dispatcher task, which owns `Radio`
@@ -414,11 +466,16 @@ impl<'d> GpioDio1Wait<'d> {
         // whose `Notifier` this closure holds a clone of) for the process's
         // entire lifetime — the task never exits while this closure could
         // still be invoked. The closure runs in ISR context and calls
-        // nothing beyond `Notifier::notify_and_yield`, which is documented
-        // ISR-safe (it is exactly the primitive `esp-idf-hal`'s own
-        // ISR-to-async-waker bridge uses).
+        // nothing beyond an atomic store and `Notifier::notify_and_yield`,
+        // which is documented ISR-safe (it is exactly the primitive
+        // `esp-idf-hal`'s own ISR-to-async-waker bridge uses).
         unsafe {
             dio1.subscribe_nonstatic(move || {
+                // Store BEFORE signalling: by the time the task observes the
+                // notification, the interrupt-enable bit this latch asks us
+                // to restore is known to be off (`handle_isr` disables it
+                // before calling this closure).
+                fired_in_isr.store(true, Ordering::Release);
                 // eSetBits, not eSetValueWithOverwrite — see this type's doc
                 // "Lost-wakeup semantics" for why a notification fired here
                 // can never be lost even if no one is waiting yet.
@@ -432,15 +489,34 @@ impl<'d> GpioDio1Wait<'d> {
             })
         }
         .map_err(|_| RadioError::Spi)?;
-        Ok(Self { dio1, notification })
+
+        // THE one arm. `new` is called from `Radio::init`; nothing below this
+        // line ever calls `enable_interrupt` again — see "Arm-once" above.
+        let armed = dio1
+            .set_interrupt_type(InterruptType::HighLevel)
+            .and_then(|()| dio1.enable_interrupt())
+            .is_ok();
+        if !armed {
+            // One line, once, at init — NOT per wait. This is the observability
+            // the old per-wait fallback log provided, without putting a stdio
+            // lock on the RX poll path.
+            log::warn!(
+                "radio: DIO1 interrupt arm failed at init — every wait will use the bounded spin-poll"
+            );
+        }
+        Ok(Self {
+            dio1,
+            notification,
+            fired,
+            arm: ArmOnceState::new(armed),
+        })
     }
 
-    /// The exact spin-poll this mission replaces, kept ONLY as the fallback
-    /// path for when arming the GPIO interrupt itself fails (see this
-    /// type's "Fallback" doc) — never invoked when interrupt arming
-    /// succeeds.
-    fn spin_poll_fallback(dio1: &mut PinDriver<'_, Input>, timeout_ms: u32) -> Dio1WaitOutcome {
-        let deadline = uptime_ms() + timeout_ms as u64;
+    /// The exact spin-poll this driver used before the interrupt work — the
+    /// fallback whenever the interrupt path is unusable (see "Fallback"
+    /// doc). Bounded by an ABSOLUTE deadline so a mid-wait degradation never
+    /// restarts the caller's budget.
+    fn spin_poll_until(dio1: &mut PinDriver<'_, Input>, deadline: u64) -> Dio1WaitOutcome {
         loop {
             if dio1.is_high() {
                 return Dio1WaitOutcome::Asserted;
@@ -449,6 +525,50 @@ impl<'d> GpioDio1Wait<'d> {
                 return Dio1WaitOutcome::TimedOut;
             }
             FreeRtos::delay_ms(1);
+        }
+    }
+
+    /// Prepare to block. Consumes the ISR's `fired` latch and, if a fire
+    /// disabled the pin interrupt, flips the interrupt-enable bit back on
+    /// with the register-level `gpio_intr_enable` — NOT
+    /// `PinDriver::enable_interrupt`, which would re-enter the GPIO ISR
+    /// service/registration path this type exists to keep off the wait path.
+    ///
+    /// Returns `false` when the wait must use the bounded spin-poll instead
+    /// (arm failed at init, or a re-enable failed). The failure transition is
+    /// logged exactly once: `ArmOnceState` then keeps returning `SpinPoll`,
+    /// so the warn below is unreachable again.
+    fn prepare_to_block(&mut self) -> bool {
+        if self.fired.swap(false, Ordering::AcqRel) {
+            self.arm.note_fired();
+        }
+        match self.arm.next_action() {
+            InterruptAction::SpinPoll => false,
+            InterruptAction::Block => true,
+            InterruptAction::ReEnable => {
+                // SAFETY: plain IDF driver call on this driver's own pin.
+                // The GPIO ISR service and this pin's handler were installed
+                // exactly once in `new`; this only sets the pin's
+                // interrupt-enable bit back on, exactly reversing the
+                // `gpio_intr_disable` that `esp-idf-hal`'s ISR entry point
+                // performs before invoking our callback. The pin is valid
+                // (constructed from a `PinDriver`), the service is installed
+                // (the single arm in `new` succeeded, otherwise
+                // `ArmOnceState` would answer `SpinPoll`), and this runs in
+                // non-ISR context (the dispatcher task), matching
+                // `PinDriver::enable_interrupt`'s documented requirement.
+                let reenabled = unsafe {
+                    EspError::convert(esp_idf_hal::sys::gpio_intr_enable(self.dio1.pin() as _))
+                }
+                .is_ok();
+                self.arm.note_reenable(reenabled);
+                if !reenabled {
+                    log::warn!(
+                        "radio: DIO1 interrupt re-enable failed — every subsequent wait will use the bounded spin-poll"
+                    );
+                }
+                reenabled
+            }
         }
     }
 }
@@ -460,20 +580,16 @@ impl Dio1Wait for GpioDio1Wait<'_> {
 
     fn wait_high(&mut self, timeout_ms: u32) -> Dio1WaitOutcome {
         // Fast path only — see this type's doc for why this check is not
-        // load-bearing for correctness.
+        // load-bearing for correctness. Deliberately BEFORE any driver call:
+        // a latched line needs neither an arm nor a re-enable.
         if self.dio1.is_high() {
             return Dio1WaitOutcome::Asserted;
         }
-        if self.dio1.set_interrupt_type(InterruptType::HighLevel).is_err()
-            || self.dio1.enable_interrupt().is_err()
-        {
-            // Observability: this path is otherwise silent — without a log
-            // line, a real ISR-service exhaustion in the field is
-            // indistinguishable from the interrupt-driven path ever having
-            // run at all, since the fallback's OWN behaviour (bounded,
-            // correct) gives no external signal that it fired.
-            log::warn!("radio: DIO1 interrupt arm failed — falling back to spin-poll for this wait");
-            return Self::spin_poll_fallback(&mut self.dio1, timeout_ms);
+        if self.arm.is_fallback() {
+            return Self::spin_poll_until(&mut self.dio1, uptime_ms() + timeout_ms as u64);
+        }
+        if !self.prepare_to_block() {
+            return Self::spin_poll_until(&mut self.dio1, uptime_ms() + timeout_ms as u64);
         }
         // Track an absolute deadline (not a per-wait timeout) so a spurious
         // or stale wake does not restart the budget — see this type's
@@ -484,10 +600,8 @@ impl Dio1Wait for GpioDio1Wait<'_> {
         loop {
             let now = uptime_ms();
             if now >= deadline {
-                // Timed out — disable so a later, unrelated fire doesn't
-                // land on a wait no one issued (see "Timeout path" doc
-                // above).
-                let _ = self.dio1.disable_interrupt();
+                // Timed out — leave the interrupt armed (see "Timeout path"
+                // doc above); we never disable/re-arm per wait.
                 return Dio1WaitOutcome::TimedOut;
             }
             let ticks = TickType::new_millis(deadline - now).ticks();
@@ -495,23 +609,38 @@ impl Dio1Wait for GpioDio1Wait<'_> {
                 // A notification is a hint, not a snapshot of the line (see
                 // "Postcondition" doc above) — re-check before trusting it.
                 if self.dio1.is_high() {
+                    // The ISR already disabled the pin interrupt; leave the
+                    // `fired` latch set so the next blocking wait re-enables
+                    // it once. A fast-path Asserted here (or next call, if
+                    // the latch is still high) needs no interrupt at all.
                     return Dio1WaitOutcome::Asserted;
                 }
                 // Stale/spurious: the notification is already consumed, so
                 // looping back genuinely re-blocks for the remaining
-                // deadline rather than spinning.
+                // deadline rather than spinning. The `fired` latch was set by
+                // the ISR that produced this notification; the prepare below
+                // flips the interrupt back on before that block (a no-op if
+                // a fresh fire already did so).
                 //
                 // Observability: this is the exact condition the checkpoint
                 // gate found undetectable in the field (a silently dropped
                 // TX with no signal it ever happened) — one `debug!` per
                 // occurrence turns "how often does this race actually fire
                 // on real hardware" from an open question into something a
-                // log capture answers directly.
+                // log capture answers directly. It is bounded by fires, not
+                // by polls: each stale wake consumes one notification, and
+                // the only producer is an actual DIO1 assertion.
                 log::debug!(
                     "radio: stale DIO1 notification observed with the line low — waiting for a genuine edge"
                 );
+                if !self.prepare_to_block() {
+                    // Degraded mid-wait (a failed re-enable): finish THIS
+                    // wait with the bounded spin-poll, still honouring the
+                    // caller's original absolute deadline.
+                    return Self::spin_poll_until(&mut self.dio1, deadline);
+                }
             } else {
-                let _ = self.dio1.disable_interrupt();
+                // Timed out — leave the interrupt armed, exactly as above.
                 return Dio1WaitOutcome::TimedOut;
             }
         }
