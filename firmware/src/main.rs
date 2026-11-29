@@ -723,6 +723,20 @@ fn send_ui_event(evt_tx: &SyncSender<ui::UiEvent>, dropped: &mut u32, event: ui:
 }
 
 fn run() -> anyhow::Result<()> {
+    // ── CORE-0 INTERRUPT BUDGET: read `docs/interrupt-budget.md` before adding
+    //    a peripheral driver to this function. ────────────────────────────────
+    // Every driver below that installs an ISR (`usb_serial_jtag_driver_install`,
+    // SPI, I2C, LEDC, UART, the GPIO ISR service) takes one non-shared,
+    // level-triggered `LOWMED` CPU interrupt line on the core that calls it —
+    // and core 0 has exactly ELEVEN of them on the ESP32-S3, of which FIVE are
+    // already gone to ESP-IDF startup. Both boards now end the boot at 11/11:
+    // there is no spare line. The Heltec V4 regression this branch fixes was a
+    // single extra allocation (the GPIO ISR service moved ahead of UART1), and
+    // its symptom was a fatal `ESP_ERR_NOT_FOUND` from the *UART* driver.
+    // The machine-checked ledger lives in `firmware_core::interrupt_budget`
+    // (`cargo test -p firmware-core`); add a new consumer there in the same
+    // commit that adds it here.
+
     // 1.5. USB-Serial-JTAG interrupt-driven RX driver (production builds only).
     //
     // With CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y, ESP-IDF startup wires VFS
@@ -1909,6 +1923,12 @@ fn run() -> anyhow::Result<()> {
 
     // 6. Initialise GPS UART1 (`Role::GnssTx` / `Role::GnssRx`; baud
     //    auto-probed — see below).
+    //
+    // ORDERING CONTRACT (interrupt budget): UART1's `esp_intr_alloc` is the
+    // board's last free core-0 `LOWMED` line, so nothing may take one ahead of
+    // this step — in particular the radio's DIO1 GPIO ISR service is armed
+    // lazily on the first `wait_high`, not in `Radio::init` (see
+    // `docs/interrupt-budget.md` and `radio::GpioDio1Wait`).
     //
     // The console has been redirected to USB-Serial-JTAG via
     // `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in sdkconfig.defaults, so the

@@ -341,9 +341,9 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 ///
 /// # Arm-once, never arm-per-wait
 ///
-/// The pin interrupt is armed **exactly once**, in [`GpioDio1Wait::new`]
-/// (`set_interrupt_type` + `enable_interrupt`). It is never armed again from
-/// `wait_high`.
+/// The pin interrupt is armed **exactly once**: `set_interrupt_type` +
+/// `enable_interrupt`, performed by the state machine on the first *blocking*
+/// `wait_high`. It is never armed again.
 ///
 /// This is a correctness requirement, not a micro-optimisation.
 /// `esp-idf-hal`'s `PinDriver::enable_interrupt` re-enters ESP-IDF's GPIO ISR
@@ -355,6 +355,28 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 /// both cores ended up spinning in `xPortEnterCriticalTimeout` until the
 /// interrupt WDT fired on both. The arm-once policy removes every per-poll
 /// call into that path.
+///
+/// # When the one arm happens — after UART1, not in `Radio::init`
+///
+/// The arm is **lazy**, and that deferral is load-bearing: installing the GPIO
+/// ISR service takes a non-shared, level-triggered `LOWMED` (`ESP_INTR_FLAG_*
+/// levels 1–3`) CPU interrupt line, and core 0 has only 11 of them
+/// (`firmware_core::interrupt_budget` transcribes ESP-IDF v5.2.2's table for
+/// the ESP32-S3). By the time `Radio::init` runs, 9 are already in use: five
+/// by IDF startup (esp_timer, task WDT, brownout, cross-core, systick) and four
+/// by this firmware (USB-Serial-JTAG, SPI2 and I2C on both boards, plus SPI3 on
+/// the Heltec / the I2S buzzer's GDMA channel on the T-Deck). The GNSS UART1
+/// driver installed a few steps later in `main::run` needs the last one.
+///
+/// Arming in [`GpioDio1Wait::new`] (which is what this type did between
+/// `dba0b45` and this fix) took that line first, and UART1 then failed with
+/// `No free interrupt inputs for UART1 interrupt (flags 0xE)` → fatal
+/// `ESP_ERR_NOT_FOUND` at boot. Arming on the first wait restores the ordering
+/// the wait always had before the arm-once work (first wait is well after
+/// UART1 init) **without** reintroducing a registration per wait: the state
+/// machine makes it exactly once, and a failure is permanent and logged once.
+/// [`GpioDio1Wait::arm`] documents the call itself; the budget ledger and the
+/// per-board headroom live in `firmware_core::interrupt_budget`.
 ///
 /// Re-arming after a fire is still required, because `esp-idf-hal`'s ISR
 /// entry point calls `gpio_intr_disable` on EVERY fire before invoking the
@@ -419,15 +441,15 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 ///
 /// # Fallback
 ///
-/// If the one-time arm in `new` fails (`set_interrupt_type`/
+/// If the one-time arm fails (`set_interrupt_type`/
 /// `enable_interrupt` return an `EspError` — e.g. the ISR service is out of
 /// slots), or a per-fire `gpio_intr_enable` fails, this falls back to the
 /// exact bounded spin-poll the driver used before the interrupt work: check
 /// the line, sleep 1 ms, honour the absolute deadline. That is strictly
 /// safer than an interrupt path that may have missed a wakeup. The failure
-/// is logged once at the transition (in `new`, or at the failed re-enable);
-/// it is never logged per wait, because the fallback itself is the steady
-/// state from then on.
+/// is logged once at the transition (on the first blocking wait, or at the
+/// failed re-enable); it is never logged per wait, because the fallback itself
+/// is the steady state from then on.
 ///
 /// # Task affinity
 ///
@@ -490,26 +512,45 @@ impl<'d> GpioDio1Wait<'d> {
         }
         .map_err(|_| RadioError::Spi)?;
 
-        // THE one arm. `new` is called from `Radio::init`; nothing below this
-        // line ever calls `enable_interrupt` again — see "Arm-once" above.
-        let armed = dio1
-            .set_interrupt_type(InterruptType::HighLevel)
-            .and_then(|()| dio1.enable_interrupt())
-            .is_ok();
-        if !armed {
-            // One line, once, at init — NOT per wait. This is the observability
-            // the old per-wait fallback log provided, without putting a stdio
-            // lock on the RX poll path.
-            log::warn!(
-                "radio: DIO1 interrupt arm failed at init — every wait will use the bounded spin-poll"
-            );
-        }
+        // Deliberately NOT armed here — see "When the one arm happens" above.
+        // `Radio::init` runs before the GNSS UART1 driver is installed, and the
+        // GPIO ISR service install this would perform is a non-shared
+        // `LOWMED` line that core 0 does not have spare at that point.
         Ok(Self {
             dio1,
             notification,
             fired,
-            arm: ArmOnceState::new(armed),
+            arm: ArmOnceState::unarmed(),
         })
+    }
+
+    /// THE one arm: install the GPIO ISR service (first call only, inside
+    /// ESP-IDF), set DIO1's interrupt type to level-triggered, and enable it.
+    ///
+    /// Called from [`Self::prepare_to_block`] on the first blocking wait —
+    /// never from `new`, and never again. See this type's "When the one arm
+    /// happens" doc for why the deferral is load-bearing (it is what keeps
+    /// UART1's interrupt allocatable) and `firmware_core::interrupt_budget`
+    /// for the ledger.
+    fn arm(&mut self) -> bool {
+        let armed = self
+            .dio1
+            .set_interrupt_type(InterruptType::HighLevel)
+            .and_then(|()| self.dio1.enable_interrupt())
+            .is_ok();
+        self.arm.note_armed(armed);
+        if !armed {
+            // One line, once — NOT per wait. This is the observability the old
+            // per-wait fallback log provided, without putting a stdio lock on
+            // the RX poll path. A failed arm is not an init error: the wait
+            // degrades to the bounded spin-poll for the rest of the run, and
+            // the state machine makes that permanent so this fires once.
+            log::warn!(
+                "radio: DIO1 interrupt arm failed on the first blocking wait — \
+                 every wait will use the bounded spin-poll"
+            );
+        }
+        armed
     }
 
     /// The exact spin-poll this driver used before the interrupt work — the
@@ -528,35 +569,37 @@ impl<'d> GpioDio1Wait<'d> {
         }
     }
 
-    /// Prepare to block. Consumes the ISR's `fired` latch and, if a fire
-    /// disabled the pin interrupt, flips the interrupt-enable bit back on
-    /// with the register-level `gpio_intr_enable` — NOT
-    /// `PinDriver::enable_interrupt`, which would re-enter the GPIO ISR
-    /// service/registration path this type exists to keep off the wait path.
+    /// Prepare to block. Performs the one-time arm if it has not happened yet
+    /// (see [`Self::arm`]), consumes the ISR's `fired` latch, and — if a fire
+    /// disabled the pin interrupt — flips the interrupt-enable bit back on with
+    /// the register-level `gpio_intr_enable`, NOT `PinDriver::enable_interrupt`,
+    /// which would re-enter the GPIO ISR service/registration path this type
+    /// exists to keep off the wait path.
     ///
     /// Returns `false` when the wait must use the bounded spin-poll instead
-    /// (arm failed at init, or a re-enable failed). The failure transition is
-    /// logged exactly once: `ArmOnceState` then keeps returning `SpinPoll`,
-    /// so the warn below is unreachable again.
+    /// (the one arm failed, or a re-enable did). Each failure transition is
+    /// logged exactly once: `ArmOnceState` then keeps returning `SpinPoll`, so
+    /// neither warn is reachable again.
     fn prepare_to_block(&mut self) -> bool {
         if self.fired.swap(false, Ordering::AcqRel) {
             self.arm.note_fired();
         }
         match self.arm.next_action() {
+            InterruptAction::Arm => self.arm(),
             InterruptAction::SpinPoll => false,
             InterruptAction::Block => true,
             InterruptAction::ReEnable => {
                 // SAFETY: plain IDF driver call on this driver's own pin.
                 // The GPIO ISR service and this pin's handler were installed
-                // exactly once in `new`; this only sets the pin's
+                // exactly once by `arm()`; this only sets the pin's
                 // interrupt-enable bit back on, exactly reversing the
                 // `gpio_intr_disable` that `esp-idf-hal`'s ISR entry point
                 // performs before invoking our callback. The pin is valid
                 // (constructed from a `PinDriver`), the service is installed
-                // (the single arm in `new` succeeded, otherwise
-                // `ArmOnceState` would answer `SpinPoll`), and this runs in
-                // non-ISR context (the dispatcher task), matching
-                // `PinDriver::enable_interrupt`'s documented requirement.
+                // (the one arm succeeded, otherwise `ArmOnceState` would
+                // answer `SpinPoll`), and this runs in non-ISR context (the
+                // dispatcher task), matching `PinDriver::enable_interrupt`'s
+                // documented requirement.
                 let reenabled = unsafe {
                     EspError::convert(esp_idf_hal::sys::gpio_intr_enable(self.dio1.pin() as _))
                 }
