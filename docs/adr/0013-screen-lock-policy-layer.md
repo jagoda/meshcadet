@@ -174,8 +174,17 @@ An attempt counter held in RAM only (`firmware_core::ui::lock::
 LockAttemptState`). Attempts 1–4 are free; the 5th consecutive wrong PIN
 starts an escalating lockout of 30s → 60s → 120s → 300s, capped at 300s
 (`lockout_seconds_after_failure`); a correct PIN resets the counter. **If
-the lock is enabled, the device boots locked** (`boots_locked`). No
-wipe-after-N.
+the lock is enabled AND a lock PIN is configured, the device boots locked**
+(`boots_locked(lock_enabled, lock_pin_len)`). No wipe-after-N.
+
+The PIN half of that gate was added after a field lockout: an owner enabled
+the lock from the admin menu without ever setting a lock PIN, and the device
+booted to a lock screen nothing could satisfy (the admin PIN deliberately
+does not unlock it), recoverable only over USB. The enable flag alone is
+not a satisfiable lock. The gate now requires both facts, the menu action
+and the admin server both refuse to set the enable bit with no PIN, and a
+device carrying the older inconsistent state boots unlocked with a warning
+so the owner can fix it (`set-lock-pin`, or `lock-config --disable`).
 
 Rejected: persisting the counter to NVS. An NVS write on every wrong PIN is
 an attacker-controlled flash-write amplifier — a trivial wear DoS from the

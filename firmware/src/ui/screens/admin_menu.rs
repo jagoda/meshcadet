@@ -109,6 +109,12 @@ slint::slint! {
         // above, wired through `MenuAction::SetLockEnabled`/
         // `SetLockTimeout` (see `ui::mod::UiRuntime::navigate_to_admin_menu`).
         in property <bool>   lock_enabled: false;
+        // Lockout fix (layer 2's UI signal): `false` = no screen-lock PIN is
+        // configured, so this row cannot enable the lock (the lock screen
+        // accepts only that PIN). The label then says "set PIN" and the
+        // toggle refuses/snaps back — see `on_toggle_lock_enabled`. Defaults
+        // to `true` so the common (PIN configured) rendering is unchanged.
+        in property <bool>   lock_pin_set: true;
         in property <int>    lock_timeout_s: 300;
         in property <string> lock_timeout_display: "300s";
         // Backlight-brightness stepper (meshcadet-power-optimization Phase
@@ -267,7 +273,9 @@ slint::slint! {
                     // ── Screen lock (plan D1/D6) ─────────────────────────────
                     SettingsRow {
                         kind: "toggle";
-                        label: "🔒  Screen lock";
+                        // Lockout fix: with no lock PIN stored the row states
+                        // the fix up front; the toggle itself is refused too.
+                        label: lock_pin_set ? "🔒  Screen lock" : "🔒  Screen lock — set PIN";
                         toggle-value: lock_enabled;
                         selected: selected_index == 3;
                         tapped => { root.toggle_lock_enabled(); }
@@ -398,6 +406,13 @@ impl AdminMenuScreen {
     /// (plan D6 `LOCK_SCREEN_ENABLE`, `lock_flags` bit 0).
     pub fn set_lock_enabled(&self, v: bool) {
         self.component.set_lock_enabled(v);
+    }
+
+    /// Seed the lock row's "no PIN configured" state. `false` labels the row
+    /// "set PIN" and backs the refusal in [`Self::on_toggle_lock_enabled`];
+    /// defaults to `true` (PIN configured) in the markup.
+    pub fn set_lock_pin_set(&self, v: bool) {
+        self.component.set_lock_pin_set(v);
     }
 
     /// Set the initial displayed lock idle-timeout
@@ -557,12 +572,20 @@ impl AdminMenuScreen {
 
     /// Fires `cb(new_value)` when the user taps the screen-lock enable row.
     /// See [`Self::on_toggle_notif_visual`] for the displayed-state contract.
-    pub fn on_toggle_lock_enabled(&self, cb: impl Fn(bool) + 'static) {
+    ///
+    /// `cb` returns whether the caller ACCEPTED the new value. With no
+    /// lock PIN configured the caller refuses (the lock screen could never be
+    /// unlocked), and the switch is snapped back here so the row can never
+    /// display an enable the device did not accept — the lockout fix's UI
+    /// half, paired with the row's "set PIN" label.
+    pub fn on_toggle_lock_enabled(&self, cb: impl Fn(bool) -> bool + 'static) {
         let comp = self.component.clone_strong();
         self.component.on_toggle_lock_enabled(move || {
             let new_val = !comp.get_lock_enabled();
             comp.set_lock_enabled(new_val);
-            cb(new_val);
+            if !cb(new_val) {
+                comp.set_lock_enabled(!new_val);
+            }
         });
     }
 

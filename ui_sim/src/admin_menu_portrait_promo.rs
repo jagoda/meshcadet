@@ -68,6 +68,10 @@ slint::slint! {
         // Screen-lock enable toggle + idle-timeout stepper (screen-lock
         // plan D1/D6).
         in property <bool>   lock_enabled: false;
+        // Lockout fix: `false` = no screen-lock PIN configured → the row is
+        // labelled "set PIN" and refuses to enable the lock (mirrors
+        // `firmware/src/ui/screens/admin_menu_portrait.rs`).
+        in property <bool>   lock_pin_set: true;
         in property <int>    lock_timeout_s: 300;
         in property <string> lock_timeout_display: "300s";
         // Backlight-brightness stepper (meshcadet-power-optimization Phase 4).
@@ -230,7 +234,7 @@ slint::slint! {
                     // ── Screen lock (plan D1/D6) ─────────────────────────────
                     SettingsRow {
                         kind: "toggle";
-                        label: "🔒  Screen lock";
+                        label: lock_pin_set ? "🔒  Screen lock" : "🔒  Screen lock — set PIN";
                         toggle-value: lock_enabled;
                         toggle-width: 52px;
                         toggle-height: 28px;
