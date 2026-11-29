@@ -8,6 +8,96 @@ Versioning is managed by [release-please](https://github.com/googleapis/release-
 The entry below documents everything landed before release-please's first
 `chore(release): vX.Y.Z` PR.
 
+## [0.10.0](https://github.com/jagoda/meshcadet/compare/v0.9.0...v0.10.0) (2026-11-29)
+
+
+### Added
+
+* **audio:** shared notification-tone policy + LEDC piezo sink for the Heltec kit ([2d22e23](https://github.com/jagoda/meshcadet/commit/2d22e239f3d6d52b8b61ee3de1c2ca5253b5bf15))
+* **diagnostics:** print stable boot-time board/pin map ([a3243d4](https://github.com/jagoda/meshcadet/commit/a3243d4fcb45f0aa9341a1cd9d178f9ffcafeee2))
+* **firmware-core:** add compile-time board pin claim tables ([0ddc8ac](https://github.com/jagoda/meshcadet/commit/0ddc8ace4d5b37ba2753744ca532c1d6a24f605e))
+* **firmware-core:** pure CHSC6x touch decode, debounce and transform ([ba14957](https://github.com/jagoda/meshcadet/commit/ba14957df25a5ef703e38ae3c0a6db5b3a658158))
+* **firmware:** add a rotation probe stage to the Heltec probe ([7fdd0ef](https://github.com/jagoda/meshcadet/commit/7fdd0efba52e27c7e2e4e6b310d915246cc4f7a6))
+* **firmware:** add Heltec WiFi LoRa 32 V4 (R2 + TFT kit) as a second board ([4fed541](https://github.com/jagoda/meshcadet/commit/4fed5419ed1cf8f3af7fe12a028409192c3737ae))
+* **firmware:** add heltec-probe hardware-identify build ([e910e53](https://github.com/jagoda/meshcadet/commit/e910e530be57e430face1d9a4b0748c902fe1d4f))
+* **firmware:** boot the T-Deck UI on the Heltec V4 (slice d1) ([b29ab4a](https://github.com/jagoda/meshcadet/commit/b29ab4a2d72d8ea2792fafdf55f852b8471858d2))
+* **firmware:** enable clamped Heltec TX with sequenced FEM PA path ([fc60671](https://github.com/jagoda/meshcadet/commit/fc6067199cf4955523c3880a732fb60cde9dc4ef))
+* **firmware:** extract StatusRow and add the portrait GPS status screen ([5b3f41f](https://github.com/jagoda/meshcadet/commit/5b3f41f95f75a13f1e7ccf463035aa25f79b72c6))
+* **firmware:** Heltec V4 RX bring-up with antenna-power conversion ([5ade01e](https://github.com/jagoda/meshcadet/commit/5ade01ed73c5e63562eeab25718c56717d46ab98))
+* **firmware:** label app images with static per-board slug ([8fa6850](https://github.com/jagoda/meshcadet/commit/8fa685067e85169e426e24014b15b2f2f8dc71c0))
+* **firmware:** log CHSC6x touch calibration candidates and raw range ([9cce817](https://github.com/jagoda/meshcadet/commit/9cce8172b725dd24323d5b95a870b5dc2425e8c5))
+* **firmware:** on-screen QWERTY for the Heltec Compose screen ([5add1bc](https://github.com/jagoda/meshcadet/commit/5add1bc2dd8e364c688611fbf29772a91dd527d3))
+* **firmware:** portrait admin menu with stacked rows per ADR-0018 D7 ([8645296](https://github.com/jagoda/meshcadet/commit/86452966246d65f597990d5430d7f2c08926362b))
+* **firmware:** portrait lock overlay on the shared keypad ([b6fab9f](https://github.com/jagoda/meshcadet/commit/b6fab9f7d9f3c45b3334180c03c345d27f4aba7c))
+* **firmware:** portrait message-view arrangement and portrait render path ([93f540e](https://github.com/jagoda/meshcadet/commit/93f540e116a7d28be2be28b4d38826174b4f9544))
+* **firmware:** portrait PIN-entry pad with 44px keys ([1e2992e](https://github.com/jagoda/meshcadet/commit/1e2992ee7c900480389161531d3691b5a893654a))
+* **firmware:** portrait splash and unprovisioned arrangements per ADR-0018 D1 ([20f552a](https://github.com/jagoda/meshcadet/commit/20f552a46ae3cca89c94e4b140d963e3b0a456b9))
+* **firmware:** power, reset and standby sequencing for the Heltec V4 GNSS ([2c49fdd](https://github.com/jagoda/meshcadet/commit/2c49fdd3de5c4c5397516239b67b6cc077c2a4d1))
+* **firmware:** real Heltec V4 battery meter from schematic divider ([6259cba](https://github.com/jagoda/meshcadet/commit/6259cba725654465c150f5e8ae7ebf8d9332dd59))
+* **release:** publish per-board T-Deck and Heltec images ([b0001db](https://github.com/jagoda/meshcadet/commit/b0001db054a3a4672a28b9f336549e91eff5ac06))
+* **site:** describe both supported boards across the site copy ([a64bf07](https://github.com/jagoda/meshcadet/commit/a64bf07f98eb2f31805c9a5d2d5e1b24ee4772fb))
+* **site:** verify board and partition fit before the web flasher writes ([9f8dac5](https://github.com/jagoda/meshcadet/commit/9f8dac55ecc3c6762445aa6a913e95b05acc573e))
+* **ui:** blink the Heltec LCD backlight for asleep notifications, on a black panel ([5dec618](https://github.com/jagoda/meshcadet/commit/5dec6187a56c3731eb84ed485e15fc61ca2cfd44))
+* **ui:** portrait Heltec contact list with runtime orientation plumbing ([4c1f2de](https://github.com/jagoda/meshcadet/commit/4c1f2de5ac98a0015b6b17ca070613658363a015))
+
+
+### Fixed
+
+* **buzzer:** drive the Heltec piezo with the fade-free LEDC duty pair ([e9b552d](https://github.com/jagoda/meshcadet/commit/e9b552d36bbe84828575e787d820c5c01de38151))
+* **claims:** make board text entry real and stop citing inert guards ([d593149](https://github.com/jagoda/meshcadet/commit/d593149b4349e54b762d411f1f8fbbeecb70f34d))
+* **firmware-core:** correct CHSC6x decode to the real 16-byte frame ([9a2f8d3](https://github.com/jagoda/meshcadet/commit/9a2f8d3ab39627022a548a7ad4b7767379e3a3b5))
+* **firmware-core:** make the zero-MB PSRAM note depend on the build mode ([ea7ef7c](https://github.com/jagoda/meshcadet/commit/ea7ef7cdd4e11afaab8f7e7c32c267328726d668))
+* **firmware-core:** portrait touch rotation is Deg0, measured by tap test ([6b93ef0](https://github.com/jagoda/meshcadet/commit/6b93ef047dbc2ad410d162faef0cb7a813e64129))
+* **firmware-core:** quote the whole fem-unread probe note ([dfb16da](https://github.com/jagoda/meshcadet/commit/dfb16dabb64c39caa4fcfc6e08aada7293a1e4cd))
+* **firmware-core:** reject malformed provisioning records instead of trusting them ([92e3057](https://github.com/jagoda/meshcadet/commit/92e30570518b47cc02f41b0d81b8691318e53c3f))
+* **firmware-core:** separate board axes, verify R8 pins, gate FEM modes ([feec672](https://github.com/jagoda/meshcadet/commit/feec67225ed72dd7278f17b73521a3f6cdc30d8e))
+* **firmware-core:** silence needless_range_loop lints that fail CI clippy ([6792707](https://github.com/jagoda/meshcadet/commit/6792707564a36020c263191d9a4c209bdf401166))
+* **firmware-core:** silence needless_range_loop lints that fail CI clippy ([975ff13](https://github.com/jagoda/meshcadet/commit/975ff136c45f2f30e9aeef477988291f83643ad9))
+* **firmware:** bound recursive target path copies from partitions.csv glob ([23c9530](https://github.com/jagoda/meshcadet/commit/23c9530690269839dc49922bfb6b4707ec98b6e3))
+* **firmware:** compile only the board's contact-list arrangement ([87e32c0](https://github.com/jagoda/meshcadet/commit/87e32c06ca3553a6bd1eec3acb16cadda5aa4d70))
+* **firmware:** drive the Heltec V4 panel with INVON, not INVOFF ([53815d7](https://github.com/jagoda/meshcadet/commit/53815d73e916eab9fff59635377468e64a90f2d7))
+* **firmware:** make the S3 flash-rodata/PSRAM seam observable at boot ([e666852](https://github.com/jagoda/meshcadet/commit/e6668529b341144237eca283a4ae272ff031a954))
+* **firmware:** per-board app-descriptor slugs, a guard for them, and a seam verdict that only asserts what it prints ([b22bcfd](https://github.com/jagoda/meshcadet/commit/b22bcfd011df5b18bcf76d928561cfb8245a65c3))
+* **firmware:** stop an empty GO tap from latching the Heltec compose send ([2cc1375](https://github.com/jagoda/meshcadet/commit/2cc1375f726ff53bca13003f4ab0c53ef3571409))
+* **heltec:** render notification pitch in the piezo's ~4 kHz band ([72096b6](https://github.com/jagoda/meshcadet/commit/72096b6e6683987cf74c4b3f13fc789f808d0a30))
+* **lock:** require a lock PIN before the screen lock can be enabled ([c822e3d](https://github.com/jagoda/meshcadet/commit/c822e3de1a0484c1a47a202ac2ad4784a0013ddd))
+* **radio:** arm DIO1 interrupt once, not per wait ([a78b039](https://github.com/jagoda/meshcadet/commit/a78b039b4abbe8a2f8ca47df83ff271806419907))
+* **radio:** arm DIO1 on first wait, not in Radio::init (UART1 starvation) ([a3f005f](https://github.com/jagoda/meshcadet/commit/a3f005f18afa985a0b838efcb8e044c5a11aef25))
+* **radio:** bound SX1262 TX in hardware and abort on missed TxDone ([be82789](https://github.com/jagoda/meshcadet/commit/be8278959807f6c5dd07e7c28c39830c3a8d3287))
+* **site:** accept pre-board manifests for the T-Deck Plus ([cb669f2](https://github.com/jagoda/meshcadet/commit/cb669f2c7295bd63e6a3ae86a545ee15aed4c37c))
+* **site:** accept pre-slug images for pre-board T-Deck releases ([3c737e4](https://github.com/jagoda/meshcadet/commit/3c737e490964003ef09cd487d23f67dec328f0bf))
+* **ui:** apply the touch transform in exactly one stage ([7d549de](https://github.com/jagoda/meshcadet/commit/7d549de0c887831170074526a076dccc1b113497))
+* **ui:** format the CHSC6x transform boot line in host-tested code ([50fef15](https://github.com/jagoda/meshcadet/commit/50fef1554bffa8c0b55466765b5c1586713da633))
+* **ui:** let the splash's own animation clock decide the dismissal ([dfddccd](https://github.com/jagoda/meshcadet/commit/dfddccd6dbb2f52e48366b7d419bec571c9a6fb4))
+* **ui:** present the screen lock in its own frame on lock entry ([2c39976](https://github.com/jagoda/meshcadet/commit/2c39976dacbf7fc52c9395b89c3e86722a1ee63c))
+* **ui:** rebuild on unlock and repaint fully on wake ([99ffa95](https://github.com/jagoda/meshcadet/commit/99ffa95865075e71de489a7389c2ddc4f8f12eb8))
+
+
+### Changed
+
+* **firmware:** compile each board only its own drivers ([c3689ae](https://github.com/jagoda/meshcadet/commit/c3689ae9477e18f64c2df1abd1172f1655ec50af))
+* **firmware:** read T-Deck pins from firmware_core's board table ([acc53fd](https://github.com/jagoda/meshcadet/commit/acc53fd234f776aec0c7384ec8f0fb5890b517e0))
+* **ui:** extract ContactRow and MessageBubble into shared Slint components ([c5b5ed0](https://github.com/jagoda/meshcadet/commit/c5b5ed025b0c435084b659c67d0efb36bd7ba6eb))
+* **ui:** extract StatusBar, SettingsRow and Keypad into shared components ([8503e75](https://github.com/jagoda/meshcadet/commit/8503e757e90c58efaf9c15e7a5e55b9c29853b39))
+* **ui:** flush lines through Display::set_pixels with a checked window ([3c55122](https://github.com/jagoda/meshcadet/commit/3c55122b4a29a48946b5b804749cbae3fec94485))
+
+
+### Documentation
+
+* **adr:** align ADR-0016 names with landed board code ([6876067](https://github.com/jagoda/meshcadet/commit/68760674c7d4bedd2dc5a6458a6428e7f9749974))
+* **adr:** propose board abstraction and second-board support ([beaf911](https://github.com/jagoda/meshcadet/commit/beaf911cd030e5007737ec015a364160709801ef))
+* **adr:** record ADR-0017 as not planned, design kept as an option ([d7e343a](https://github.com/jagoda/meshcadet/commit/d7e343a757e64a8e08cb36a747f3a447317b049a))
+* **adr:** record ADR-0017 power-off and deep sleep for the Heltec ([655421d](https://github.com/jagoda/meshcadet/commit/655421d538c17dd8b8bf8cd1ca01e9a3473dd8c5))
+* **adr:** record ADR-0018 Heltec portrait UI orientation policy ([32c2437](https://github.com/jagoda/meshcadet/commit/32c2437c727d16a7ac6caa61664712a2bbf4282e))
+* **adr:** record D6 text entry follows the hardware ([56b0cdb](https://github.com/jagoda/meshcadet/commit/56b0cdb7791b8197e5a124c58bf529e4663b9169))
+* **adr:** tag ADR-0018's claims by what the tree can support ([3424838](https://github.com/jagoda/meshcadet/commit/34248389bb95fbc424920d00e36ab1a0a3e98fd7))
+* document the Heltec V4 board target and its caveats ([31d7448](https://github.com/jagoda/meshcadet/commit/31d7448ede10881838f36e5abbd88d89f3eb64d7))
+* **heltec:** audible notifications need the optional buzzer module ([5a009cd](https://github.com/jagoda/meshcadet/commit/5a009cd55d300c365e30315a01ac95a6d911f2c5))
+* **notice:** credit MeshCore and Meshtastic board references ([9ebad19](https://github.com/jagoda/meshcadet/commit/9ebad1933c706777608abffcf3921f9bd77e6122))
+* state the real Heltec release status, fix the provisioner QR claim ([dad0621](https://github.com/jagoda/meshcadet/commit/dad0621b8ed3643ee8e8a90336c3c65e5de3698b))
+* surface the core-0 interrupt budget where features get planned ([3550936](https://github.com/jagoda/meshcadet/commit/3550936a4ac75944842f720c6d4dd267e06d0da2))
+* **ui:** add 320x240 portrait spike renders and cost measurements ([161fd27](https://github.com/jagoda/meshcadet/commit/161fd279b11a6e8ad9e5ee8d08f5f93ea174a226))
+
 ## [0.9.0](https://github.com/jagoda/meshcadet/compare/v0.8.0...v0.9.0) (2026-11-15)
 
 
