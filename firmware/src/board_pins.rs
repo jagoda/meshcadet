@@ -277,14 +277,24 @@ pub const BOUND_ROLES: &[Role] = &[
     Role::TouchSda,
     Role::TouchScl,
     Role::TouchRst,
-    // GNSS UART1 (the R2 TFT-kit table claims these; no GPS-specific bring-up
-    // is added in this slice, the existing driver simply has pins to bind).
+    // GNSS UART1 (the R2 TFT-kit table claims these; the existing driver
+    // simply has pins to bind).
     Role::GnssTx,
     Role::GnssRx,
     // Battery ADC + its switched-divider enable (Heltec V4 schematic:
     // R27/R28 390k/100k, Q5/Q6 gated by ADC_Ctrl GPIO37).
     Role::BatteryAdc,
     Role::AdcCtrl,
+    // GNSS module power/reset/standby (crate::gnss_power, Heltec only — the
+    // T-Deck binds none of them, so it gains no GPIO writes). Their ACTIVE
+    // LEVELS are not in this table and cannot be: `Kind::Output` says a pin is
+    // driven, never what a level means. They live in
+    // `firmware_core::board::GnssPowerLines` + `gnss_power()` and are sourced
+    // there; a board that binds these roles without recording them answers
+    // `GnssPower::Unsourced` and is driven not at all (fail closed).
+    Role::GnssEn,
+    Role::GnssRst,
+    Role::GnssStandby,
 ];
 
 // ── Binding ──────────────────────────────────────────────────────────────────
