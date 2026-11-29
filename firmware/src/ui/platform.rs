@@ -44,6 +44,8 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{PhysicalPosition, PhysicalSize};
 
+use firmware_core::ui::repaint::FullRepaintLatch;
+
 use crate::board_pins::TOUCH_TRANSFORM_STAGE;
 use crate::ui::display::{BoardDisplay, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
@@ -110,7 +112,10 @@ impl TDeckPlatform {
         // size, eliminating size-snapping. See the `emoji_font` module comment.
         window.renderer().register_bitmap_font(emoji_font::emoji_bitmap_font());
 
-        Rc::new(TDeckWindowAdapter { window })
+        Rc::new(TDeckWindowAdapter {
+            window,
+            full_repaint: FullRepaintLatch::new(),
+        })
     }
 }
 
@@ -136,6 +141,9 @@ impl Platform for TDeckPlatform {
 /// GT911 touch event).
 pub struct TDeckWindowAdapter {
     window: Rc<MinimalSoftwareWindow>,
+    /// One-shot "the panel's contents are not trustworthy" flag — see
+    /// [`Self::request_full_repaint`].
+    full_repaint: FullRepaintLatch,
 }
 
 impl TDeckWindowAdapter {
@@ -194,6 +202,26 @@ impl TDeckWindowAdapter {
             return Ok(());
         }
         self.window.draw_if_needed(|renderer| {
+            // Wake contract: `sleep_screen` black-filled the Heltec's GRAM
+            // (product requirement: the blink must pulse black), so Slint's
+            // ReusedBuffer dirty-region cache describes a panel that no
+            // longer holds those pixels. `request_redraw()` alone only sets
+            // the needs-redraw flag — it does not invalidate that cache, so
+            // it would repaint just the last dirty rows over a black panel.
+            //
+            // Clearing the partial-render cache immediately before this one
+            // render makes `apply_dirty_region` treat every item as new, so
+            // this frame is a TRUE full repaint. Restoring `ReusedBuffer`
+            // before `render_by_line` (rather than after) is what keeps the
+            // cost to exactly one frame: the render repopulates the cache,
+            // and the next frame is incremental again. The
+            // `ui_sim/tests/full_repaint_latch.rs` host test pins that
+            // sequence against a real `MinimalSoftwareWindow`: 240 lines on
+            // the armed frame, 0 on an unchanged follow-up.
+            if self.full_repaint.take() {
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+                renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            }
             renderer.render_by_line(TDeckLineRenderer { display });
         });
         Ok(())
@@ -207,6 +235,20 @@ impl TDeckWindowAdapter {
     /// actually surfaces on the panel instead of leaving the previous screen's
     /// pixels on the display.
     pub fn request_redraw(&self) {
+        self.window.request_redraw();
+    }
+
+    /// Request a genuine FULL-FRAME repaint on the next `render_if_needed`.
+    ///
+    /// Unlike [`Self::request_redraw`], this invalidates the software
+    /// renderer's partial-render cache for exactly one frame — required
+    /// after screen sleep because the Heltec's sleep path deliberately
+    /// black-fills GRAM and Slint's dirty-region cache still describes the
+    /// pre-sleep frame. See [`FullRepaintLatch`] and the render callback
+    /// above. Arming is one-shot: a render consumes it, and repeated arms
+    /// before that render still produce one full frame.
+    pub fn request_full_repaint(&self) {
+        self.full_repaint.arm();
         self.window.request_redraw();
     }
 

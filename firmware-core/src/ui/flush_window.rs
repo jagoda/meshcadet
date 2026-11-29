@@ -81,6 +81,24 @@ impl FlushWindow {
     }
 }
 
+/// Every address window needed to fill the WHOLE active frame, one per
+/// scanline, top to bottom.
+///
+/// This is the `set_pixels` equivalent of `DrawTarget::clear`: the Heltec's
+/// sleep transition fills GRAM with black so the first blink after a sleep
+/// reveals black rather than a stale UI frame. It must drive that fill through
+/// the active frame (`HeltecDisplay::frame_size`), not `mipidsi`'s
+/// `bounding_box()` — `set_orientation` leaves that box at the BUILD-TIME
+/// orientation, so on a rotated panel `clear()` addresses the wrong window
+/// (ADR-0018 D5's stale-box trap).
+///
+/// One window per line keeps the fill on the same non-clipping `set_pixels`
+/// path as every other flush; no `fill_contiguous` intersection can silently
+/// drop columns. An empty frame yields no windows.
+pub fn full_frame_line_windows(frame: (u16, u16)) -> impl Iterator<Item = FlushWindow> {
+    (0..frame.1).filter_map(move |line_y| line_window(frame, line_y, 0, frame.0))
+}
+
 /// The `set_pixels` window for one dirty horizontal strip of `frame`.
 ///
 /// `frame` is the **active** logical `(width, height)` in pixels — post-
@@ -230,6 +248,62 @@ mod tests {
             );
             assert!(window.is_in_frame(FRAME.0, FRAME.1));
         }
+    }
+
+    /// The Heltec sleep fill must cover the ACTIVE frame, not the panel
+    /// profile's stale boot frame. On the Heltec the frame is portrait
+    /// (240x320) at sleep time while `mipidsi`'s `bounding_box()` still
+    /// reports the build-time Deg90 landscape box (320x240) — the exact
+    /// wrong-window bug `clear()` had.
+    #[test]
+    fn full_frame_fill_uses_the_active_frame_not_the_stale_boot_frame() {
+        let active = (240u16, 320u16); // Heltec portrait, what self.frame_size holds
+        let stale = (320u16, 240u16); // mipidsi's build-time Deg90 bounding_box
+
+        let windows: Vec<FlushWindow> = full_frame_line_windows(active).collect();
+        assert_eq!(
+            windows.len(),
+            usize::from(active.1),
+            "one window per active-frame scanline (320 portrait rows)"
+        );
+        for (y, window) in windows.iter().enumerate() {
+            assert_eq!(
+                *window,
+                FlushWindow {
+                    sx: 0,
+                    sy: y as u16,
+                    ex: active.0 - 1,
+                    ey: y as u16,
+                },
+                "row {y} must address the full 240-pixel active-frame width"
+            );
+            assert!(
+                window.is_in_frame(active.0, active.1),
+                "row {y} window {window:?} must be inside the active 240x320 frame"
+            );
+            // The same row on the stale box either addresses only 240 of the
+            // 320 columns or, past row 239, is not even in that box.
+            let stale_window = line_window(stale, y as u16, 0, active.0)
+                .expect("non-empty span on a non-empty frame");
+            if y < usize::from(stale.1) {
+                assert!(stale_window.is_in_frame(stale.0, stale.1));
+                assert_eq!(stale_window.ex, active.0 - 1);
+                assert!(
+                    stale_window.ex < stale.0 - 1,
+                    "the stale 320x240 box would leave 80 columns of a portrait row unfilled"
+                );
+            } else {
+                assert!(
+                    !stale_window.is_in_frame(stale.0, stale.1),
+                    "the stale 320x240 box has no row {y}; filling against it would write \
+                     outside the box"
+                );
+            }
+        }
+
+        // A degenerate frame has nothing to fill, not a zero-sized window.
+        assert_eq!(full_frame_line_windows((0, 320)).count(), 0);
+        assert_eq!(full_frame_line_windows((240, 0)).count(), 0);
     }
 
     /// Degenerate case 3: the off-by-one positions at both edges — the exact

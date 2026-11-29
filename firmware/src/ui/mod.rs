@@ -228,7 +228,8 @@ use firmware_core::ui::touch::touch_wake_transition;
 // clock, and NVS-backed storage) — see `firmware_core::ui::lock`'s module
 // doc for the full division of labor.
 use firmware_core::ui::lock::{
-    attempt_unlock, boots_locked, idle_lock_due, lock_enabled_without_pin, unlock_attempt_allowed,
+    attempt_unlock, boots_locked, idle_lock_due, lock_enabled_without_pin, may_construct_screen,
+    unlock_attempt_allowed,
     LockAttemptState,
 };
 use firmware_core::lock_store::verify as verify_lock_pin;
@@ -239,8 +240,8 @@ use firmware_core::lock_store::verify as verify_lock_pin;
 // module's own `UiRuntime::next_tick_period_ms` wrapper method below.
 use firmware_core::ui::idle_tick::{
     blink_outputs, dim_brightness_pct, next_tick_period_ms as pure_next_tick_period_ms, render_gate,
-    screen_idle_action, sleep_sequence, wake_forces_full_repaint, ScreenIdleAction, SleepStep,
-    UiBoard, ASLEEP_BLINK_TICK_MS, ASLEEP_IDLE_TICK_MS, DIM_LEAD_MS,
+    screen_idle_action, sleep_sequence, wake_forces_full_repaint, wake_requires_full_repaint,
+    ScreenIdleAction, SleepStep, UiBoard, ASLEEP_BLINK_TICK_MS, ASLEEP_IDLE_TICK_MS, DIM_LEAD_MS,
 };
 use screens::contact_list::{build_channel_items, build_contact_items};
 use screens::message_view::{build_message_items, wrap_outgoing_mentions};
@@ -2370,7 +2371,15 @@ impl<'d> UiRuntime<'d> {
         // first time, `splash_animation_started` is already `true` (or the
         // splash was never reached / never dismissed — see the dismissal gate
         // right below, unchanged).
-        if !self.splash_dismiss_attempted && matches!(self.active_screen, ActiveScreen::Splash(_)) {
+        // Screen lock (D3 invariant): a non-input dispatch may only construct
+        // or present a screen when it owns the shared window. While `locked`
+        // the window belongs to the lock overlay, so the splash stays put and
+        // is dismissed on the first tick after `unlock()` instead of racing
+        // the overlay and becoming the window's current component.
+        if !self.splash_dismiss_attempted
+            && may_construct_screen(self.locked)
+            && matches!(self.active_screen, ActiveScreen::Splash(_))
+        {
             let elapsed = now_ms.saturating_sub(self.splash_started_ms);
             let animation_elapsed = self.splash_animation_started
                 .then(|| now_ms.saturating_sub(self.splash_animation_started_ms));
@@ -2401,96 +2410,110 @@ impl<'d> UiRuntime<'d> {
         let nav = self.pending_nav.get();
         if nav != 0 {
             self.pending_nav.set(0);
-            // BUG FIX:
-            // any explicit navigation the user triggers supersedes an
-            // outstanding deferred post-send nav (see
-            // `deferred_message_view_nav_at_ms`'s field doc) — code `6`
-            // below re-arms it fresh if this dispatch IS itself a new Send.
-            // Without this, a stray deferred nav could fire later against
-            // whatever screen the user has since navigated to (e.g. Back
-            // to MessageView, then Write again to reopen a fresh Compose —
-            // the type-only check at the deferred-nav site below can't tell
-            // that apart from the ORIGINAL Compose instance the send
-            // happened on).
-            self.deferred_message_view_nav_at_ms = None;
-            match nav {
-                1 => { // ContactList → PinEntry
-                    if let Err(e) = self.navigate_to_pin_entry() {
-                        log::error!("ui: navigate to PIN entry failed: {:?}", e);
-                    }
-                }
-                2 => { // PinEntry / MessageView → ContactList
-                    if let Err(e) = self.navigate_to_contact_list() {
-                        log::error!("ui: navigate to contact list failed: {:?}", e);
-                    }
-                }
-                3 => { // ContactList → MessageView (contact conversation)
-                    let hash = self.pending_nav_hash.get();
-                    if let Err(e) = self.navigate_to_message_view(hash, false) {
-                        log::error!("ui: navigate to message view (contact) failed: {:?}", e);
-                    }
-                }
-                4 => { // ContactList → MessageView (channel conversation)
-                    let hash = self.pending_nav_hash.get();
-                    if let Err(e) = self.navigate_to_message_view(hash, true) {
-                        log::error!("ui: navigate to message view (channel) failed: {:?}", e);
-                    }
-                }
-                5 => { // MessageView → Compose
-                    if let Err(e) = self.navigate_to_compose() {
-                        log::error!("ui: navigate to compose failed: {:?}", e);
-                    }
-                }
-                6 => { // Compose Send → send message now, defer re-opening the thread
-                    let sent = self.pending_compose_text.borrow_mut().take();
-                    if let (Some(text), Some((hash, is_channel))) = (sent, self.active_convo) {
-                        self.on_send_message(hash, is_channel, text);
-                    }
-                    // BUG FIX: the MessageView navigate used to fire in
-                    // this same tick, right here — tearing down the Compose
-                    // screen (and its `RocketOnSend` one-shot) before the
-                    // 400ms arc-up+fade ever rendered a frame. The send
-                    // above is unchanged (still synchronous, same tick — no
-                    // delivery latency added); only the screen swap is
-                    // deferred, via `deferred_message_view_nav_at_ms`
-                    // (checked right after this whole nav dispatch block).
-                    self.deferred_message_view_nav_at_ms =
-                        Some(now_ms + Self::SEND_NAV_DEFER_MS);
-                }
-                7 => { // Compose back/cancel → re-open the thread without sending
-                    if let Some((hash, is_channel)) = self.active_convo {
-                        if let Err(e) = self.navigate_to_message_view(hash, is_channel) {
-                            log::error!("ui: navigate to message view after compose cancel failed: {:?}", e);
+            // Same D3 invariant as the splash gate above: callbacks on a
+            // retained screen can queue a navigation while the lock overlay
+            // owns the window. Drop it rather than constructing a screen over
+            // the overlay (`locked` then stops matching what is drawn, and
+            // `ensure_lock_frame` pins the panel to the lock's frame).
+            if may_construct_screen(self.locked) {
+                // BUG FIX:
+                // any explicit navigation the user triggers supersedes an
+                // outstanding deferred post-send nav (see
+                // `deferred_message_view_nav_at_ms`'s field doc) — code `6`
+                // below re-arms it fresh if this dispatch IS itself a new Send.
+                // Without this, a stray deferred nav could fire later against
+                // whatever screen the user has since navigated to (e.g. Back
+                // to MessageView, then Write again to reopen a fresh Compose —
+                // the type-only check at the deferred-nav site below can't tell
+                // that apart from the ORIGINAL Compose instance the send
+                // happened on).
+                self.deferred_message_view_nav_at_ms = None;
+                match nav {
+                    1 => { // ContactList → PinEntry
+                        if let Err(e) = self.navigate_to_pin_entry() {
+                            log::error!("ui: navigate to PIN entry failed: {:?}", e);
                         }
                     }
-                }
-                8 => { // PinEntry confirm (correct PIN) → AdminMenu
-                    self.notif.fire(NotifEvent::PinSuccess, now_ms, self.screen_asleep);
-                    if let Err(e) = self.navigate_to_admin_menu() {
-                        log::error!("ui: navigate to admin menu failed: {:?}", e);
+                    2 => { // PinEntry / MessageView → ContactList
+                        if let Err(e) = self.navigate_to_contact_list() {
+                            log::error!("ui: navigate to contact list failed: {:?}", e);
+                        }
                     }
-                }
-                9 => { // AdminMenu "📍 GPS status" row → GpsStatus
-                    if let Err(e) = self.navigate_to_gps_status() {
-                        log::error!("ui: navigate to GPS status failed: {:?}", e);
+                    3 => { // ContactList → MessageView (contact conversation)
+                        let hash = self.pending_nav_hash.get();
+                        if let Err(e) = self.navigate_to_message_view(hash, false) {
+                            log::error!("ui: navigate to message view (contact) failed: {:?}", e);
+                        }
                     }
-                }
-                10 => { // GpsStatus back → AdminMenu
-                    if let Err(e) = self.navigate_to_admin_menu() {
-                        log::error!("ui: navigate to admin menu (from GPS status) failed: {:?}", e);
+                    4 => { // ContactList → MessageView (channel conversation)
+                        let hash = self.pending_nav_hash.get();
+                        if let Err(e) = self.navigate_to_message_view(hash, true) {
+                            log::error!("ui: navigate to message view (channel) failed: {:?}", e);
+                        }
                     }
+                    5 => { // MessageView → Compose
+                        if let Err(e) = self.navigate_to_compose() {
+                            log::error!("ui: navigate to compose failed: {:?}", e);
+                        }
+                    }
+                    6 => { // Compose Send → send message now, defer re-opening the thread
+                        let sent = self.pending_compose_text.borrow_mut().take();
+                        if let (Some(text), Some((hash, is_channel))) = (sent, self.active_convo) {
+                            self.on_send_message(hash, is_channel, text);
+                        }
+                        // BUG FIX: the MessageView navigate used to fire in
+                        // this same tick, right here — tearing down the Compose
+                        // screen (and its `RocketOnSend` one-shot) before the
+                        // 400ms arc-up+fade ever rendered a frame. The send
+                        // above is unchanged (still synchronous, same tick — no
+                        // delivery latency added); only the screen swap is
+                        // deferred, via `deferred_message_view_nav_at_ms`
+                        // (checked right after this whole nav dispatch block).
+                        self.deferred_message_view_nav_at_ms =
+                            Some(now_ms + Self::SEND_NAV_DEFER_MS);
+                    }
+                    7 => { // Compose back/cancel → re-open the thread without sending
+                        if let Some((hash, is_channel)) = self.active_convo {
+                            if let Err(e) = self.navigate_to_message_view(hash, is_channel) {
+                                log::error!("ui: navigate to message view after compose cancel failed: {:?}", e);
+                            }
+                        }
+                    }
+                    8 => { // PinEntry confirm (correct PIN) → AdminMenu
+                        self.notif.fire(NotifEvent::PinSuccess, now_ms, self.screen_asleep);
+                        if let Err(e) = self.navigate_to_admin_menu() {
+                            log::error!("ui: navigate to admin menu failed: {:?}", e);
+                        }
+                    }
+                    9 => { // AdminMenu "📍 GPS status" row → GpsStatus
+                        if let Err(e) = self.navigate_to_gps_status() {
+                            log::error!("ui: navigate to GPS status failed: {:?}", e);
+                        }
+                    }
+                    10 => { // GpsStatus back → AdminMenu
+                        if let Err(e) = self.navigate_to_admin_menu() {
+                            log::error!("ui: navigate to admin menu (from GPS status) failed: {:?}", e);
+                        }
+                    }
+                    11 => { // PinEntry confirm (wrong PIN) → stays on PinEntry
+                        self.notif.fire(NotifEvent::PinError, now_ms, self.screen_asleep);
+                    }
+                    _ => {}
                 }
-                11 => { // PinEntry confirm (wrong PIN) → stays on PinEntry
-                    self.notif.fire(NotifEvent::PinError, now_ms, self.screen_asleep);
-                }
-                _ => {}
+            } else {
+                log::debug!("ui: dropped pending navigation {nav} — the lock overlay owns the window");
             }
         }
 
         // ── Deferred post-send navigation (rocket-on-send visibility) ────────
         // See `deferred_message_view_nav_at_ms`'s field doc and nav code `6`
         // above.
-        if send_nav_deferral_elapsed(self.deferred_message_view_nav_at_ms, now_ms) {
+        // Same D3 invariant: a post-send nav is another non-input dispatch,
+        // so it may not construct a screen while the lock overlay owns the
+        // window.
+        if may_construct_screen(self.locked)
+            && send_nav_deferral_elapsed(self.deferred_message_view_nav_at_ms, now_ms)
+        {
             self.deferred_message_view_nav_at_ms = None;
             // Only follow through if the user is still looking at the
             // Compose screen the send happened on. If Back/cancel (nav
@@ -2528,9 +2551,24 @@ impl<'d> UiRuntime<'d> {
                 let correct = verify_lock_pin(&digits, &self.stored_lock_pin, self.stored_lock_pin_len);
                 let outcome = attempt_unlock(correct, &mut self.lock_attempt_state);
                 if outcome.unlocked {
+                    // Distinguish "PIN accepted" from "unlock completed" in
+                    // the log: `unlock()` below can fail CLOSED and rebuild
+                    // the overlay, and a field report must never confuse a
+                    // correct-but-unrestored screen with a wrong PIN.
+                    log::info!(
+                        "ui: lock PIN accepted ({} digit(s)) — rebuilding the retained screen",
+                        digits.len(),
+                    );
                     self.notif.fire(NotifEvent::PinSuccess, now_ms, self.screen_asleep);
                     self.unlock(now_ms);
                 } else {
+                    log::warn!(
+                        "ui: lock PIN rejected ({} digit(s), consecutive_failures={}, \
+                         lockout_s={})",
+                        digits.len(),
+                        self.lock_attempt_state.consecutive_failures,
+                        outcome.lockout_s,
+                    );
                     self.notif.fire(NotifEvent::PinError, now_ms, self.screen_asleep);
                     self.lock_lockout_s = outcome.lockout_s;
                     self.lock_lockout_started_ms = now_ms;
@@ -2542,6 +2580,12 @@ impl<'d> UiRuntime<'d> {
                     self.lock_countdown_last_shown_s = None;
                     if let Some(ref screen) = self.lock_screen {
                         screen.trigger_reject();
+                        // The reject cue is a property change on the live
+                        // overlay; request the repaint explicitly so the red
+                        // pulse cannot be lost behind a stale needs-redraw
+                        // state (an unchanged panel would otherwise look like
+                        // a correct PIN that failed to restore).
+                        self.window.request_redraw();
                         if outcome.lockout_s > 0 {
                             self.lock_countdown_last_shown_s = Some(outcome.lockout_s);
                             screen.set_backing_off(&format!("Try again in {}s", outcome.lockout_s));
@@ -3063,20 +3107,16 @@ impl<'d> UiRuntime<'d> {
         // ── Lock-overlay reassertion (defense in depth, D3) ─────────────────
         // Every screen shares ONE Slint window (`platform.rs`'s module doc:
         // "the window's currently-set component" is singular) — a screen's
-        // own `::new()` unconditionally calls `.show()`, which silently
-        // becomes the window's new current component regardless of
-        // `self.locked`. `trip_lock`/`unlock` above are the two call sites
-        // that manage this deliberately, but `dismiss_splash` (fired from
-        // this same `step()`, independently of `pending_nav`, off its own
-        // timer gate) can race a `trip_lock` that already ran earlier THIS
-        // tick's `handle_event` (boot-locked) — `navigate_to_contact_list`'s
-        // internal `.show()` would otherwise steal the window right out from
-        // under the lock overlay before this tick's render. Reasserting here,
-        // unconditionally, every tick while `locked`, closes that race
-        // regardless of navigation-ordering assumptions elsewhere: nothing
-        // renders between here and this file's own render call below, so any
-        // component swap earlier in this exact tick is corrected before a
-        // single frame of it is ever flushed to the display.
+        // own `::new()` unconditionally calls `set_component()`, which
+        // silently becomes the window's new current component regardless of
+        // `self.locked`. The non-input dispatches at the top of this method
+        // are gated on `may_construct_screen(self.locked)`, so nothing is
+        // supposed to steal the window while locked; this block is the
+        // defense-in-depth reassertion if that gate is ever bypassed, plus
+        // the F2 retry site for a failed overlay construction. Note that
+        // `show()` alone cannot REPAIR a steal (Slint only runs
+        // `set_component()` on a component's first show) — which is why the
+        // dispatch gates, not this block, are the actual invariant.
         //
         // F2 (deep-review pass 1): also the retry site for a `trip_lock`
         // whose `LockScreen::new()` failed — `locked` is `true` but
@@ -3086,13 +3126,11 @@ impl<'d> UiRuntime<'d> {
         // tick while locked is cheap in the common case and self-heals a
         // transient construction failure without a dedicated retry timer.
         if self.locked {
-            // Lock frame: keep the overlay's composed frame pinned for as long as the
-            // lock is up. `trip_lock` sets it, and this re-checks it every tick
-            // for the same defense-in-depth reason the overlay itself is
-            // re-shown below: a navigation racing the lock (e.g. the boot-splash
-            // dismissal landing on ContactList after a boot-locked BootSeed)
-            // must not be able to leave the keypad laid out against a frame it
-            // was not composed for.
+            // Lock frame: keep the overlay's composed frame pinned for as long
+            // as the lock is up. `trip_lock` sets it; re-checking every tick
+            // guards against anything (including a future ungated dispatch)
+            // leaving the keypad laid out against a frame it was not composed
+            // for.
             self.ensure_lock_frame();
             if self.lock_screen.is_none() {
                 self.construct_lock_screen();
@@ -3164,7 +3202,7 @@ impl<'d> UiRuntime<'d> {
         // `DISPOFF`, `BoardDisplay::sleep`) for that entire window, so a
         // flush has nowhere observable to land; it would be pure wasted
         // SPI-bus/CPU time on a panel nobody can see. `wake_screen`'s
-        // forced full repaint (`window.request_redraw()`, gated by
+        // forced full repaint (`window.request_full_repaint()`, gated by
         // `wake_forces_full_repaint`) is what restores correctness the
         // instant the screen wakes back up — see that function's doc.
         if render_gate(self.screen_asleep) {
@@ -3236,10 +3274,12 @@ impl<'d> UiRuntime<'d> {
                 // boots locked" — no wipe, no grace window. Checked AFTER
                 // `set_runtime_settings` above (so `lock_flags` reflects the
                 // just-seeded NVS value) and unconditionally, regardless of
-                // which screen `dismiss_splash` will later land on — see
-                // `trip_lock`/`show_active_screen`'s docs for why a
-                // navigation racing this trip (e.g. the splash dismissing
-                // afterward) can never leak a frame of it.
+                // which screen `dismiss_splash` will later land on — the
+                // splash/pending-nav dispatches above are gated on
+                // `may_construct_screen(self.locked)`, so a navigation racing
+                // this trip (e.g. the boot splash dismissing afterward) is
+                // dropped instead of constructing a component over the
+                // overlay (see `trip_lock`/`show_active_screen`'s docs).
                 //
                 // Lockout fix: `boots_locked` now also requires a configured
                 // lock PIN. The exact field incident was `lock_flags` enable
@@ -4703,15 +4743,17 @@ impl<'d> UiRuntime<'d> {
         }
     }
 
-    /// Re-attach `active_screen`'s ALREADY-CONSTRUCTED component as the
-    /// window's current one, without rebuilding it (screen-lock plan D3:
-    /// unlocking re-shows the RETAINED screen — an in-flight Compose draft
-    /// survives because this never calls any screen's own `::new()`).
-    /// Called by [`Self::unlock`], and defensively every `step()` tick while
-    /// `locked` (see the reassertion comment at that call site) to reclaim
-    /// the window's single shared current-component slot from any
-    /// navigation that raced the lock (e.g. the boot-splash dismissal gate
-    /// firing after `trip_lock` already ran for a boot-locked device).
+    /// Show `active_screen`'s component as the window's current one.
+    ///
+    /// This is only a *show* (Slint's `Window::show()`), not an attach:
+    /// Slint's generated `ComponentHandle::show()` never calls
+    /// `WindowInner::set_component()` after the component's own first call,
+    /// so a retained component whose window slot was given to another
+    /// component can NEVER be re-attached by calling this. The caller must
+    /// therefore have rebuilt `active_screen` (a fresh `::new()` runs
+    /// `set_component()` itself) before calling this — see
+    /// [`Self::rebuild_active_screen`] and [`Self::unlock`]. Every
+    /// navigation does exactly that by constructing a fresh component.
     fn show_active_screen(&self) {
         match &self.active_screen {
             ActiveScreen::Splash(s) => s.show(),
@@ -4723,6 +4765,108 @@ impl<'d> UiRuntime<'d> {
             ActiveScreen::Compose(s) => s.show(),
             ActiveScreen::GpsStatus(s) => s.show(),
         }
+    }
+
+    /// Rebuild the retained `active_screen` as a FRESH component of the
+    /// same variant, preserving the small amount of per-instance state that
+    /// is runtime-owned rather than screen-owned (today: the Compose draft
+    /// and its destination conversation).
+    ///
+    /// # Why rebuilding is mandatory on unlock
+    ///
+    /// `trip_lock`/`unlock` retain `active_screen` instead of replacing it
+    /// (plan D3). But the shared `MinimalSoftwareWindow` has exactly one
+    /// current-component slot, and Slint's generated `ComponentHandle::show()`
+    /// only associates a component with the window on that component's OWN
+    /// first call — later `show()` calls (what this file used to do from
+    /// `unlock`) do not re-attach a retained component. Hardware-confirmed
+    /// on the lock screen: a correct PIN cleared `locked` but the overlay
+    /// stayed on screen because the retained ContactList was never
+    /// re-attached. Constructing a fresh component is the only operation
+    /// that runs `set_component()` again, so unlock must rebuild.
+    ///
+    /// `navigate_to_*` is reused rather than duplicating each screen's
+    /// construction/wiring: it is the same path a normal navigation takes
+    /// (fresh component, callbacks re-wired, models re-seeded). The Compose
+    /// draft is threaded through `pending_compose_seed` so an in-flight
+    /// draft is not lost. `show_active_screen` is called afterwards for the
+    /// two manually built variants (Splash/Unprovisioned) and is a harmless
+    /// re-show for the rest.
+    fn rebuild_active_screen(&mut self) -> anyhow::Result<()> {
+        // Take an owned plan first: the match below cannot hold an
+        // immutable borrow of `self.active_screen` while calling the
+        // `&mut self` navigation methods.
+        enum Rebuild {
+            Splash,
+            Unprovisioned,
+            ContactList,
+            PinEntry,
+            AdminMenu,
+            MessageView { hash: u8, is_channel: bool },
+            Compose { hash: u8, is_channel: bool, draft: String },
+            GpsStatus,
+        }
+
+        let plan = match &self.active_screen {
+            ActiveScreen::Splash(_) => Rebuild::Splash,
+            ActiveScreen::Unprovisioned(_) => Rebuild::Unprovisioned,
+            ActiveScreen::ContactList(_) => Rebuild::ContactList,
+            ActiveScreen::PinEntry(_) => Rebuild::PinEntry,
+            ActiveScreen::AdminMenu(_) => Rebuild::AdminMenu,
+            ActiveScreen::MessageView(_) => {
+                let (hash, is_channel) = self.active_convo.ok_or_else(|| {
+                    anyhow::anyhow!("MessageView retained with no active conversation")
+                })?;
+                Rebuild::MessageView { hash, is_channel }
+            }
+            ActiveScreen::Compose(screen) => {
+                let (hash, is_channel) = self.active_convo.ok_or_else(|| {
+                    anyhow::anyhow!("Compose retained with no active conversation")
+                })?;
+                Rebuild::Compose {
+                    hash,
+                    is_channel,
+                    draft: screen.get_draft(),
+                }
+            }
+            ActiveScreen::GpsStatus(_) => Rebuild::GpsStatus,
+        };
+
+        match plan {
+            Rebuild::Splash => {
+                let screen = screens::SplashScreen::new()?;
+                screen.set_version(env!("MESHCADET_BUILD_VERSION"));
+                self.active_screen = ActiveScreen::Splash(screen);
+            }
+            Rebuild::Unprovisioned => {
+                let screen = screens::UnprovisionedScreen::new()?;
+                screen.set_pubkey_hex(&self.initial_pubkey_hex);
+                self.active_screen = ActiveScreen::Unprovisioned(screen);
+            }
+            Rebuild::ContactList => self.navigate_to_contact_list()?,
+            Rebuild::PinEntry => self.navigate_to_pin_entry()?,
+            Rebuild::AdminMenu => self.navigate_to_admin_menu()?,
+            Rebuild::MessageView { hash, is_channel } => {
+                self.navigate_to_message_view(hash, is_channel)?
+            }
+            Rebuild::Compose {
+                hash,
+                is_channel,
+                draft,
+            } => {
+                // `navigate_to_compose` consumes this seed before reading
+                // `active_convo`, so set both halves of the retained state
+                // here. The draft is restored verbatim and the cursor is
+                // moved to its end by the existing seeded-draft path.
+                self.active_convo = Some((hash, is_channel));
+                self.pending_compose_seed = Some(draft);
+                self.navigate_to_compose()?;
+            }
+            Rebuild::GpsStatus => self.navigate_to_gps_status()?,
+        }
+
+        self.show_active_screen();
+        Ok(())
     }
 
     /// Total waiting-message count across every conversation — the D5
@@ -4852,27 +4996,64 @@ impl<'d> UiRuntime<'d> {
         });
     }
 
-    /// Unlock: hide the lock overlay, drop it, and re-show the RETAINED
-    /// `active_screen` — see [`Self::show_active_screen`]'s doc for why this
-    /// never rebuilds it. Resets the idle-activity clock so the freshly
-    /// unlocked screen does not immediately re-trip on the very next
+    /// Unlock: hide the lock overlay, REBUILD the retained `active_screen`,
+    /// restore its frame, and show it. Resets the idle-activity clock so the
+    /// freshly unlocked screen does not immediately re-trip on the very next
     /// `step()`. No-op if not locked.
+    ///
+    /// Ordering is load-bearing:
+    /// 1. hide the overlay FIRST — `ComponentHandle::hide()` hides the whole
+    ///    shared window, so doing it after the rebuild would hide the
+    ///    freshly shown screen;
+    /// 2. rebuild the retained screen (the only operation that re-attaches a
+    ///    component — see [`Self::rebuild_active_screen`]);
+    /// 3. apply `LockFrameTransition::restore` AFTER the rebuild, so the new
+    ///    component is laid out against its own frame before the next
+    ///    render, not the lock's;
+    /// 4. request the repaint.
+    ///
+    /// Fails CLOSED: if the rebuild cannot construct a screen, the device
+    /// stays locked and a fresh overlay is constructed (a fresh component is
+    /// the only way to make the overlay attached again after a partial
+    /// failure).
     fn unlock(&mut self, now_ms: u64) {
         if !self.locked {
             return;
         }
+
+        // 1. Drop the overlay. Do not keep `lock_screen` around: a failure
+        // below rebuilds a fresh one (a retained overlay cannot be
+        // re-attached either).
         if let Some(screen) = self.lock_screen.take() {
             screen.hide();
         }
+
+        // 2. Rebuild the retained screen while the PIN check has already
+        // passed. `locked` stays true until this succeeds so a failed
+        // rebuild leaves the device locked, not functionally unlocked.
+        if let Err(e) = self.rebuild_active_screen() {
+            log::error!(
+                "ui: unlock could not rebuild the retained screen — staying locked: {:?}",
+                e
+            );
+            self.lock_screen = None;
+            self.construct_lock_screen();
+            self.ensure_lock_frame();
+            self.window.request_redraw();
+            return;
+        }
+
         self.locked = false;
         self.lock_lockout_s = 0;
         self.lock_countdown_last_shown_s = None;
         self.lock_digits.borrow_mut().clear();
-        // Lock frame: restore the RETAINED screen's own frame — the exact reverse of
-        // `ensure_lock_frame`'s lock-entry switch, from the same
-        // `LockFrameTransition` (`.restore`). A no-op unless the lock tripped
-        // while a differently-framed screen (Compose) was up, and always a
-        // no-op on the T-Deck.
+
+        // 3. Lock frame: restore the RETAINED screen's own frame — the exact
+        // reverse of `ensure_lock_frame`'s lock-entry switch, from the same
+        // `LockFrameTransition` (`.restore`). This runs after the rebuild so
+        // the freshly constructed component is resized/laid out against its
+        // own frame. A no-op unless the lock tripped while a differently
+        // framed screen (Compose) was up, and always a no-op on the T-Deck.
         let transition =
             ORIENTATION_POLICY.lock_frame_transition(self.active_screen.orientation_screen());
         if let Err(e) = self.apply_orientation(transition.restore) {
@@ -4882,7 +5063,8 @@ impl<'d> UiRuntime<'d> {
                 e,
             );
         }
-        self.show_active_screen();
+
+        // 4. Repaint the rebuilt screen.
         self.window.request_redraw();
         self.last_activity_ms = now_ms;
         log::info!("ui: screen unlocked");
@@ -5226,15 +5408,18 @@ impl<'d> UiRuntime<'d> {
     /// the controller's documented 120ms settling delay, then `DISPON`) runs
     /// FIRST, before the backlight comes back on, so nothing is ever
     /// visibly lit before the controller itself is actually awake.
-    /// `window.request_redraw()` (gated by `wake_forces_full_repaint`) then
-    /// forces the render section later in THIS SAME `step()` call to
-    /// repaint the WHOLE window rather than whatever partial dirty-region
-    /// state Slint happens to hold — see `render_gate`'s doc for why the
-    /// GRAM can no longer be trusted current after any asleep window.
+    /// `window.request_full_repaint()` (gated by
+    /// `wake_forces_full_repaint`) then forces the render section later in
+    /// THIS SAME `step()` call to repaint the WHOLE window rather than
+    /// whatever partial dirty-region state Slint happens to hold — see
+    /// `render_gate`'s doc for why the GRAM can no longer be trusted current
+    /// after any asleep window, and `TDeckWindowAdapter::request_full_repaint`
+    /// for the one-shot latch that actually bypasses the dirty-region cache
+    /// (`request_redraw()` alone does not).
     ///
     /// ACTUAL OBSERVABLE SEQUENCE (unchanged here, stated so it is not
     /// re-derived): `wake` = SLPOUT + 120ms settling + DISPON → backlight
-    /// `set_brightness(configured)` → `request_redraw()` → the repaint itself
+    /// `set_brightness(configured)` → `request_full_repaint()` → the repaint itself
     /// runs later in the SAME `step()`'s render section (after the arbiters).
     /// So the panel is awake before anything is lit (never a wasted repaint
     /// into a sleeping controller) but the backlight IS lit one render-section
@@ -5266,7 +5451,18 @@ impl<'d> UiRuntime<'d> {
         self.screen_asleep = false;
         self.last_activity_ms = now_ms;
         self.refresh_contact_list_lists();
-        if wake_forces_full_repaint(was_asleep) {
+        if wake_requires_full_repaint(UI_BOARD, was_asleep) {
+            // NOT `request_redraw()`: that only sets Slint's needs-redraw
+            // flag and still flushes the dirty-region cache, which describes
+            // the pre-sleep frame. The Heltec's sleep path black-fills GRAM
+            // (required for "blank during blink"), so a partial repaint would
+            // leave most of the panel black. `request_full_repaint` arms the
+            // one-shot latch that invalidates the partial-render cache for
+            // exactly this frame. The T-Deck's sleep sequence never touches
+            // GRAM, so this predicate is false there and its wake keeps the
+            // pre-existing `request_redraw()` path below.
+            self.window.request_full_repaint();
+        } else if wake_forces_full_repaint(was_asleep) {
             self.window.request_redraw();
         }
     }

@@ -23,6 +23,18 @@
 //! [`crate::lock_gate`], which pins THAT half — the gate itself — and is
 //! unaffected by this module).
 //!
+//! # F4 — `unlock` must REBUILD the retained screen before restoring its frame
+//!
+//! Slint's `ComponentHandle::show()` only attaches a component on its own
+//! first call; a retained component cannot be re-attached by `show()` later.
+//! `unlock` therefore reconstructs the retained screen (a fresh `::new()` runs
+//! `WindowInner::set_component()`), then applies
+//! `LockFrameTransition::restore`. This scanner pins the order: a restore
+//! applied before the rebuild would leave the freshly constructed component
+//! laid out against the lock's frame, and a `show()`-only unlock leaves the
+//! lock overlay on screen entirely (hardware-confirmed: correct PIN accepted,
+//! nothing visibly followed).
+//!
 //! # F1 — `FRAME_SET_LOCK_PIN` must live-forward to the UI thread
 //!
 //! [`lock_pin_live_forward_violations`] pins that `admin_server.rs`'s
@@ -124,6 +136,60 @@ pub fn trip_lock_fail_closed_violations(ui_mod_src: &str) -> Vec<String> {
     violations
 }
 
+/// F4: check `UiRuntime::unlock` rebuilds the retained screen BEFORE it
+/// applies `LockFrameTransition::restore`.
+pub fn unlock_rebuilds_before_restore_violations(ui_mod_src: &str) -> Vec<String> {
+    const FN_ANCHOR: &str = "fn unlock(&mut self, now_ms: u64) {";
+    const NEXT_FN_ANCHOR: &str = "fn refresh_message_view_for(&self, hash: u8, is_channel: bool) {";
+    const REBUILD_CALL: &str = "self.rebuild_active_screen(";
+    const RESTORE_CALL: &str = "self.apply_orientation(transition.restore)";
+
+    let mut violations = Vec::new();
+    let start = match find_once(ui_mod_src, FN_ANCHOR, UI_MOD_REL_PATH) {
+        Ok(v) => v,
+        Err(e) => {
+            violations.push(e);
+            return violations;
+        }
+    };
+    let end = match find_once(ui_mod_src, NEXT_FN_ANCHOR, UI_MOD_REL_PATH) {
+        Ok(v) => v,
+        Err(e) => {
+            violations.push(e);
+            return violations;
+        }
+    };
+    if end <= start {
+        violations.push(format!(
+            "{UI_MOD_REL_PATH}: expected `{NEXT_FN_ANCHOR}` to appear AFTER `{FN_ANCHOR}` — \
+             function order changed; this scanner needs updating"
+        ));
+        return violations;
+    }
+    let body = &ui_mod_src[start..end];
+    let masked = crate::tokenize(body).masked;
+    let rebuild_idx = masked.find(REBUILD_CALL);
+    let restore_idx = masked.find(RESTORE_CALL);
+    match (rebuild_idx, restore_idx) {
+        (None, _) => violations.push(format!(
+            "{UI_MOD_REL_PATH}: `unlock` no longer calls `{REBUILD_CALL}` — a retained Slint \
+             component cannot be re-attached by `show()`; the lock overlay will stay on screen \
+             after a correct PIN (F4)"
+        )),
+        (Some(_), None) => violations.push(format!(
+            "{UI_MOD_REL_PATH}: `unlock` no longer calls `{RESTORE_CALL}` — this scanner needs \
+             updating"
+        )),
+        (Some(rb), Some(rs)) if rb > rs => violations.push(format!(
+            "{UI_MOD_REL_PATH}: `unlock` applies `{RESTORE_CALL}` BEFORE `{REBUILD_CALL}` — \
+             the freshly rebuilt component would be laid out against the lock's frame instead \
+             of its own (F4)"
+        )),
+        _ => {}
+    }
+    violations
+}
+
 /// F1: check `admin_server.rs`'s `FRAME_SET_LOCK_PIN` arm (sliced to the
 /// next `FRAME_SET_LOCK_CONFIG` arm, which already immediately follows it in
 /// the match — see that file's own frame-type table) for the live-forward
@@ -181,7 +247,10 @@ pub fn check(repo_root: &Path) -> Vec<String> {
 
     let mut violations = Vec::new();
     match fs::read_to_string(&ui_mod_path) {
-        Ok(src) => violations.extend(trip_lock_fail_closed_violations(&src)),
+        Ok(src) => {
+            violations.extend(trip_lock_fail_closed_violations(&src));
+            violations.extend(unlock_rebuilds_before_restore_violations(&src));
+        }
         Err(e) => violations.push(format!("reading {}: {e}", ui_mod_path.display())),
     }
     match fs::read_to_string(&admin_server_path) {
@@ -276,6 +345,63 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("fails OPEN, not closed")),
             "expected a fail-open violation, got {violations:?}"
+        );
+    }
+
+    // ── F4: unlock rebuild-before-restore ────────────────────────────────
+
+    fn synthetic_unlock(rebuild_before_restore: bool, rebuild_present: bool) -> String {
+        let rebuild = "self.rebuild_active_screen();";
+        let restore = "self.apply_orientation(transition.restore);";
+        let body = if !rebuild_present {
+            restore.to_string()
+        } else if rebuild_before_restore {
+            format!(
+                "{rebuild}
+{restore}"
+            )
+        } else {
+            format!(
+                "{restore}
+{rebuild}"
+            )
+        };
+        format!(
+            r#"
+            fn unlock(&mut self, now_ms: u64) {{
+                {body}
+            }}
+
+            fn refresh_message_view_for(&self, hash: u8, is_channel: bool) {{ }}
+            "#
+        )
+    }
+
+    #[test]
+    fn synthetic_unlock_rebuild_before_restore_is_clean() {
+        assert_eq!(
+            unlock_rebuilds_before_restore_violations(&synthetic_unlock(true, true)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn unlock_restoring_before_rebuild_is_caught() {
+        let violations = unlock_rebuilds_before_restore_violations(&synthetic_unlock(false, true));
+        assert!(
+            violations.iter().any(|v| v.contains("BEFORE")),
+            "expected an ordering violation, got {violations:?}"
+        );
+    }
+
+    #[test]
+    fn unlock_without_a_rebuild_is_caught() {
+        let violations = unlock_rebuilds_before_restore_violations(&synthetic_unlock(true, false));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("cannot be re-attached")),
+            "expected a missing-rebuild violation, got {violations:?}"
         );
     }
 

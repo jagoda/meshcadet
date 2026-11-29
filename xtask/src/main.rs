@@ -517,7 +517,8 @@ fn main() -> ExitCode {
     if lock_gate.is_empty() {
         println!(
             "xtask verify-lock-gate: OK — {}'s keyboard/trackball input blocks gate on \
-             `self.locked` before any active-screen-dependent branch.",
+             `self.locked` before any active-screen-dependent branch, and its splash/pending-nav/\
+             deferred-nav dispatches cannot construct a screen over the lock overlay.",
             xtask::lock_gate::UI_MOD_REL_PATH
         );
     } else {
@@ -534,8 +535,9 @@ fn main() -> ExitCode {
     let lock_integrity_fixes = xtask::lock_integrity_fixes::check(&repo_root);
     if lock_integrity_fixes.is_empty() {
         println!(
-            "xtask verify-lock-integrity-fixes: OK — trip_lock fails closed (F2) and \
-             FRAME_SET_LOCK_PIN live-forwards to the UI thread (F1)."
+            "xtask verify-lock-integrity-fixes: OK — trip_lock fails closed (F2), \
+             FRAME_SET_LOCK_PIN live-forwards to the UI thread (F1), and unlock rebuilds the \
+             retained screen before restoring its frame (F4)."
         );
     } else {
         ok = false;

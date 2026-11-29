@@ -112,7 +112,7 @@ use firmware_core::board::{
     PanelBacklightMode, PanelColorOrder, PanelInversion, PanelProfile, PanelRotation,
     HELTEC_V4_TFT_KIT_PANEL,
 };
-use firmware_core::ui::flush_window::line_window;
+use firmware_core::ui::flush_window::{full_frame_line_windows, line_window};
 
 /// The panel facts for the selected board, read from `firmware_core::board`'s
 /// table rather than restated here. A bare-OLED panel has no ST7789 profile and
@@ -820,13 +820,36 @@ impl<'d> HeltecDisplay<'d> {
     /// `sleep_sequence` only, and the T-Deck's sleep path must stay free of
     /// any extra GRAM/SPI traffic.
     ///
+    /// # Window source: the ACTIVE frame, never `mipidsi`'s bounding box
+    ///
+    /// `mipidsi::DrawTarget::clear` fills `self.bounding_box()`, which is
+    /// derived from `ModelOptions::orientation` — the BUILD-TIME value.
+    /// `set_orientation` updates only the driver's MADCTL copy, so after the
+    /// Heltec's boot switch to portrait that box is still `Deg90` landscape
+    /// (320x240) and `clear()` addresses 320 columns on a 240-column panel
+    /// (the stale-box trap ADR-0018 D5 avoids everywhere else). This fill
+    /// therefore derives one window per scanline from [`Self::frame_size`],
+    /// the same active-frame source [`Self::flush_line_range`] uses, and
+    /// writes through `set_pixels` (which never clips). The geometry is the
+    /// host-tested
+    /// [`firmware_core::ui::flush_window::full_frame_line_windows`].
+    ///
     /// # Errors
     ///
     /// Returns an error if the GRAM fill fails.
     pub fn clear_to_black(&mut self) -> anyhow::Result<()> {
-        self.inner
-            .clear(Rgb565::BLACK)
-            .map_err(|e| anyhow::anyhow!("ST7789 GRAM black-fill failed: {:?}", e))
+        for window in full_frame_line_windows(self.frame_size) {
+            self.inner
+                .set_pixels(
+                    window.sx,
+                    window.sy,
+                    window.ex,
+                    window.ey,
+                    core::iter::repeat(Rgb565::BLACK).take(window.pixel_count() as usize),
+                )
+                .map_err(|e| anyhow::anyhow!("ST7789 GRAM black-fill failed: {:?}", e))?;
+        }
+        Ok(())
     }
 
     /// Put the ST7789 into DISPOFF + SLPIN. Same controller sequence as

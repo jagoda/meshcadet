@@ -90,6 +90,51 @@ pub fn lock_enabled_without_pin(lock_enabled: bool, lock_pin_len: u8) -> bool {
     lock_enabled && lock_pin_len == 0
 }
 
+/// Which component owns the single shared Slint window for a given runtime
+/// lock state.
+///
+/// The screen lock is an overlay over `UiRuntime::active_screen` (plan D3),
+/// and all screens share ONE `MinimalSoftwareWindow` with exactly one
+/// current-component slot. The invariant is therefore: **`locked` alone
+/// decides the owner**, never `active_screen`, never which navigation last
+/// completed. While locked the overlay is the drawn component; the retained
+/// `active_screen` component is hidden and cannot receive input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOwner {
+    /// The lock overlay owns the window (`locked == true`).
+    LockOverlay,
+    /// The retained active screen owns the window (`locked == false`).
+    ActiveScreen,
+}
+
+/// The D3 ownership invariant as a pure function: `locked` alone selects the
+/// window owner.
+pub const fn window_owner(locked: bool) -> WindowOwner {
+    if locked {
+        WindowOwner::LockOverlay
+    } else {
+        WindowOwner::ActiveScreen
+    }
+}
+
+/// Whether a NON-INPUT dispatch (splash dismissal, pending-navigation drain,
+/// deferred post-send navigation) may construct or present a screen right
+/// now.
+///
+/// This is the gate `UiRuntime::step()` uses at every such dispatch point.
+/// It is `false` exactly while the lock overlay owns the window: constructing
+/// a screen then would run Slint's `set_component()` and steal the window
+/// from the overlay, leaving `locked == true` while a non-lock screen is
+/// drawn — the phantom-lock bug that pinned the Heltec to the lock's portrait
+/// frame and dropped OSK payloads behind the `!locked` drain gate.
+///
+/// Input paths keep their own explicit `!locked` checks (keyboard,
+/// trackball, OSK); this predicate is for the dispatcher paths that used to
+/// rely on the false "the overlay is current by construction" assumption.
+pub const fn may_construct_screen(locked: bool) -> bool {
+    matches!(window_owner(locked), WindowOwner::ActiveScreen)
+}
+
 // ── D4: escalating brute-force backoff ──────────────────────────────────────
 
 /// Attempts 1..=FREE_ATTEMPTS are free — no lockout.
@@ -287,6 +332,37 @@ mod tests {
         assert!(!lock_enabled_without_pin(true, 4));
         assert!(!lock_enabled_without_pin(false, 0));
         assert!(!lock_enabled_without_pin(false, 4));
+    }
+
+    // ── D3 window-ownership invariant ─────────────────────────────────────
+
+    /// While locked, the drawn component is ALWAYS the lock overlay, and no
+    /// non-input dispatch may construct a screen over it. Unlocked, the
+    /// retained active screen owns the window and dispatch is allowed.
+    #[test]
+    fn lock_overlay_owns_the_window_whenever_locked() {
+        assert_eq!(window_owner(true), WindowOwner::LockOverlay);
+        assert!(
+            !may_construct_screen(true),
+            "a non-input dispatch while locked would construct a screen over the overlay,              desynchronising `locked` from what is drawn"
+        );
+
+        assert_eq!(window_owner(false), WindowOwner::ActiveScreen);
+        assert!(
+            may_construct_screen(false),
+            "normal navigation must remain allowed while unlocked"
+        );
+    }
+
+    /// Ownership is a function of `locked` alone: there is no third state in
+    /// which some other screen could legitimately own the window while the
+    /// device reports itself locked.
+    #[test]
+    fn window_ownership_has_no_third_state() {
+        for locked in [false, true] {
+            let owner = window_owner(locked);
+            assert_eq!(owner == WindowOwner::LockOverlay, locked);
+        }
     }
 
     // ── lockout_seconds_after_failure — escalation ladder ───────────────
