@@ -35,8 +35,11 @@
 # unit. Radio::transmit raises CTX for the keyed interval
 # and drives it low again on every exit path. **Do not transmit without an
 # antenna fitted**: the firmware cannot detect one, and the PA dissipates the
-# reflected power. A voltage-based TX guard is not possible yet (battery ADC
-# stubbed), so a weak cell can brown out during TX.
+# reflected power. The battery meter is now real (Heltec schematic 390k/100k
+# divider, ADC1_CH0/GPIO1, gate GPIO37) and the dispatcher blocks TX below
+# 3.3 V once the meter has boot-settled and is not on external power, but a
+# high-resistance cell can still sag under a PA pulse — use a supply that can
+# carry the PA.
 
 set -euo pipefail
 

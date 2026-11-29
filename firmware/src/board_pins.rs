@@ -45,7 +45,11 @@
 //! [`BOUND_ROLES`], which proves the *table* never routes two roles this
 //! firmware binds to the same GPIO.
 
-use esp_idf_hal::adc::{ADCCH3, ADCU1};
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::adc::ADCCH0;
+#[cfg(not(feature = "board-heltec-v4"))]
+use esp_idf_hal::adc::ADCCH3;
+use esp_idf_hal::adc::ADCU1;
 #[cfg(feature = "board-heltec-v4")]
 use esp_idf_hal::delay::FreeRtos;
 #[cfg(feature = "board-heltec-v4")]
@@ -240,8 +244,8 @@ pub const BOUND_ROLES: &[Role] = &[
 /// and is actively driven by the touch controller — this build never configures
 /// it as an output; the CHSC6x polls, so the line is not needed at all),
 /// `BoardPowerOn` (no such T-Deck rail on this board), keyboard/trackball/
-/// buzzer/battery roles (those peripherals are absent or out of scope on this
-/// slice), and the FEM identify companion GPIO46 (on a KCT8103L V4.3 board it
+/// buzzer roles (those peripherals are absent or out of scope on this slice),
+/// and the FEM identify companion GPIO46 (on a KCT8103L V4.3 board it
 /// is not a FEM line; this build holds the FEM off with CSD/CTX/LDO only).
 #[cfg(feature = "board-heltec-v4")]
 pub const BOUND_ROLES: &[Role] = &[
@@ -277,6 +281,10 @@ pub const BOUND_ROLES: &[Role] = &[
     // is added in this slice, the existing driver simply has pins to bind).
     Role::GnssTx,
     Role::GnssRx,
+    // Battery ADC + its switched-divider enable (Heltec V4 schematic:
+    // R27/R28 390k/100k, Q5/Q6 gated by ADC_Ctrl GPIO37).
+    Role::BatteryAdc,
+    Role::AdcCtrl,
 ];
 
 // ── Binding ──────────────────────────────────────────────────────────────────
@@ -317,8 +325,8 @@ pub fn input(role: Role, pull: Pull) -> Result<PinDriver<'static, Input>, EspErr
 /// (`Gpio4: ADCPin<AdcChannel = ADCCH3<ADCU1>>`), and there is no `ADCPin` impl
 /// for a table-derived pin. [`AdcPin`] re-attaches the channel the HAL would
 /// have derived from that type. The pairing below is the same hardware fact
-/// `firmware-core::board` records (`Role::BatteryAdc`, `Kind::Analog`) and is
-/// what `battery.rs` has always asserted via `ADCCH3`.
+/// `firmware-core::board` records (`Role::BatteryAdc`, `Kind::Analog`):
+/// ADC1_CH3 on the T-Deck (GPIO4), ADC1_CH0 on the Heltec V4 (GPIO1).
 pub fn battery_adc() -> AdcPin {
     AdcPin {
         gpio: gpio(Role::BatteryAdc),
@@ -340,6 +348,9 @@ impl Pin for AdcPin {
 }
 
 impl ADCPin for AdcPin {
+    #[cfg(feature = "board-heltec-v4")]
+    type AdcChannel = ADCCH0<ADCU1>;
+    #[cfg(not(feature = "board-heltec-v4"))]
     type AdcChannel = ADCCH3<ADCU1>;
 }
 
