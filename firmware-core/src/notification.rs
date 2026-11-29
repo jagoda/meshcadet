@@ -84,6 +84,25 @@ pub enum NotifEvent {
     PinSuccess,
 }
 
+/// Every [`NotifEvent`], in the order the enum declares them.
+///
+/// Exists so exhaustive checks are *exhaustive*: a host test that walks this
+/// slice (the event→tone pattern table in
+/// [`crate::ui::buzzer`], the audible-preference table, the "which events make
+/// a sound" parity table in the README) fails when a new variant is added and
+/// the table is not updated, instead of silently skipping it. Same convention
+/// as [`crate::board::ALL_BOARD_IDS`].
+pub const ALL_NOTIF_EVENTS: &[NotifEvent] = &[
+    NotifEvent::IncomingDm,
+    NotifEvent::IncomingGroupMsg,
+    NotifEvent::DmAcked,
+    NotifEvent::ChannelAcked,
+    NotifEvent::Provisioned,
+    NotifEvent::TelemetryResponse,
+    NotifEvent::PinError,
+    NotifEvent::PinSuccess,
+];
+
 /// Per-event notification preferences (visual + audible independently controlled).
 ///
 /// `visual`: only meaningful for `IncomingDm`/`IncomingGroupMsg` — it gates
@@ -236,7 +255,10 @@ impl NotifPrefs {
 }
 
 /// Buzzer tone descriptor (frequency in Hz, duration in ms).
-#[derive(Clone, Copy, Debug)]
+///
+/// `PartialEq`/`Eq` are derived so the tone policy's host tests can compare
+/// whole sequences (`crate::ui::buzzer`) instead of field by field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToneBurst {
     pub freq_hz: u32,
     pub dur_ms: u32,

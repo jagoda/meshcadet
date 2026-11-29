@@ -240,9 +240,12 @@ pub const BOUND_ROLES: &[Role] = &[
 /// and is actively driven by the touch controller — this build never configures
 /// it as an output; the CHSC6x polls, so the line is not needed at all),
 /// `BoardPowerOn` (no such T-Deck rail on this board), keyboard/trackball/
-/// buzzer/battery roles (those peripherals are absent or out of scope on this
-/// slice), and the FEM identify companion GPIO46 (on a KCT8103L V4.3 board it
-/// is not a FEM line; this build holds the FEM off with CSD/CTX/LDO only).
+/// battery roles (those peripherals are absent or out of scope on this slice),
+/// and the FEM identify companion GPIO46 (on a KCT8103L V4.3 board it is not a
+/// FEM line; this build holds the FEM off with CSD/CTX/LDO only).
+///
+/// `Role::Buzzer` **is** bound — see [`BUZZER_FITTED`] for the kit-only gate
+/// that decides whether the build may drive it.
 #[cfg(feature = "board-heltec-v4")]
 pub const BOUND_ROLES: &[Role] = &[
     // Radio SPI2 (dedicated bus; the LCD is on SPI3).
@@ -277,7 +280,40 @@ pub const BOUND_ROLES: &[Role] = &[
     // is added in this slice, the existing driver simply has pins to bind).
     Role::GnssTx,
     Role::GnssRx,
+    // The kit's passive piezo, driven as LEDC PWM by `ui::heltec_buzzer` —
+    // only when [`BUZZER_FITTED`] holds. `BOUND_ROLES` must list every role
+    // this firmware binds (the `const` check at the bottom of this file
+    // proves each is claimed and pairwise distinct), and GPIO6 is distinct
+    // from every other role here.
+    Role::Buzzer,
 ];
+
+/// Whether this build may drive the kit's buzzer (`Role::Buzzer`, GPIO6 on the
+/// R2 TFT kit).
+///
+/// **Kit-only hardware.** The buzzer is a Heltec expansion-kit accessory that
+/// snaps into one of the kit's rear slots and connects over its B2B expansion
+/// bus (Heltec's kit guide: <https://wiki.heltec.org/docs/devices/
+/// open-source-hardware/esp32-series/lora-32/wifi-lora-32-expansion-kit/
+/// sensor-setting>). It is not a part on the bare V4 board — there GPIO6 is
+/// only a header pin (`GPIO6, ADC1_CH5, TOUCH6` in the V4 datasheet) whose load
+/// is whatever the owner wired to it. Driving a pin with an unknown load is
+/// exactly what this module's claim table exists to prevent, so the bare-
+/// panel variant must never drive it.
+///
+/// Hence the gate is the *panel variant*: `TftKit` (the kit is fitted) yes,
+/// `Bare` no. This is a compile-time fact — the `board-heltec-v4` feature
+/// selects `HeltecV4 { memory: R2, panel: TftKit }` and the `const` check at
+/// the bottom of this file refuses any other pairing — so on every image this
+/// firmware can currently produce it is `true`; the gate is here so that a
+/// future bare-panel build is silent by construction rather than by remembering
+/// to edit `main.rs`.
+/// The "may drive it" answer is a host-tested board fact, not a second
+/// opinion: `BoardVariant::buzzer_fitted` and the claim table it reads are
+/// pinned by `firmware-core::board`'s
+/// `buzzer_role_and_kit_only_gate_are_pinned`.
+#[cfg(feature = "board-heltec-v4")]
+pub const BUZZER_FITTED: bool = BOARD.buzzer_fitted();
 
 // ── Binding ──────────────────────────────────────────────────────────────────
 

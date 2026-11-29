@@ -1092,13 +1092,14 @@ fn run() -> anyhow::Result<()> {
                 .resolution(esp_idf_hal::ledc::config::Resolution::Bits10),
         )?;
 
-        // ── I2S buzzer — onboard speaker (BCK / WS(LRCK) / DOUT) ─────────────
+        // ── Audible notifications — one sink per board ──────────────────────
         // Independent of the touch/display bring-up below; a failure here
         // degrades to visual-only notifications rather than failing UI init
         // entirely (same graceful-degradation pattern as the keyboard probe).
         //
-        // The Heltec kit has no I2S speaker/buzzer, and the T-Deck's I2S roles
-        // are not claimed by its table — absent is `None`, not a probe.
+        // T-Deck Plus: the onboard I2S speaker (BCK / WS(LRCK) / DOUT). The
+        // Heltec kit has no I2S speaker and the T-Deck's I2S roles are not
+        // claimed by its table — absent is `None`, not a probe.
         #[cfg(not(feature = "board-heltec-v4"))]
         let buzzer = match ui::BuzzerDriver::new(
             peripherals.i2s0,
@@ -1106,7 +1107,7 @@ fn run() -> anyhow::Result<()> {
             board_pins::pin(Role::I2sWs),   // WS (LRCK)
             board_pins::pin(Role::I2sDout), // DOUT
         ) {
-            Ok(b) => Some(b),
+            Ok(b) => Some(ui::Buzzer::I2s(b)),
             Err(e) => {
                 log::warn!(
                     "I2S buzzer init failed: {:?} — notifications will be visual-only",
@@ -1115,8 +1116,38 @@ fn run() -> anyhow::Result<()> {
                 None
             }
         };
+        // Heltec V4 + TFT kit: the kit's passive piezo on `Role::Buzzer`
+        // (GPIO6), driven by LEDC timer0/channel0 at the notification tone
+        // frequency — see `ui::heltec_buzzer` for the part identification and
+        // why those two LEDC resources are free on this board (the kit's
+        // backlight is a digital GPIO, so the display path drops the
+        // backlight's LEDC timer/channel unused).
+        //
+        // `board_pins::BUZZER_FITTED` is the kit-only gate: the buzzer is an
+        // expansion-kit accessory, not a part on the bare board, so a bare
+        // build must never drive GPIO6 (load unknown) even though the claim
+        // table reserves the role.
         #[cfg(feature = "board-heltec-v4")]
-        let buzzer: Option<ui::BuzzerDriver<'static>> = None;
+        let buzzer = if board_pins::BUZZER_FITTED {
+            match ui::heltec_buzzer::PiezoBuzzer::new(
+                peripherals.ledc.channel0,
+                peripherals.ledc.timer0,
+                board_pins::pin(Role::Buzzer), // GPIO6
+            ) {
+                Ok(b) => Some(ui::Buzzer::Piezo(b)),
+                Err(e) => {
+                    log::warn!(
+                        "buzzer init failed: {:?} — notifications will be visual-only",
+                        e,
+                    );
+                    None
+                }
+            }
+        } else {
+            // Bare-panel build: no kit, no buzzer wire, do not drive the pin.
+            log::info!("buzzer: not fitted on this panel variant — staying silent");
+            None
+        };
 
         // ── Trackball — roll (Up/Down/Left/Right) + center click — a PARALLEL
         // input modality alongside touch and the physical keyboard. None of
