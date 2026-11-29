@@ -106,6 +106,32 @@ const MAX_VALID_FRAME_PAYLOAD_LEN: usize = if MAX_RSP_HISTORY_ENTRY_PAYLOAD > MA
     MAX_ADVERT_CARD_LEN
 };
 
+/// Maximum number of well-formed frames a SINGLE request will skip before
+/// failing, when those frames clearly are not the reply it is waiting for
+/// (`send_recv_with_retry`'s `expected` set).
+///
+/// Why this exists: a real device session hit
+/// `unexpected response frame 0x8E (expected RSP_OK 0x80)` from `set-lock-pin`
+/// — 0x8E is `RSP_REGION`, the late reply to an earlier `QUERY_REGION`, still
+/// in the USB-serial stream. The generic path used by every mutation command
+/// treated any valid-but-unexpected frame as fatal, while the history path and
+/// the log-noise path already resynced past leftovers. That made the lockout
+/// recovery path (`set-lock-pin`, `lock-config --disable`) probabilistic — a
+/// recovery path that fails on stale bytes is not a recovery path.
+///
+/// The bound is deliberately small: history export uses 64 because its reply
+/// is a genuine multi-frame stream that can interleave with strays, whereas a
+/// single-response request legitimately sees only the odd leftover reply
+/// (a `QUERY_STATUS` pair plus a late `RSP_REGION` is three frames at the very
+/// most). Eight leaves generous headroom for a few retried commands' replies
+/// while still failing fast on a device that is genuinely stuck or on a
+/// stream that is actually the wrong conversation. Every skip is logged to
+/// stderr; a skipped frame is NEVER accepted as the answer.
+///
+/// Genuinely INVALID frames (bad magic/CRC) are unaffected: `recv_frame`'s
+/// existing 1-byte-resync path handles those, as before.
+pub const MAX_STRAY_REPLY_FRAMES: u32 = 8;
+
 // ── Session ───────────────────────────────────────────────────────────────────
 
 /// Provisioning session over a `Transport`.
@@ -292,6 +318,24 @@ impl<T: Transport> Session<T> {
     /// (production default) with a 10 s overall deadline means any single lost
     /// frame self-heals without user intervention.
     ///
+    /// `expected` lists the frame types that can legitimately answer this
+    /// request (normally a response type plus `RSP_ERROR`). A well-formed
+    /// frame of any OTHER type is treated as a leftover reply to an earlier
+    /// command — the shared USB-serial stream can still carry one when this
+    /// process opens the port, and this is exactly the `RSP_REGION`-as-reply-
+    /// to-`set-lock-pin` desync observed in the field — and is SKIPPED (with a
+    /// stderr warning), not returned and not accepted as the answer. At most
+    /// [`MAX_STRAY_REPLY_FRAMES`] such frames are skipped per request; past
+    /// that bound the frame is returned unchanged so the caller's existing
+    /// "unexpected response" error is what the user sees. Must be non-empty.
+    ///
+    /// Limitation, stated rather than papered over: a leftover frame of the SAME
+    /// type this request expects is indistinguishable from its real reply —
+    /// the wire format carries no request id or sequence number — so skipping
+    /// can only be based on frame TYPE. That is enough for the reported
+    /// failure (`RSP_REGION` as the first frame of `set-lock-pin`) and for
+    /// every other cross-command leftover, which is what this resync is for.
+    ///
     /// Between retry attempts the persistent `acc_buf` is cleared so that log
     /// bytes accumulated during any device-side processing delay do not confuse
     /// the next `recv_frame` call.
@@ -299,6 +343,7 @@ impl<T: Transport> Session<T> {
         &mut self,
         frame_type: u8,
         payload: &[u8],
+        expected: &[u8],
     ) -> anyhow::Result<(u8, Vec<u8>)> {
         let deadline = Instant::now() + Duration::from_millis(self.retry_total_ms);
         let attempt_timeout = Duration::from_millis(self.retry_attempt_ms);
@@ -310,29 +355,49 @@ impl<T: Transport> Session<T> {
                 self.frame_timeout = saved_timeout;
                 return Err(e);
             }
-            match self.recv_frame() {
-                Ok(frame) => {
-                    self.frame_timeout = saved_timeout;
-                    return Ok(frame);
-                }
-                Err(_) if Instant::now() < deadline => {
-                    // This attempt timed out but we still have overall budget.
-                    // Clear the Session-level accumulation buffer AND the OS-level
-                    // receive buffer before retrying.  Without the OS flush, a
-                    // late reply from the previous send (arriving after the
-                    // retry_attempt_ms deadline) would sit in the kernel buffer
-                    // and be consumed as the reply to the re-sent command,
-                    // causing command/response desync.
-                    self.acc_buf.clear();
-                    if let Err(e) = self.transport.flush_input() {
+            let mut stray_frames = 0u32;
+            loop {
+                match self.recv_frame() {
+                    Ok((ft, rsp_payload)) => {
+                        if expected.contains(&ft) {
+                            self.frame_timeout = saved_timeout;
+                            return Ok((ft, rsp_payload));
+                        }
+                        stray_frames += 1;
+                        if stray_frames > MAX_STRAY_REPLY_FRAMES {
+                            // Bound exhausted: hand the frame back unchanged so
+                            // the caller's own "unexpected response ..." error
+                            // remains the failure the user sees.
+                            self.frame_timeout = saved_timeout;
+                            return Ok((ft, rsp_payload));
+                        }
+                        eprintln!(
+                            "warning: ignoring stray reply 0x{:02X} while waiting for {},\n         skipping it (leftover reply to an earlier command, not a corrupted stream)",
+                            ft,
+                            format_expected(expected),
+                        );
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        // This attempt timed out but we still have overall
+                        // budget. Clear the Session-level accumulation buffer
+                        // AND the OS-level receive buffer before retrying.
+                        // Without the OS flush, a late reply from the previous
+                        // send (arriving after the retry_attempt_ms deadline)
+                        // would sit in the kernel buffer and be consumed as the
+                        // reply to the re-sent command, causing
+                        // command/response desync.
+                        self.acc_buf.clear();
+                        if let Err(e) = self.transport.flush_input() {
+                            self.frame_timeout = saved_timeout;
+                            return Err(e);
+                        }
+                        // Loop → send again.
+                        break;
+                    }
+                    Err(e) => {
                         self.frame_timeout = saved_timeout;
                         return Err(e);
                     }
-                    // Loop → send again.
-                }
-                Err(e) => {
-                    self.frame_timeout = saved_timeout;
-                    return Err(e);
                 }
             }
         }
@@ -340,7 +405,8 @@ impl<T: Transport> Session<T> {
 
     /// Send a command frame and assert the response is `RSP_OK`.
     fn send_and_expect_ok(&mut self, frame_type: u8, payload: &[u8]) -> anyhow::Result<()> {
-        let (ft, rsp_payload) = self.send_recv_with_retry(frame_type, payload)?;
+        let (ft, rsp_payload) =
+            self.send_recv_with_retry(frame_type, payload, &[FRAME_RSP_OK, FRAME_RSP_ERROR])?;
         match ft {
             FRAME_RSP_OK => Ok(()),
             FRAME_RSP_ERROR => {
@@ -368,7 +434,11 @@ impl<T: Transport> Session<T> {
     /// in the receive buffer and cause command/response desync on the next
     /// operation.
     pub fn query_status(&mut self) -> anyhow::Result<RspStatusPayload> {
-        let (ft, payload) = self.send_recv_with_retry(FRAME_QUERY_STATUS, &[])?;
+        let (ft, payload) = self.send_recv_with_retry(
+            FRAME_QUERY_STATUS,
+            &[],
+            &[FRAME_RSP_STATUS, FRAME_RSP_ERROR],
+        )?;
         let status = match ft {
             FRAME_RSP_STATUS => decode_rsp_status(&payload)
                 .map_err(|e| anyhow::anyhow!("decode RSP_STATUS payload: {:?}", e))?,
@@ -436,7 +506,11 @@ impl<T: Transport> Session<T> {
             .unwrap_or(0);
         let mut payload_buf = [0u8; 4];
         let plen = encode_query_advert(host_unix_time, &mut payload_buf);
-        let (ft, payload) = self.send_recv_with_retry(FRAME_QUERY_ADVERT, &payload_buf[..plen])?;
+        let (ft, payload) = self.send_recv_with_retry(
+            FRAME_QUERY_ADVERT,
+            &payload_buf[..plen],
+            &[FRAME_RSP_ADVERT, FRAME_RSP_ERROR],
+        )?;
         match ft {
             FRAME_RSP_ADVERT => {
                 // Structural sanity check before trusting the payload: header
@@ -492,7 +566,11 @@ impl<T: Transport> Session<T> {
     /// (pre-commit) staging config — pair it with `add-contact` / `del-contact`
     /// / `status` to verify the configured set before `commit`.
     pub fn list_contacts(&mut self) -> anyhow::Result<Vec<RspContactPayload>> {
-        let (mut ft, mut payload) = self.send_recv_with_retry(FRAME_QUERY_CONTACTS, &[])?;
+        let (mut ft, mut payload) = self.send_recv_with_retry(
+            FRAME_QUERY_CONTACTS,
+            &[],
+            &[FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE, FRAME_RSP_ERROR],
+        )?;
         let mut entries: Vec<RspContactPayload> = Vec::new();
         loop {
             match ft {
@@ -525,7 +603,11 @@ impl<T: Transport> Session<T> {
     /// `FRAME_RSP_CHANNEL` frames terminated by `FRAME_RSP_CHANNELS_DONE`.
     /// Returns the entries in device-index order.
     pub fn list_channels(&mut self) -> anyhow::Result<Vec<RspChannelPayload>> {
-        let (mut ft, mut payload) = self.send_recv_with_retry(FRAME_QUERY_CHANNELS, &[])?;
+        let (mut ft, mut payload) = self.send_recv_with_retry(
+            FRAME_QUERY_CHANNELS,
+            &[],
+            &[FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_ERROR],
+        )?;
         let mut entries: Vec<RspChannelPayload> = Vec::new();
         loop {
             match ft {
@@ -560,7 +642,11 @@ impl<T: Transport> Session<T> {
     /// response (see `FRAME_RSP_ROOM`'s doc comment in
     /// `protocol::provisioning`) — there is nothing for this method to leak.
     pub fn list_rooms(&mut self) -> anyhow::Result<Vec<RspRoomPayload>> {
-        let (mut ft, mut payload) = self.send_recv_with_retry(FRAME_QUERY_ROOMS, &[])?;
+        let (mut ft, mut payload) = self.send_recv_with_retry(
+            FRAME_QUERY_ROOMS,
+            &[],
+            &[FRAME_RSP_ROOM, FRAME_RSP_ROOMS_DONE, FRAME_RSP_ERROR],
+        )?;
         let mut entries: Vec<RspRoomPayload> = Vec::new();
         loop {
             match ft {
@@ -695,7 +781,8 @@ impl<T: Transport> Session<T> {
     /// `FRAME_RSP_LOCK` back — a single-frame round trip, unlike
     /// `query_status`'s STATUS+IDENTITY pair.
     pub fn query_lock(&mut self) -> anyhow::Result<RspLockPayload> {
-        let (ft, payload) = self.send_recv_with_retry(FRAME_QUERY_LOCK, &[])?;
+        let (ft, payload) =
+            self.send_recv_with_retry(FRAME_QUERY_LOCK, &[], &[FRAME_RSP_LOCK, FRAME_RSP_ERROR])?;
         match ft {
             FRAME_RSP_LOCK => decode_rsp_lock(&payload)
                 .map_err(|e| anyhow::anyhow!("decode RSP_LOCK payload: {:?}", e)),
@@ -720,7 +807,11 @@ impl<T: Transport> Session<T> {
     /// `FRAME_RSP_REGION` back. `name_len == 0` means no region is
     /// configured (the device emits unscoped `ROUTE_TYPE_FLOOD`).
     pub fn query_region(&mut self) -> anyhow::Result<RspRegionPayload> {
-        let (ft, payload) = self.send_recv_with_retry(FRAME_QUERY_REGION, &[])?;
+        let (ft, payload) = self.send_recv_with_retry(
+            FRAME_QUERY_REGION,
+            &[],
+            &[FRAME_RSP_REGION, FRAME_RSP_ERROR],
+        )?;
         match ft {
             FRAME_RSP_REGION => decode_rsp_region(&payload)
                 .map_err(|e| anyhow::anyhow!("decode RSP_REGION payload: {:?}", e)),
@@ -824,7 +915,15 @@ impl<T: Transport> Session<T> {
         // healed before the streaming response begins.  The first frame from
         // the device is HISTORY_ENTRY, HISTORY_DONE, or RSP_ERROR — all
         // handled inside the loop below.
-        let (mut ft, mut payload) = self.send_recv_with_retry(FRAME_EXPORT_HISTORY, &[])?;
+        let (mut ft, mut payload) = self.send_recv_with_retry(
+            FRAME_EXPORT_HISTORY,
+            &[],
+            &[
+                FRAME_RSP_HISTORY_ENTRY,
+                FRAME_RSP_HISTORY_DONE,
+                FRAME_RSP_ERROR,
+            ],
+        )?;
 
         let mut entries: Vec<(HistoryEntry, bool)> = Vec::new();
         let mut stray_frames = 0u32;
@@ -889,6 +988,16 @@ impl<T: Transport> Session<T> {
 }
 
 // ── Frame synchronisation ─────────────────────────────────────────────────────
+
+/// Render an `expected` frame-type list for the stray-reply warning, e.g.
+/// `"0x80/0x8E"`, so the log names exactly what the request was waiting for.
+fn format_expected(expected: &[u8]) -> String {
+    expected
+        .iter()
+        .map(|ft| format!("0x{ft:02X}"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 /// Return the index of the first byte in `buf` that could be the start of a
 /// `PROV_MAGIC` sequence.  Returns `buf.len()` if no candidate start is found.

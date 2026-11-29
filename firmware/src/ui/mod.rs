@@ -227,7 +227,10 @@ use firmware_core::ui::touch::touch_wake_transition;
 // only the Slint/hardware plumbing around them (the overlay itself, the real
 // clock, and NVS-backed storage) — see `firmware_core::ui::lock`'s module
 // doc for the full division of labor.
-use firmware_core::ui::lock::{attempt_unlock, boots_locked, idle_lock_due, unlock_attempt_allowed, LockAttemptState};
+use firmware_core::ui::lock::{
+    attempt_unlock, boots_locked, idle_lock_due, lock_enabled_without_pin, unlock_attempt_allowed,
+    LockAttemptState,
+};
 use firmware_core::lock_store::verify as verify_lock_pin;
 // meshcadet-power-optimization Phase 5 (idle-screen enabler): the
 // dim-before-sleep decision, the render-skip/forced-repaint invariants, and
@@ -3237,7 +3240,32 @@ impl<'d> UiRuntime<'d> {
                 // `trip_lock`/`show_active_screen`'s docs for why a
                 // navigation racing this trip (e.g. the splash dismissing
                 // afterward) can never leak a frame of it.
-                if boots_locked(self.runtime_settings.borrow().lock_flags & LOCK_SCREEN_ENABLE != 0) {
+                //
+                // Lockout fix: `boots_locked` now also requires a configured
+                // lock PIN. The exact field incident was `lock_flags` enable
+                // set with `lock_pin_len == 0`, which booted to a lock screen
+                // nothing could satisfy (the lock screen accepts only the
+                // lock PIN; the admin PIN deliberately does not unlock it).
+                // Such a device now comes up UNLOCKED, and the warning below
+                // names the inconsistency so the owner can fix it (set a
+                // lock PIN, or `lock-config --disable`) instead of being
+                // trapped. Reachable only from a build predating this fence:
+                // `apply_menu_action` and `admin_server` both refuse to set
+                // the enable bit without a PIN now.
+                let (lock_enabled, lock_pin_len) = {
+                    let s = self.runtime_settings.borrow();
+                    (s.lock_flags & LOCK_SCREEN_ENABLE != 0, self.stored_lock_pin_len)
+                };
+                if lock_enabled_without_pin(lock_enabled, lock_pin_len) {
+                    log::warn!(
+                        "ui: screen lock is ENABLED but no lock PIN is stored \
+                         (lock_pin_len=0) — booting UNLOCKED. The lock screen cannot be \
+                         satisfied without a lock PIN (the admin PIN does not unlock it). \
+                         Fix: set a lock PIN (`set-lock-pin`) or clear the flag \
+                         (`lock-config --disable`)."
+                    );
+                }
+                if boots_locked(lock_enabled, lock_pin_len) {
                     self.trip_lock();
                 }
             }
@@ -3262,12 +3290,29 @@ impl<'d> UiRuntime<'d> {
             // `mc_rts` writer regardless of which of the three configuration
             // surfaces originated the change.
             UiEvent::LockConfigChanged { lock_flags, lock_timeout_s } => {
+                let lock_pin_len = self.stored_lock_pin_len;
                 let mut s = self.runtime_settings.borrow_mut();
-                pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockFlags(lock_flags), &mut s);
+                let flags_outcome = pin_menu::apply_menu_action(
+                    &pin_menu::MenuAction::SetLockFlags(lock_flags),
+                    &mut s,
+                    lock_pin_len,
+                );
                 pin_menu::apply_menu_action(
                     &pin_menu::MenuAction::SetLockTimeout(lock_timeout_s),
                     &mut s,
+                    lock_pin_len,
                 );
+                if flags_outcome == pin_menu::MenuActionOutcome::RefusedLockNeedsPin {
+                    // Defense in depth: `admin_server`'s SET_LOCK_CONFIG arm
+                    // already rejects an enable write with no PIN (with an
+                    // RSP_ERROR the CLI prints), so this can only fire from a
+                    // race (the PIN was cleared between the server's check and
+                    // this event) — say so rather than persisting a lockout.
+                    log::warn!(
+                        "ui: host/provisioner enable request refused — no lock PIN is \
+                         configured (lock_pin_len=0); set-lock-pin first"
+                    );
+                }
                 log::info!(
                     "ui: lock config changed via host/provisioner — lock_flags=0x{:02x} lock_timeout_s={}",
                     s.lock_flags, s.lock_timeout_s,
@@ -4014,6 +4059,16 @@ impl<'d> UiRuntime<'d> {
             screen.set_lock_timeout(settings.lock_timeout_s as i32);
             screen.set_backlight_brightness(settings.backlight_brightness as i32);
         }
+        // Lockout fix, layer 2's UI signal: with no lock PIN stored the lock
+        // row is labelled "set PIN" and the toggle REFUSES to enable (see
+        // the `on_toggle_lock_enabled` callback below), so the row can never
+        // create the unsatisfiable boot-locked state. The `'static`
+        // callbacks capture this same `lock_pin_len` copy, so the label and
+        // the refusal always agree; a host PIN write while this menu is open
+        // (`UiEvent::LockPinChanged`) only makes the menu conservatively
+        // stale until it is reopened — never lockout-prone.
+        let lock_pin_len = self.stored_lock_pin_len;
+        screen.set_lock_pin_set(lock_pin_len > 0);
         // Seed the battery row from the cached snapshot (refreshed every
         // dispatcher-loop iteration by `set_battery_status`) so the freshly
         // opened menu shows the current reading immediately, not "—".
@@ -4032,7 +4087,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_toggle_notif_visual(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetNotifVisual(new_val), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetNotifVisual(new_val),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: notif_visual -> {}", new_val);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -4042,7 +4101,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_toggle_notif_audible(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetNotifAudible(new_val), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetNotifAudible(new_val),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: notif_audible -> {}", new_val);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -4058,6 +4121,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetScreenSleepTimeout(new_val.max(0) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: screen_sleep_timeout_s -> {}", s.screen_sleep_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
@@ -4069,6 +4133,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetScreenSleepTimeout(new_val.min(120) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: screen_sleep_timeout_s -> {}", s.screen_sleep_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
@@ -4079,13 +4144,37 @@ impl<'d> UiRuntime<'d> {
         // set/clear of `lock_flags` bit 0 — see that action's own doc for
         // why this is NOT the same action `UiEvent::LockConfigChanged`'s
         // host/provisioner path uses).
+        //
+        // Lockout fix, layer 2: the callback returns whether the apply was
+        // ACCEPTED. `apply_menu_action` refuses `SetLockEnabled(true)` when
+        // no lock PIN is configured (the exact field lockout: the lock
+        // screen accepts only that PIN), and the screen wrapper then snaps
+        // its displayed switch back so the row never shows an enable the
+        // device did not accept. Nothing is persisted on refusal (no state
+        // changed), and the refusal is logged with the fix's name.
         let settings = self.runtime_settings.clone();
         let cmd_tx = self.cmd_tx.clone();
         screen.on_toggle_lock_enabled(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockEnabled(new_val), &mut s);
-            log::info!("pin_menu: lock_enabled -> {}", new_val);
-            persist_runtime_settings(&cmd_tx, &s);
+            match pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetLockEnabled(new_val),
+                &mut s,
+                lock_pin_len,
+            ) {
+                pin_menu::MenuActionOutcome::Applied => {
+                    log::info!("pin_menu: lock_enabled -> {}", new_val);
+                    persist_runtime_settings(&cmd_tx, &s);
+                    true
+                }
+                pin_menu::MenuActionOutcome::RefusedLockNeedsPin => {
+                    log::warn!(
+                        "pin_menu: REFUSED to enable the screen lock — no lock PIN is \
+                         configured (lock_pin_len=0); set one over USB with \
+                         `set-lock-pin` first"
+                    );
+                    false
+                }
+            }
         });
 
         // Lock-timeout stepper: same apply/persist pattern as the
@@ -4097,7 +4186,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_decrement_lock_timeout(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: lock_timeout_s -> {}", s.lock_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -4105,7 +4198,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_increment_lock_timeout(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: lock_timeout_s -> {}", s.lock_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -4126,6 +4223,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetBacklightBrightness(new_val.max(0) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: backlight_brightness -> {}", s.backlight_brightness);
             persist_runtime_settings(&cmd_tx, &s);
@@ -4137,6 +4235,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetBacklightBrightness(new_val.min(100) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: backlight_brightness -> {}", s.backlight_brightness);
             persist_runtime_settings(&cmd_tx, &s);
@@ -4593,6 +4692,10 @@ impl<'d> UiRuntime<'d> {
                     screen.set_lock_timeout(settings.lock_timeout_s as i32);
                     screen.set_backlight_brightness(settings.backlight_brightness as i32);
                 }
+                // Keep the lock row's "set PIN" hint in step with the live
+                // lock-PIN state (e.g. a host `set-lock-pin`/`reset-lock-pin`
+                // arriving while this menu is open refreshes it here).
+                screen.set_lock_pin_set(self.stored_lock_pin_len > 0);
                 screen.set_battery_display(&screens::admin_menu::format_battery_display(
                     self.battery_status,
                 ));

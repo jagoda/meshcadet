@@ -27,19 +27,20 @@ use protocol::provisioning::{
     decode_del_contact, decode_del_room, decode_frame, decode_set_device_name,
     decode_set_lock_config, decode_set_lock_pin, decode_set_notif_defaults, decode_set_pin,
     encode_frame, encode_rsp_channel, encode_rsp_contact, encode_rsp_error, encode_rsp_identity,
-    encode_rsp_lock, encode_rsp_room, encode_rsp_status, RspLockPayload, RspStatusPayload,
-    FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
+    encode_rsp_lock, encode_rsp_region, encode_rsp_room, encode_rsp_status, RspLockPayload,
+    RspStatusPayload, FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
     FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM,
     FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS, FRAME_QUERY_CONTACTS,
     FRAME_QUERY_LOCK, FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS, FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL,
     FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE, FRAME_RSP_ERROR,
     FRAME_RSP_HISTORY_DONE, FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK,
-    FRAME_RSP_OK, FRAME_RSP_ROOM, FRAME_RSP_ROOMS_DONE, FRAME_RSP_STATUS, FRAME_SET_DEVICE_NAME,
-    FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN,
+    FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_ROOM, FRAME_RSP_ROOMS_DONE, FRAME_RSP_STATUS,
+    FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS,
+    FRAME_SET_PIN,
 };
 
 // Pull in the host crate's public types.
-use host::session::Session;
+use host::session::{Session, MAX_STRAY_REPLY_FRAMES};
 use host::transport::Transport;
 
 // ── MockDevice ────────────────────────────────────────────────────────────────
@@ -377,9 +378,19 @@ impl MockDevice {
 
             FRAME_SET_LOCK_CONFIG => match decode_set_lock_config(payload) {
                 Ok(c) => {
-                    self.lock_flags = c.lock_flags;
-                    self.lock_timeout_s = c.lock_timeout_s;
-                    ok_frame()
+                    // Mirrors `firmware/src/admin_server.rs`'s lockout fence:
+                    // enabling the screen lock is refused (LOCK_PIN_REQUIRED =
+                    // 9) when no screen-lock PIN is stored, because the lock
+                    // screen only accepts that PIN. Disabling is always OK.
+                    if c.lock_flags & protocol::provisioning::LOCK_SCREEN_ENABLE != 0
+                        && self.lock_pin.is_none()
+                    {
+                        error_frame(9, "screen-lock PIN not set; run set-lock-pin first")
+                    } else {
+                        self.lock_flags = c.lock_flags;
+                        self.lock_timeout_s = c.lock_timeout_s;
+                        ok_frame()
+                    }
                 }
                 Err(e) => error_frame(1, &format!("{:?}", e)),
             },
@@ -888,13 +899,20 @@ fn test_reset_lock_pin() {
 
 /// Acceptance: `lock-config --enable --timeout <n>` then `lock-status`
 /// round-trips the flags and timeout the CLI would print.
+///
+/// Since the lockout fix this requires a lock PIN first: enabling the lock
+/// with `lock_pin_len == 0` is refused by the device (layer 3), so the mock
+/// does the same and this test provisions the PIN like the bench procedure.
 #[test]
 fn test_lock_config_enable_and_query() {
     let mut session = make_session_v2([0x46_u8; 32]);
 
     session
+        .set_lock_pin(b"1234")
+        .expect("set_lock_pin before enabling the lock");
+    session
         .set_lock_config(protocol::provisioning::LOCK_SCREEN_ENABLE, 120)
-        .expect("set_lock_config (enable) should succeed");
+        .expect("set_lock_config (enable) should succeed once a PIN exists");
 
     let status = session.query_lock().expect("query_lock after enable");
     assert_eq!(
@@ -902,6 +920,60 @@ fn test_lock_config_enable_and_query() {
         protocol::provisioning::LOCK_SCREEN_ENABLE
     );
     assert_eq!(status.lock_timeout_s, 120);
+    assert!(status.pin_set);
+}
+
+/// Lockout fix, layer 3 (host surface): `lock-config --enable` with no lock PIN
+/// is refused with a printable device error, and the flags are NOT changed —
+/// a lockout must not be reachable from a script either.
+#[test]
+fn test_lock_config_enable_without_lock_pin_is_refused() {
+    let mut session = make_session_v2([0x48_u8; 32]);
+
+    let err = session
+        .set_lock_config(protocol::provisioning::LOCK_SCREEN_ENABLE, 60)
+        .expect_err("enabling the lock without a lock PIN must be refused");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("device returned error 9"),
+        "the CLI must print the device's LOCK_PIN_REQUIRED error, got: {msg}"
+    );
+    assert!(
+        msg.contains("set-lock-pin first"),
+        "the error must say what to do, got: {msg}"
+    );
+
+    let status = session.query_lock().expect("query_lock after refusal");
+    assert_eq!(
+        status.lock_flags & protocol::provisioning::LOCK_SCREEN_ENABLE,
+        0,
+        "a refused --enable must not leave the enable bit set"
+    );
+    assert!(!status.pin_set);
+}
+
+/// Owner recovery, confirmed from the INCONSISTENT state an older build could
+/// create: enable bit set, no lock PIN. `lock-config --disable` must still
+/// work — that is the documented USB recovery path for the field lockout.
+#[test]
+fn test_lock_config_disable_recovers_inconsistent_state_without_pin() {
+    let mut device = MockDevice::new([0x49_u8; 32]);
+    // The exact stuck state: enabled, but nothing can satisfy the lock screen.
+    device.lock_flags = protocol::provisioning::LOCK_SCREEN_ENABLE;
+    assert!(device.lock_pin.is_none());
+    let transport = MockTransport::new(device);
+    let mut session = Session::with_timeout(transport, 1);
+
+    session
+        .set_lock_config(0, protocol::provisioning::LOCK_TIMEOUT_DEFAULT_S)
+        .expect("lock-config --disable must succeed with no lock PIN (recovery path)");
+
+    let status = session.query_lock().expect("query_lock after recovery");
+    assert_eq!(
+        status.lock_flags & protocol::provisioning::LOCK_SCREEN_ENABLE,
+        0,
+        "--disable must clear the enable bit from the inconsistent state"
+    );
     assert!(!status.pin_set);
 }
 
@@ -910,6 +982,9 @@ fn test_lock_config_enable_and_query() {
 fn test_lock_config_disable() {
     let mut session = make_session_v2([0x47_u8; 32]);
 
+    session
+        .set_lock_pin(b"1234")
+        .expect("a PIN is needed before the (now-gated) enable below");
     session
         .set_lock_config(protocol::provisioning::LOCK_SCREEN_ENABLE, 60)
         .expect("enable first");
@@ -1841,6 +1916,85 @@ fn test_export_history_tolerates_stray_leading_status_and_identity_frames() {
         got[1].1,
         "second entry's is_ours must round-trip through the stray-frame prefix"
     );
+}
+
+// ── Generic reply-path resync (stale VALID frames) ───────────────────────────
+
+/// A well-formed `RSP_REGION` frame — the exact frame type from the field
+/// report (`0x8E`) that a late `QUERY_REGION` reply left in the stream and
+/// that broke `set-lock-pin` with `unexpected response frame 0x8E`.
+fn region_frame(name: &[u8]) -> Vec<u8> {
+    let mut pbuf = [0u8; 32];
+    let plen = encode_rsp_region(name, &mut pbuf).expect("valid region name");
+    let mut fbuf = [0u8; 48];
+    let n = encode_frame(FRAME_RSP_REGION, &pbuf[..plen], &mut fbuf);
+    fbuf[..n].to_vec()
+}
+
+/// Regression for the field failure `unexpected response frame 0x8E (expected
+/// RSP_OK 0x80)` on `set-lock-pin`: the generic request path — the one every
+/// mutation command uses — must skip a stale but VALID frame and keep waiting
+/// for the real `RSP_OK`, exactly like the history path already did.
+///
+/// This matters because the lockout recovery path (`set-lock-pin`,
+/// `lock-config --disable`) must not be probabilistic: a recovery that only
+/// works when the stream happens to be clean is not a recovery path.
+#[test]
+fn test_generic_reply_path_skips_stale_region_frame() {
+    let mut preloaded = region_frame(b"seattle");
+    preloaded.extend_from_slice(&ok_frame());
+
+    let transport = PreloadTransport::with_data(preloaded);
+    let mut session = Session::with_timeout(transport, 2);
+
+    session
+        .set_lock_pin(b"1234")
+        .expect("set_lock_pin must skip a stale RSP_REGION and accept the following RSP_OK");
+}
+
+/// The skip count is bounded: past `MAX_STRAY_REPLY_FRAMES` stale valid
+/// frames the request still fails exactly as before, so a device that is
+/// genuinely stuck (or a stream that is the wrong conversation) is not masked
+/// forever.
+#[test]
+fn test_generic_reply_path_fails_past_the_stray_bound() {
+    let mut preloaded = Vec::new();
+    for _ in 0..=MAX_STRAY_REPLY_FRAMES {
+        preloaded.extend_from_slice(&region_frame(b"seattle"));
+    }
+    preloaded.extend_from_slice(&ok_frame());
+
+    let transport = PreloadTransport::with_data(preloaded);
+    let mut session = Session::with_timeout(transport, 2);
+
+    let err = session
+        .set_lock_pin(b"1234")
+        .expect_err("more than MAX_STRAY_REPLY_FRAMES strays must still fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unexpected response frame 0x8E"),
+        "the bound must surface the same unexpected-frame error as before, got: {msg}"
+    );
+}
+
+/// A genuinely INVALID frame (bad CRC) is a corrupted stream, not a leftover
+/// reply: `recv_frame`'s existing 1-byte resync must keep handling it, and the
+/// stray-skip logic must neither see it nor turn it into a hard failure.
+#[test]
+fn test_generic_reply_path_still_resyncs_past_bad_crc_noise() {
+    let mut bad_crc = ok_frame();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+
+    let mut preloaded = bad_crc;
+    preloaded.extend_from_slice(&ok_frame());
+
+    let transport = PreloadTransport::with_data(preloaded);
+    let mut session = Session::with_timeout(transport, 2);
+
+    session
+        .set_lock_pin(b"1234")
+        .expect("bad-CRC noise must be resynced past, not treated as fatal");
 }
 
 // ── NoisyMockTransport — full round-trip with interleaved log noise ───────────

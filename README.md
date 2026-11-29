@@ -232,6 +232,15 @@ CLI (`lock-config`, below). The lock PIN itself is settable only from the
 web provisioner and the host CLI (`set-lock-pin` / `reset-lock-pin`) — there
 is no on-device path to set or change it.
 
+**A lock PIN must exist before the lock can be enabled.** The lock screen
+accepts only the lock PIN, and an enable request with no PIN configured is
+refused rather than stored: the on-device menu labels the row "set PIN" and
+snaps the toggle back, and `lock-config --enable` fails with the device's
+`screen-lock PIN not set` error (`set-lock-pin` first). A device that already
+booted into the older inconsistent state (lock enabled, no PIN) now boots
+**unlocked** and logs a warning instead of presenting an unsatisfiable lock
+screen; `lock-config --disable` clears the flag and always works.
+
 - **Two distinct PINs.** The lock PIN is **not** the admin-menu PIN.
   Unlocking the screen never opens the admin menu, and the admin PIN never
   unlocks the screen. This is deliberate: a shared PIN would let anyone who

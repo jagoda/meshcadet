@@ -17,7 +17,10 @@
 //! - [`idle_lock_due`] — plan D1's idle→lock decision, off the same
 //!   `last_activity_ms` clock the screen-sleep check already uses.
 //! - [`boots_locked`] — plan D4's "if the lock is enabled, the device boots
-//!   locked" rule, trivial but pinned so a caller can't get it backwards.
+//!   locked" rule, now also requiring that a lock PIN exists (see its own
+//!   doc for the field lockout that made the enable flag alone unsafe), plus
+//!   [`lock_enabled_without_pin`] to name that inconsistent state for the
+//!   caller's boot warning.
 //! - [`LockAttemptState`] / [`lockout_seconds_after_failure`] /
 //!   [`unlock_attempt_allowed`] / [`attempt_unlock`] — plan D4's in-RAM-only
 //!   escalating backoff and the unlock transition itself.
@@ -59,8 +62,32 @@ pub fn idle_lock_due(
 /// (plan D4: "If the lock is enabled, the device boots locked" — no wipe,
 /// no grace window; a reboot is the anti-brute-force property this control
 /// actually has, so it must not have a silent bypass).
-pub fn boots_locked(lock_enabled: bool) -> bool {
-    lock_enabled
+///
+/// The enable flag ALONE is deliberately not enough. The lock screen verifies
+/// against the *screen-lock* PIN, and the admin PIN deliberately does not
+/// unlock it (see `lock_store`'s and `ui::mod`'s lock docs), so
+/// `lock_pin_len == 0` with the enable bit set is a state no entered PIN can
+/// ever satisfy. That combination reached a shipped device in the field: an
+/// owner enabled the lock from the admin menu without ever setting a lock
+/// PIN, and the device booted to an unsatisfiable lock screen, recoverable
+/// only over USB. Requiring both facts here means such a device (only
+/// reachable on a build predating this fence — the menu/refusal and the
+/// admin-server rejection now make it unreachable) comes up UNLOCKED; the
+/// caller logs [`lock_enabled_without_pin`] as a warning so the owner can fix
+/// the config instead of being trapped.
+pub fn boots_locked(lock_enabled: bool, lock_pin_len: u8) -> bool {
+    lock_enabled && lock_pin_len > 0
+}
+
+/// Whether the persisted lock config is the inconsistent one
+/// [`boots_locked`] must not act on: the lock is enabled, but no lock PIN
+/// exists to satisfy the lock screen.
+///
+/// Exists so the boot caller can log a WARNING naming the inconsistency
+/// rather than silently booting unlocked with the enable bit still set — the
+/// next build that trusted the flag alone would trap the owner again.
+pub fn lock_enabled_without_pin(lock_enabled: bool, lock_pin_len: u8) -> bool {
+    lock_enabled && lock_pin_len == 0
 }
 
 // ── D4: escalating brute-force backoff ──────────────────────────────────────
@@ -206,8 +233,60 @@ mod tests {
 
     #[test]
     fn boots_locked_mirrors_the_enable_flag() {
-        assert!(boots_locked(true), "enabled lock must boot locked");
-        assert!(!boots_locked(false), "disabled lock must not boot locked");
+        // Lockout fix: the enable flag alone is NOT enough — the gate also
+        // requires a configured lock PIN. All four combinations are pinned
+        // here so a caller cannot get it backwards again.
+        assert!(
+            boots_locked(true, 4),
+            "enabled lock WITH a PIN must boot locked"
+        );
+        assert!(
+            !boots_locked(true, 0),
+            "enabled lock with NO PIN must boot UNLOCKED (field lockout)"
+        );
+        assert!(
+            !boots_locked(false, 4),
+            "disabled lock must not boot locked even with a PIN stored"
+        );
+        assert!(
+            !boots_locked(false, 0),
+            "disabled lock must not boot locked"
+        );
+    }
+
+    /// The exact field-incident combination: `LOCK_SCREEN_ENABLE` set,
+    /// `lock_pin_len == 0`. Must boot unlocked, never locked.
+    #[test]
+    fn boots_locked_enabled_without_a_pin_is_unlocked() {
+        assert!(!boots_locked(true, 0));
+    }
+
+    /// Enabled + any non-zero PIN length locks — the gate must not require
+    /// the 4-digit wire length specifically; it only asks whether a PIN
+    /// exists at all.
+    #[test]
+    fn boots_locked_enabled_with_a_pin_is_locked() {
+        assert!(boots_locked(true, 1));
+        assert!(boots_locked(true, 4));
+        assert!(boots_locked(true, u8::MAX));
+    }
+
+    /// Disabled never locks, whatever PIN state the store is in.
+    #[test]
+    fn boots_locked_disabled_is_never_locked() {
+        for len in [0u8, 1, 4, u8::MAX] {
+            assert!(!boots_locked(false, len), "pin_len={len}");
+        }
+    }
+
+    /// The boot warning predicate names exactly the inconsistent state the
+    /// gate now tolerates — and nothing else.
+    #[test]
+    fn lock_enabled_without_pin_names_the_inconsistency() {
+        assert!(lock_enabled_without_pin(true, 0));
+        assert!(!lock_enabled_without_pin(true, 4));
+        assert!(!lock_enabled_without_pin(false, 0));
+        assert!(!lock_enabled_without_pin(false, 4));
     }
 
     // ── lockout_seconds_after_failure — escalation ladder ───────────────

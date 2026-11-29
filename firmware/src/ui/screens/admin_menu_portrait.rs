@@ -85,6 +85,10 @@ slint::slint! {
         // Screen-lock enable toggle + idle-timeout stepper (screen-lock
         // plan D1/D6).
         in property <bool>   lock_enabled: false;
+        // Lockout fix: `false` = no screen-lock PIN configured → the row is
+        // labelled "set PIN" and refuses to enable the lock. Defaults to
+        // `true` so the PIN-configured rendering is unchanged.
+        in property <bool>   lock_pin_set: true;
         in property <int>    lock_timeout_s: 300;
         in property <string> lock_timeout_display: "300s";
         // Backlight-brightness stepper (meshcadet-power-optimization Phase 4).
@@ -249,7 +253,8 @@ slint::slint! {
                     // ── Screen lock (plan D1/D6) ─────────────────────────────
                     SettingsRow {
                         kind: "toggle";
-                        label: "🔒  Screen lock";
+                        // Lockout fix: state the missing PIN on the row itself.
+                        label: lock_pin_set ? "🔒  Screen lock" : "🔒  Screen lock — set PIN";
                         toggle-value: lock_enabled;
                         toggle-width: 52px;
                         toggle-height: 28px;
@@ -402,6 +407,12 @@ impl AdminMenuScreen {
     /// (plan D6 `LOCK_SCREEN_ENABLE`, `lock_flags` bit 0).
     pub fn set_lock_enabled(&self, v: bool) {
         self.component.set_lock_enabled(v);
+    }
+
+    /// Seed the lock row's "no PIN configured" state — see the landscape
+    /// `admin_menu.rs` twin's [`Self::set_lock_pin_set`] doc.
+    pub fn set_lock_pin_set(&self, v: bool) {
+        self.component.set_lock_pin_set(v);
     }
 
     /// Set the initial displayed lock idle-timeout
@@ -574,12 +585,17 @@ impl AdminMenuScreen {
 
     /// Fires `cb(new_value)` when the user taps the screen-lock enable row.
     /// See [`Self::on_toggle_notif_visual`] for the displayed-state contract.
-    pub fn on_toggle_lock_enabled(&self, cb: impl Fn(bool) + 'static) {
+    /// `cb` returns whether the caller ACCEPTED the value; on refusal (no
+    /// lock PIN configured) the switch snaps back — see the landscape twin's
+    /// [`Self::on_toggle_lock_enabled`] doc for the lockout-fix rationale.
+    pub fn on_toggle_lock_enabled(&self, cb: impl Fn(bool) -> bool + 'static) {
         let comp = self.component.clone_strong();
         self.component.on_toggle_lock_enabled(move || {
             let new_val = !comp.get_lock_enabled();
             comp.set_lock_enabled(new_val);
-            cb(new_val);
+            if !cb(new_val) {
+                comp.set_lock_enabled(!new_val);
+            }
         });
     }
 
