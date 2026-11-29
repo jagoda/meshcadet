@@ -686,8 +686,7 @@ pub fn serialize_config(cfg: &ProvisionedConfig, out: &mut [u8]) -> usize {
     out[31] = cfg.room_count;
 
     let mut off = CFG_HEADER_LEN;
-    for i in 0..cfg.contact_count as usize {
-        let c = &cfg.contacts[i];
+    for c in &cfg.contacts[..cfg.contact_count as usize] {
         out[off..off + 32].copy_from_slice(&c.pubkey);
         out[off + 32] = c.telemetry_enable as u8;
         out[off + 33] = c.role;
@@ -695,8 +694,7 @@ pub fn serialize_config(cfg: &ProvisionedConfig, out: &mut [u8]) -> usize {
         out[off + 35..off + CONTACT_ENTRY_LEN].copy_from_slice(&c.display_name);
         off += CONTACT_ENTRY_LEN;
     }
-    for i in 0..cfg.channel_count as usize {
-        let ch = &cfg.channels[i];
+    for ch in &cfg.channels[..cfg.channel_count as usize] {
         out[off..off + 32].copy_from_slice(&ch.secret);
         out[off + 32] = ch.key_len;
         out[off + 33] = ch.primary as u8;
@@ -704,8 +702,7 @@ pub fn serialize_config(cfg: &ProvisionedConfig, out: &mut [u8]) -> usize {
         out[off + 35..off + CHANNEL_ENTRY_LEN].copy_from_slice(&ch.name);
         off += CHANNEL_ENTRY_LEN;
     }
-    for i in 0..cfg.room_count as usize {
-        let r = &cfg.room_extras[i];
+    for r in &cfg.room_extras[..cfg.room_count as usize] {
         out[off..off + 32].copy_from_slice(&r.pubkey);
         out[off + 32] = r.guest_password_len;
         out[off + 33..off + 33 + MAX_LOGIN_PASSWORD_LEN].copy_from_slice(&r.guest_password);
