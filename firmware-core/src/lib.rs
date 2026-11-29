@@ -59,6 +59,7 @@
 //! | [`inbound_replay`] | `firmware/src/main.rs`'s `handle_dm` gate + `inbound_replay_store.rs` (a small dedicated per-contact NVS store) |
 //! | [`battery`]       | `battery::BatteryDriver` (ADC1 sampling)                        |
 //! | [`board`]         | *(none yet — pure pin/profile data; firmware still owns all GPIO setup)* |
+//! | [`interrupt_budget`] | *(none — pure boot-order ledger; the allocations themselves are in `firmware/src/main.rs` + ESP-IDF)* |
 //! | [`heltec_probe`]  | `firmware/src/heltec_probe.rs` (`--features heltec-probe` only): the GPIO/I2C/SPI2 hardware half of the one-flash board-identify probe |
 //! | [`runtime_settings_store`] | `runtime_settings_store::{load, save}` (`EspNvs`)     |
 //! | [`lock_store`]    | `lock_store::{load, save}` (`EspNvs`, `mc_lock` namespace)      |
@@ -91,6 +92,9 @@ pub mod gps;
 pub mod heltec_probe;
 pub mod inbound_dm;
 pub mod inbound_replay;
+/// Board interrupt-budget ledger (boot-order `esp_intr_alloc` inventory +
+/// headroom) — see the module doc.
+pub mod interrupt_budget;
 pub mod lock_store;
 pub mod notification;
 pub mod perf;

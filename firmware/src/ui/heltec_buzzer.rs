@@ -81,12 +81,17 @@
 //! `silence()`, and this type's `Drop` — a tone that was started is never
 //! left energised by an early return or a panic unwinding through the UI task.
 
+use core::marker::PhantomData;
+
 use esp_idf_hal::gpio::OutputPin;
 use esp_idf_hal::ledc::{
     config::{Resolution, TimerConfig as LedcTimerConfig},
-    LedcChannel, LedcDriver, LedcTimer, LedcTimerDriver, LowSpeed, SpeedMode,
+    LedcChannel, LedcTimer, LedcTimerDriver, LowSpeed, SpeedMode,
 };
-use esp_idf_hal::sys::EspError;
+use esp_idf_hal::sys::{
+    ledc_channel_config, ledc_channel_config_t, ledc_channel_t, ledc_intr_type_t_LEDC_INTR_DISABLE,
+    ledc_set_duty_and_update, ledc_set_freq, ledc_stop, ledc_timer_t, EspError,
+};
 use esp_idf_hal::units::FromValueType;
 use firmware_core::notification::ToneBurst;
 use firmware_core::ui::buzzer::{Output, Player};
@@ -97,8 +102,124 @@ use firmware_core::ui::buzzer::{Output, Player};
 /// same `'d` `BuzzerDriver` uses on the T-Deck), so the UI runtime can hold
 /// either board's sink in one `Option<Buzzer<'d>>`.
 pub struct PiezoBuzzer<'d> {
-    ledc: LedcDriver<'d>,
+    pwm: PiezoPwm<'d>,
     player: Player,
+}
+
+/// The channel's PWM, configured through the raw LEDC driver calls rather
+/// than `esp-idf-hal`'s `LedcDriver`.
+///
+/// # Why not `LedcDriver` — one CPU interrupt line
+///
+/// `LedcDriver::new` calls `ledc_fade_func_install(0)` unconditionally
+/// (`esp-idf-hal-0.46.2/src/ledc.rs`: *"It looks like ledc_channel_config
+/// requires the fade function to be installed. I don't see why it is necessary
+/// yet"*). That install is a non-shared, level-triggered `esp_intr_alloc` at
+/// levels 1–3 — one of the eleven lines the ESP32-S3's core 0 has for driver
+/// interrupts — and this sink never fades: it only ever writes a duty
+/// directly. On the Heltec V4 the line it took was the last one before
+/// the GNSS UART1 driver install, which is exactly the boot failure this
+/// module's fix removes: `firmware_core::interrupt_budget`'s
+/// `HELTEC_V4_CORE0_PRE_FIX` ledger reproduces it and
+/// `lazy_arming_alone_is_not_enough_on_the_heltec_the_ledc_line_must_go`
+/// pins that the DIO1 interrupt cannot be allocated while this line is held.
+///
+/// Dropping `LedcDriver` in favour of the four raw calls below is therefore
+/// not a style preference — it is what leaves room for **both** UART1 and the
+/// radio's DIO1 interrupt on this board. Nothing here needs the fade engine:
+/// `LedcDriver::new`'s other effects are reproduced 1:1 (a
+/// `ledc_timer_config` via `LedcTimerDriver`, then `ledc_channel_config` with
+/// `LEDC_INTR_DISABLE`, duty 0, hpoint 0; `set_duty` becomes
+/// `ledc_set_duty_and_update`, the thread-safe duty write the HAL uses).
+struct PiezoPwm<'d> {
+    channel: ledc_channel_t,
+    timer: ledc_timer_t,
+    /// Kept alive because it owns the timer's configuration for the same
+    /// lifetime `LedcDriver` borrowed it for; dropping it resets the timer
+    /// counter (`ledc_timer_rst`), which is the HAL's own `Drop` behaviour.
+    _timer: LedcTimerDriver<'d, LowSpeed>,
+    _p: PhantomData<&'d ()>,
+}
+
+impl<'d> PiezoPwm<'d> {
+    /// `(1 << duty_resolution) - 1` for [`PiezoBuzzer::RESOLUTION`]
+    /// (`Bits10`). `LedcDriver::get_max_duty` would have computed the same
+    /// number from the timer's resolution.
+    const MAX_DUTY: u32 = (1 << 10) - 1;
+
+    /// Configure the timer and bind the channel to `pin` at 0 % duty, with
+    /// the fade interrupt explicitly disabled. See the type doc for why this
+    /// is not `LedcDriver::new`.
+    fn new<C, T>(_channel: C, timer: T, pin: impl OutputPin + 'd) -> Result<Self, EspError>
+    where
+        // `C` is a zero-sized peripheral token: it selects the channel by type
+        // (`C::channel()`), exactly as `LedcDriver::new` treats it.
+        C: LedcChannel<SpeedMode = LowSpeed> + 'd,
+        T: LedcTimer<SpeedMode = LowSpeed> + 'd,
+    {
+        let timer_driver: LedcTimerDriver<'d, LowSpeed> = LedcTimerDriver::new(
+            timer,
+            &LedcTimerConfig::new()
+                .frequency(PiezoBuzzer::IDLE_FREQ_HZ.Hz())
+                .resolution(PiezoBuzzer::RESOLUTION),
+        )?;
+        let channel_num: ledc_channel_t = C::channel() as _;
+        let timer_num: ledc_timer_t = T::timer() as _;
+        let channel_config = ledc_channel_config_t {
+            gpio_num: pin.pin() as _,
+            speed_mode: LowSpeed::SPEED_MODE,
+            channel: channel_num,
+            intr_type: ledc_intr_type_t_LEDC_INTR_DISABLE,
+            timer_sel: timer_num,
+            duty: 0,
+            hpoint: 0,
+            ..Default::default()
+        };
+        // SAFETY: plain IDF driver call, not memory-unsafe; correct because
+        // the timer was just configured by `LedcTimerDriver::new`, the pin is
+        // lent by the caller for `'d`, and `channel`/`timer` are this build's
+        // dedicated singletons (see the module doc).
+        unsafe { EspError::convert(ledc_channel_config(&channel_config))? };
+        Ok(Self {
+            channel: channel_num,
+            timer: timer_num,
+            _timer: timer_driver,
+            _p: PhantomData,
+        })
+    }
+
+    /// Duty write, clamped to the configured resolution: the same
+    /// `duty.min(max_duty)` + `ledc_set_duty_and_update(mode, channel, duty,
+    /// hpoint)` pair `LedcDriver::set_duty` performs.
+    fn set_duty(&mut self, duty: u32) -> Result<(), EspError> {
+        // SAFETY: plain IDF driver call on this struct's own channel, which
+        // `new` configured; the thread-safe variant, so no separate
+        // `ledc_update_duty` is needed.
+        unsafe {
+            EspError::convert(ledc_set_duty_and_update(
+                LowSpeed::SPEED_MODE,
+                self.channel,
+                duty.min(Self::MAX_DUTY),
+                0,
+            ))
+        }
+    }
+
+    /// Retune the channel's timer.
+    fn set_frequency(&mut self, freq_hz: u32) -> Result<(), EspError> {
+        // SAFETY: plain IDF driver call on this struct's own timer.
+        unsafe { EspError::convert(ledc_set_freq(LowSpeed::SPEED_MODE, self.timer, freq_hz)) }
+    }
+}
+
+impl Drop for PiezoPwm<'_> {
+    /// What `LedcDriver::drop` does: disable the channel's output and drive
+    /// the pin to its idle (LOW) level. `PiezoBuzzer::drop` has already taken
+    /// the duty to zero, so the unenergised invariant holds on every path.
+    fn drop(&mut self) {
+        // SAFETY: plain IDF driver call on this struct's own channel.
+        let _ = unsafe { EspError::convert(ledc_stop(LowSpeed::SPEED_MODE, self.channel, 0)) };
+    }
 }
 
 impl<'d> PiezoBuzzer<'d> {
@@ -128,18 +249,11 @@ impl<'d> PiezoBuzzer<'d> {
         C: LedcChannel<SpeedMode = LowSpeed> + 'd,
         T: LedcTimer<SpeedMode = LowSpeed> + 'd,
     {
-        let timer: LedcTimerDriver<'d, LowSpeed> = LedcTimerDriver::new(
-            timer,
-            &LedcTimerConfig::new()
-                .frequency(Self::IDLE_FREQ_HZ.Hz())
-                .resolution(Self::RESOLUTION),
-        )
-        .map_err(|e| anyhow::anyhow!("buzzer LEDC timer init failed: {:?}", e))?;
-        let mut ledc = LedcDriver::new(channel, timer, pin)
+        let mut pwm = PiezoPwm::new(channel, timer, pin)
             .map_err(|e| anyhow::anyhow!("buzzer LEDC init failed: {:?}", e))?;
-        // The channel is configured at duty 0 by `LedcDriver::new`, but state
+        // The channel is configured at duty 0 by `PiezoPwm::new`, but state
         // it: "constructed silent" is the invariant every later path keeps.
-        ledc.set_duty(0)
+        pwm.set_duty(0)
             .map_err(|e| anyhow::anyhow!("buzzer LEDC initial silence failed: {:?}", e))?;
         log::info!(
             "buzzer: passive piezo on GPIO{} at {:.1} kHz PWM (LEDC timer0/channel0), idle low",
@@ -147,7 +261,7 @@ impl<'d> PiezoBuzzer<'d> {
             Self::IDLE_FREQ_HZ as f32 / 1_000.0,
         );
         Ok(Self {
-            ledc,
+            pwm,
             player: Player::new(),
         })
     }
@@ -186,7 +300,7 @@ impl<'d> PiezoBuzzer<'d> {
         let result = match out {
             Output::Silence => self.set_duty(0),
             Output::Tone { freq_hz } => {
-                let half = self.ledc.get_max_duty() / 2;
+                let half = PiezoPwm::MAX_DUTY / 2;
                 self.set_duty(0)
                     .and_then(|()| self.retune(freq_hz))
                     .and_then(|()| self.set_duty(half))
@@ -203,29 +317,16 @@ impl<'d> PiezoBuzzer<'d> {
     }
 
     fn set_duty(&mut self, duty: u32) -> Result<(), EspError> {
-        self.ledc.set_duty(duty)
+        self.pwm.set_duty(duty)
     }
 
     /// Retune the channel's LEDC timer to `freq_hz`.
     ///
-    /// `LedcDriver` deliberately does not keep its `LedcTimerDriver` alive
-    /// (esp-idf-hal takes it by `Borrow` and copies the timer number plus
-    /// max duty), so the HAL offers no `set_frequency` on the driver. This is
-    /// the same `ledc_set_freq` call `LedcTimerDriver::set_frequency` makes,
-    /// on the timer the channel is already bound to.
+    /// A retune always passes through 0 % duty first (see [`Self::apply`]);
+    /// the timer stays at [`Self::RESOLUTION`] bits, whose period range admits
+    /// every frequency the notification policy uses.
     fn retune(&mut self, freq_hz: u32) -> Result<(), EspError> {
-        // SAFETY: plain IDF driver call, not memory-unsafe; correct because
-        // (a) `self.ledc.timer()` is the timer this channel was configured
-        // against in `new`, (b) that timer is at `RESOLUTION` bits, which
-        // admits every frequency the policy uses, and (c) only the UI task
-        // thread (which owns this value) ever calls it.
-        unsafe {
-            EspError::convert(esp_idf_hal::sys::ledc_set_freq(
-                LowSpeed::SPEED_MODE,
-                self.ledc.timer(),
-                freq_hz,
-            ))
-        }
+        self.pwm.set_frequency(freq_hz)
     }
 }
 
