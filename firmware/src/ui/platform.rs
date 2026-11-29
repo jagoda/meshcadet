@@ -44,7 +44,10 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{PhysicalPosition, PhysicalSize};
 
-use crate::ui::display::{TDeckDisplay, DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use firmware_core::ui::repaint::FullRepaintLatch;
+
+use crate::board_pins::TOUCH_TRANSFORM_STAGE;
+use crate::ui::display::{BoardDisplay, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
 // Build-time generated combined bitmap font: ASCII + UI symbols + 40 curated emoji.
 // `gen_emoji_font.c` (compiled in build.rs) rasterises DejaVu Sans (Latin) and
@@ -109,7 +112,10 @@ impl TDeckPlatform {
         // size, eliminating size-snapping. See the `emoji_font` module comment.
         window.renderer().register_bitmap_font(emoji_font::emoji_bitmap_font());
 
-        Rc::new(TDeckWindowAdapter { window })
+        Rc::new(TDeckWindowAdapter {
+            window,
+            full_repaint: FullRepaintLatch::new(),
+        })
     }
 }
 
@@ -135,6 +141,9 @@ impl Platform for TDeckPlatform {
 /// GT911 touch event).
 pub struct TDeckWindowAdapter {
     window: Rc<MinimalSoftwareWindow>,
+    /// One-shot "the panel's contents are not trustworthy" flag — see
+    /// [`Self::request_full_repaint`].
+    full_repaint: FullRepaintLatch,
 }
 
 impl TDeckWindowAdapter {
@@ -181,7 +190,7 @@ impl TDeckWindowAdapter {
     /// degrade-not-panic shape every other hardware/resource path in this
     /// module already follows (display/touch/keyboard probe failures all
     /// log-and-continue rather than panic).
-    pub fn render_if_needed(&self, display: &mut TDeckDisplay<'_>) -> anyhow::Result<()> {
+    pub fn render_if_needed(&self, display: &mut BoardDisplay<'_>) -> anyhow::Result<()> {
         if i_slint_core::window::WindowInner::from_pub(self.window.window())
             .try_component()
             .is_none()
@@ -193,6 +202,26 @@ impl TDeckWindowAdapter {
             return Ok(());
         }
         self.window.draw_if_needed(|renderer| {
+            // Wake contract: `sleep_screen` black-filled the Heltec's GRAM
+            // (product requirement: the blink must pulse black), so Slint's
+            // ReusedBuffer dirty-region cache describes a panel that no
+            // longer holds those pixels. `request_redraw()` alone only sets
+            // the needs-redraw flag — it does not invalidate that cache, so
+            // it would repaint just the last dirty rows over a black panel.
+            //
+            // Clearing the partial-render cache immediately before this one
+            // render makes `apply_dirty_region` treat every item as new, so
+            // this frame is a TRUE full repaint. Restoring `ReusedBuffer`
+            // before `render_by_line` (rather than after) is what keeps the
+            // cost to exactly one frame: the render repopulates the cache,
+            // and the next frame is incremental again. The
+            // `ui_sim/tests/full_repaint_latch.rs` host test pins that
+            // sequence against a real `MinimalSoftwareWindow`: 240 lines on
+            // the armed frame, 0 on an unchanged follow-up.
+            if self.full_repaint.take() {
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+                renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            }
             renderer.render_by_line(TDeckLineRenderer { display });
         });
         Ok(())
@@ -207,6 +236,34 @@ impl TDeckWindowAdapter {
     /// pixels on the display.
     pub fn request_redraw(&self) {
         self.window.request_redraw();
+    }
+
+    /// Request a genuine FULL-FRAME repaint on the next `render_if_needed`.
+    ///
+    /// Unlike [`Self::request_redraw`], this invalidates the software
+    /// renderer's partial-render cache for exactly one frame — required
+    /// after screen sleep because the Heltec's sleep path deliberately
+    /// black-fills GRAM and Slint's dirty-region cache still describes the
+    /// pre-sleep frame. See [`FullRepaintLatch`] and the render callback
+    /// above. Arming is one-shot: a render consumes it, and repeated arms
+    /// before that render still produce one full frame.
+    pub fn request_full_repaint(&self) {
+        self.full_repaint.arm();
+        self.window.request_redraw();
+    }
+
+    /// Resize the Slint logical window to the incoming frame.
+    ///
+    /// ADR-0018 D5 step 3: after a rotation the window's size must be set to
+    /// the incoming frame's logical size. `MinimalSoftwareWindow::set_size`
+    /// dispatches a `Resized` event, which updates the root `WindowItem`'s
+    /// geometry and re-lays out the live screen; the next `render_if_needed`
+    /// then paints the full cold frame. Calling it with the current size is a
+    /// no-op in practice, so callers rely on
+    /// `UiRuntime::apply_orientation`'s early return rather than a check here.
+    pub fn set_logical_size(&self, width: u32, height: u32) {
+        self.window
+            .set_size(PhysicalSize::new(width, height));
     }
 
     /// `true` if Slint still has at least one animation in flight as of the
@@ -226,42 +283,60 @@ impl TDeckWindowAdapter {
         self.window.has_active_animations()
     }
 
-    /// Dispatch a touch event from the GT911 driver into the Slint window.
+    /// Dispatch a touch event from the board's touch driver into the Slint
+    /// window.
     ///
-    /// Applies the Deg90-CCW rotation transform so GT911 native portrait
-    /// coordinates map to Slint logical landscape coordinates:
+    /// The raw→logical mapping is applied by **exactly one** stage. Which one
+    /// is a board fact — [`crate::board_pins::TOUCH_TRANSFORM_STAGE`], derived
+    /// from `BOARD` and implemented (host-tested) by
+    /// [`firmware_core::ui::chsc6x::TouchTransformStage::to_logical`]:
     ///
-    /// ```text
-    /// GT911 native (portrait 240×320)  →  Slint logical (landscape 320×240)
-    ///   lx = raw_y                                   [portrait Y → landscape X]
-    ///   ly = (GT911_NATIVE_WIDTH − 1) − raw_x        [portrait X → landscape Y, reversed]
-    /// ```
+    /// - [`firmware_core::ui::chsc6x::TouchTransformStage::Platform`] (T-Deck
+    ///   Plus, GT911 — unchanged since the first UI commit): the GT911 reports
+    ///   native portrait coordinates, so this function applies the Deg90-CCW
+    ///   rotation and the Slint logical landscape coordinates come out as
+    ///
+    ///   ```text
+    ///   GT911 native (portrait 240×320)  →  Slint logical (landscape 320×240)
+    ///     lx = raw_y                                   [portrait Y → landscape X]
+    ///     ly = (240 − 1) − raw_x                       [portrait X → landscape Y, reversed]
+    ///   ```
+    ///
+    ///   Corner expectations (tap and verify with --features diagnostics):
+    ///     Landscape top-left    (lx=  0, ly=  0): GT911 raw ≈ (239,   0)
+    ///     Landscape top-right   (lx=319, ly=  0): GT911 raw ≈ (239, 319)
+    ///     Landscape bottom-left (lx=  0, ly=239): GT911 raw ≈ (  0,   0)
+    ///     Landscape bottom-right(lx=319, ly=239): GT911 raw ≈ (  0, 319)
+    ///
+    /// - [`firmware_core::ui::chsc6x::TouchTransformStage::Driver`] (Heltec V4
+    ///   TFT kit, CHSC6x): the driver already applied the board's
+    ///   `Chsc6xTransform`, so the point arrives in logical screen space and is
+    ///   only clamped to the ACTIVE logical frame here. The driver's rotation
+    ///   follows the display's frame through
+    ///   [`crate::ui::touch::Chsc6xTouchDriver::set_ui_orientation`]; in
+    ///   landscape that is `Deg270` and in portrait `Deg0`, both measured by
+    ///   the four-corner tap test (see
+    ///   `firmware_core::ui::chsc6x::ui_rotation_for`).
     ///
     /// Returns the logical `(x, y)` that was dispatched (useful for diagnostics).
     pub fn dispatch_touch(&self, ev: TouchEvent) -> (i32, i32) {
-        // ── Coordinate transform: GT911 portrait → Slint landscape ───────────
+        // BUG CLASS: applying the board transform in two places yields a net
+        // rotation; one stage only. Composing the driver stage and this stage
+        // (with `Deg270`) maps a raw (px, py) to (239 − px, 239 − py), which is
+        // also why taps landed 90° clockwise of the visual target on the Heltec
+        // while the T-Deck was correct. `TOUCH_TRANSFORM_STAGE` says which
+        // stage of THIS board owns the mapping — never both, and never a
+        // silent default guessed here.
         //
-        // The ST7789V2 is configured `Rotation::Deg90` (mipidsi), yielding a
-        // 320 × 240 landscape logical surface from the native 240 × 320 portrait
-        // panel.  The GT911 reports touches in the native portrait space:
-        //   raw_x ∈ [0..239]  (portrait left→right)
-        //   raw_y ∈ [0..319]  (portrait top→bottom)
-        //
-        // For a 90° CCW rotation the transform is:
-        //   lx = raw_y                                [portrait-Y → landscape-X]
-        //   ly = (GT911_NATIVE_WIDTH − 1) − raw_x    [invert portrait-X → landscape-Y]
-        //
-        // Corner expectations (tap and verify with --features diagnostics):
-        //   Landscape top-left    (lx=  0, ly=  0): GT911 raw ≈ (239,   0)
-        //   Landscape top-right   (lx=319, ly=  0): GT911 raw ≈ (239, 319)
-        //   Landscape bottom-left (lx=  0, ly=239): GT911 raw ≈ (  0,   0)
-        //   Landscape bottom-right(lx=319, ly=239): GT911 raw ≈ (  0, 319)
-        //
-        // GT911 X-axis range in native portrait mode (panel width in portrait).
-        const GT911_NATIVE_WIDTH: u16 = 240;
-
-        let lx = ev.point.y as i32;
-        let ly = (GT911_NATIVE_WIDTH - 1).saturating_sub(ev.point.x) as i32;
+        // The ST7789 logical frame follows the active orientation: landscape
+        // 320 x 240 (T-Deck always; Heltec except Compose) or portrait
+        // 240 x 320 (Heltec default). Read it from the window rather than a
+        // compile-time constant so the clamp follows `set_logical_size`.
+        let logical = self.window.size();
+        let (lx, ly) = TOUCH_TRANSFORM_STAGE.to_logical(
+            (ev.point.x, ev.point.y),
+            (logical.width as u16, logical.height as u16),
+        );
 
         let pos = PhysicalPosition::new(lx, ly);
         let slint_ev = match ev.kind {
@@ -299,7 +374,7 @@ impl TDeckWindowAdapter {
 
 /// Adapter that feeds Slint's `render_by_line` output into the T-Deck display.
 struct TDeckLineRenderer<'a, 'd> {
-    display: &'a mut TDeckDisplay<'d>,
+    display: &'a mut BoardDisplay<'d>,
 }
 
 impl<'a, 'd> LineBufferProvider for TDeckLineRenderer<'a, 'd> {
@@ -343,9 +418,10 @@ impl<'a, 'd> LineBufferProvider for TDeckLineRenderer<'a, 'd> {
         // iteration's CAD attempt / RX poll runs.
         //
         // FIX: `TDeckDisplay::flush_line_range` now takes a plain iterator
-        // (see its doc) instead of a slice — `mipidsi::fill_contiguous`
-        // streams pixels directly into `set_pixels` and never needed a
-        // materialized buffer in the first place. Passing `.map(..)` straight
+        // (see its doc) instead of a slice — the mipidsi pixel stream
+        // (`fill_contiguous` when this fix landed, `Display::set_pixels`
+        // directly since ADR-0018 D5) never needed a materialized buffer in
+        // the first place. Passing `.map(..)` straight
         // through drops the heap Vec entirely (no replacement stack buffer
         // either — nothing needs to hold the converted pixels at all, they
         // stream straight from this lazy iterator into the SPI write), with

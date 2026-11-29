@@ -124,12 +124,26 @@
 //! `contact_list.rs`'s header uses, so the backdrop shows behind AND below
 //! that button too, not just in the message list above it. The header and
 //! message bubbles keep their existing opaque fills, unchanged.
+//!
+//! # Shared `MessageBubble` component
+//!
+//! The bubble markup used to be declared inline in this file's `slint!{}`
+//! block. It now lives in `ui/message_bubble.slint` as an exported component,
+//! because a second (PORTRAIT) device frame is being added and the two frames
+//! are TRANSPOSES rather than scales — see that file's module doc for the full
+//! argument. This screen still owns the composition (header, `flick` list,
+//! bottom bar); it only instantiates `MessageBubble`. Every dimension, gutter
+//! and type size the component needs defaults to the value hard-coded here
+//! before the extraction, so this screen renders byte-identically: the
+//! `ui_sim` golden-framebuffer gate passed with NO golden update, and
+//! `xtask`'s `verify-screen-markup-drift` guard still binds
+//! `ui_sim/src/message_view_promo.rs`'s markup to this file's.
 
 slint::slint! {
     import { Theme } from "../theme.slint";
-    import { CometOnNotify, RocketOnSend, SpaceBackdrop } from "../motifs.slint";
-    import { SignalMeter } from "../signal_meter.slint";
-    import { BatteryIndicator } from "../battery_indicator.slint";
+    import { StatusBar } from "../status_bar.slint";
+    import { MessageBubble } from "../message_bubble.slint";
+    import { RocketOnSend, SpaceBackdrop } from "../motifs.slint";
 
     struct MessageEntry {
         text:           string,
@@ -144,254 +158,18 @@ slint::slint! {
         mention_tier:   int,
     }
 
-    component MessageBubble {
-        in property <string>  text;
-        // Sender name for a *received channel* message, sans the trailing
-        // `": "` delimiter (Rust-side `build_message_items` parses it off
-        // MeshCore's inline `"<name>: <msg>"` wire text — see that fn's
-        // doc). Empty for DMs, sent messages, and channel messages with no
-        // parseable prefix; emptiness is the signal this component uses to
-        // fall back to plain single-run rendering, so the bold treatment
-        // below is scoped to received channel messages only.
-        in property <string>  from_name;
-        in property <string>  time_str;
-        in property <bool>    is_ours;
-        // Tri-state delivery status — see `MessageEntry.delivery_state`'s
-        // doc for the 0/1/2 numbering. Only meaningful when `is_ours` (the
-        // ack glyph itself is gated on `is_ours` below).
-        in property <int>     delivery_state;
-        // Highest `protocol::mention::MentionTier` found in `text` (Rust-side
-        // `build_message_items`/`render_mentions`): 0 = no mention, 1 = an
-        // other-node `@name` mention, 2 = a mention of THIS node's own name.
-        // `text` itself already has `@[name]` wire brackets flattened to a
-        // plain `@name` display string — this property exists purely to
-        // drive the bubble tint below, self-mention more prominently than an
-        // other-node mention (bubble-tier tint is the documented fallback
-        // for Slint 1.16's lack of inline rich-text runs).
-        in property <int>     mention_tier;
-
-        height: content.preferred-height;
-
-        content := HorizontalLayout {
-            alignment: is_ours ? end : start;
-            padding-left:  is_ours ? 48px : 8px;
-            padding-right: is_ours ? 8px  : 48px;
-
-            VerticalLayout {
-                spacing: 2px;
-
-                // Bubble + ack sit side by side in this row (not stacked),
-                // so the ack glyph renders beside the message but as a
-                // *sibling* of the colored Rectangle — outside its bounds —
-                // instead of inside its padding box.
-                //
-                // `alignment: center` is what keeps short/single-glyph
-                // messages from skewing left: with the default (Stretch)
-                // box alignment, a row whose children all have a
-                // stretch factor of 0 still gets force-grown to fill any
-                // slack space (Slint's box-layout solver treats an
-                // all-zero-stretch set as equal-weighted rather than
-                // fixed-size — see i-slint-core's `adjust_items`
-                // fallback), so a single character was being stretched
-                // into a wide box and rendered flush left inside it.
-                // Centering the row keeps the bubble (and the ack glyph
-                // beside it) at natural size, centered as a group, whenever
-                // there's slack to redistribute. Long/wrapped messages that
-                // already consume all available width have no slack, so
-                // they're unaffected. This centering lived one level deeper
-                // (on the row *inside* the Rectangle) before the ack moved
-                // out; it's needed here now because this row — not the
-                // Rectangle's inner row — is the one that inherits the
-                // slack from VerticalLayout.
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 6px;
-
-                    Rectangle {
-                        // Mention tint (see `mention_tier`'s doc): tier 2
-                        // (self-mention) fills the bubble with a stronger,
-                        // brighter accent than the base bubble color and
-                        // draws a matching 2px border — the "more prominent"
-                        // half of the two-tier requirement. Tier 1
-                        // (other-node mention) keeps the normal fill and
-                        // adds a subtle 1px accent border only. Tier 0 is
-                        // pixel-identical to pre-mention rendering (no
-                        // border, unchanged fill) — the "existing render
-                        // unchanged" acceptance criterion.
-                        //
-                        // `#0d3a52` (the tier-2 fill) is the one literal this
-                        // theming pass leaves un-tokenized: the frozen
-                        // `Theme` palette (`ui/theme.slint`) was named off
-                        // the app's pre-mention color inventory and has no
-                        // slot for this newer, mention-specific accent — it
-                        // isn't a near-duplicate of any of the twelve tokens
-                        // (unlike `#1a4a6b` just below, which the theme
-                        // pass's own fold table names as a `select` duplicate).
-                        // Inventing a same-value token for a single call site
-                        // would misrepresent the contract as covering this
-                        // color when it doesn't; kept literal and named here
-                        // instead, flagged as a contract-amendment candidate
-                        // for a later acceptance sweep.
-                        //
-                        // The `is_ours` base fill (mention_tier != 2) is
-                        // `Theme.nebula-violet` — that token's own
-                        // `theme.slint` doc comment names this exact role
-                        // ("own-message bubble tint"), replacing the prior
-                        // `Theme.select` fill. Received messages keep
-                        // `Theme.surface-raised`, unchanged.
-                        background: mention_tier == 2
-                            ? #0d3a52
-                            : (is_ours ? Theme.nebula-violet : Theme.surface-raised);
-                        border-radius: 10px;
-                        border-width: mention_tier == 0 ? 0px : (mention_tier == 2 ? 2px : 1px);
-                        border-color: Theme.brand-signal;
-
-                        // Padding properties only take effect on layout
-                        // elements (HorizontalLayout/VerticalLayout/
-                        // GridLayout) — Slint silently ignores them
-                        // (compiler emits a warning, not an error) when set
-                        // directly on a Rectangle, which is why the prior
-                        // 16px -> 20px bump never showed up on-device: it
-                        // was set on this Rectangle, not on a layout. Moving
-                        // it onto the inner HorizontalLayout (which bounds
-                        // the Text) is what actually constrains/insets the
-                        // text width.
-                        HorizontalLayout {
-                            padding-left: 20px;
-                            padding-right: 20px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-
-                            // Received channel messages carry a parsed
-                            // `from_name` (see `MessageEntry`'s doc above);
-                            // render the "<name>:" prefix bold and keep the
-                            // body at normal weight, side by side so the
-                            // name reads inline with the start of the
-                            // message. Everything else (DMs, sent messages,
-                            // channel messages with no parseable prefix)
-                            // falls back to the single plain-weight Text this
-                            // replaced — `from_name` is empty in all of
-                            // those cases.
-                            if from_name == "" : Text {
-                                text: text;
-                                font-size: Theme.size-body;
-                                color: Theme.text-primary;
-                                wrap: word-wrap;
-                            }
-                            if from_name != "" : HorizontalLayout {
-                                spacing: 4px;
-
-                                Text {
-                                    text: from_name + ":";
-                                    font-size: Theme.size-body;
-                                    font-weight: 700;
-                                    color: Theme.text-primary;
-                                }
-
-                                Text {
-                                    text: text;
-                                    font-size: Theme.size-body;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                    }
-
-                    // Ack checkmark sits to the right of the bubble, as a
-                    // sibling of the Rectangle — outside the colored box —
-                    // in the same row as the bubble, so it adds no extra
-                    // height and stays beside (not below) the message. The
-                    // glyph is always a single check — color is the sole
-                    // delivery signal: grey (pending) -> accent-blue (acked)
-                    // -> `Theme.alert` red (undelivered — no ACK before its
-                    // deadline, or its frame was evicted from the TX queue
-                    // before ever reaching the wire), the SAME red the
-                    // low-battery indicator uses (`battery_indicator.slint`'s
-                    // `level == 2 ? Theme.alert` arm) — no separate glyph for
-                    // any of the three states, no in-flight-attempt
-                    // indicator; color alone carries the state.
-                    if is_ours : Text {
-                        text: "✓";
-                        font-size: Theme.size-caption;
-                        color: delivery_state == 1 ? Theme.brand-signal : (
-                            delivery_state == 2 ? Theme.alert : Theme.text-secondary
-                        );
-                        // Smooth color transition when a live inbound ACK or
-                        // an undelivered timeout/eviction flips this state
-                        // (see `notification.rs`), instead of an instant
-                        // color snap — the theme's "animate an existing
-                        // state-driven binding" language (`compose.rs`'s
-                        // send-button precedent), not a screen-entry
-                        // animation.
-                        animate color { duration: 150ms; easing: ease-out; }
-                    }
-                }
-
-                // Timestamp caption lives OUTSIDE the bubble's padding box —
-                // it doesn't inflate the colored Rectangle's height. It sits
-                // tight below the bubble+ack row (2px spacing above,
-                // matching the layout's own spacing). The ack indicator
-                // doesn't live here (see above); this row is just the time.
-                Text {
-                    text: time_str;
-                    font-size: Theme.size-caption;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: right;
-                }
-            }
-        }
-    }
-
-    // Header icon button — forwarded `clicked` on a TouchArea that fills its
-    // parent (mirrors the proven ContactRow pattern).  Replaces the inline raw
-    // header TouchArea whose click did not complete on hardware.
-    //
-    // # Edge alignment (header-icon-edge-alignment mission)
-    //
-    // `root`'s own width is the full leading balance slab (64px here) — that
-    // width has to stay put so the centered title's balance math holds (see
-    // this screen's header `HorizontalLayout` below). The GLYPH, though,
-    // renders flush against the slab's own left edge (`horizontal-alignment:
-    // left`, moved off the prior `center`) so it sits at the header's true
-    // outer edge once `padding-left` is applied, not ~32px in from it. The
-    // hover highlight is deliberately NOT the same width as the touch
-    // target: a `parent.width`-wide highlight would visibly extend well past
-    // the now-flush-left glyph into dead space, so the highlight Rectangle
-    // is sized to hug the glyph (`icon_size` plus a small breathing margin)
-    // while `touch` still spans the FULL slab beneath it, unchanged — same
-    // physical tap target as before, just a tighter visible highlight.
-    component HeaderIconButton {
-        in property <string> icon;
-        in property <color>  icon_color: Theme.text-secondary;
-        in property <length> icon_size: Theme.size-title;
-        callback clicked;
-
-        Rectangle {
-            x: 0px;
-            width: min(parent.width, icon_size + 12px);
-            height: parent.height;
-            background: touch.has-hover ? Theme.surface-raised : transparent;
-            animate background { duration: 120ms; easing: ease-out; }
-            Text {
-                text: icon;
-                font-size: icon_size;
-                color: icon_color;
-                horizontal-alignment: left;
-                vertical-alignment: center;
-            }
-        }
-        touch := TouchArea {
-            width: parent.width;
-            height: parent.height;
-            clicked => { root.clicked(); }
-        }
-    }
+    // A single message row (bubble + ack + timestamp) is `MessageBubble`
+    // from `ui/message_bubble.slint` — extracted so a portrait frame can
+    // compose the SAME bubble with different gutters/type sizes instead of
+    // forking this markup. Every dimension it needs defaults to the value
+    // that used to be hard-coded here, so this screen still renders
+    // byte-identically (proven by the `ui_sim` golden-framebuffer gate with
+    // no golden update).
 
     export component MessageViewScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // ── One-shot screen-entry animation ──
@@ -500,99 +278,37 @@ slint::slint! {
             opacity: content_opacity;
 
             // ── Header bar ──────────────────────────────────────────────────
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-
-                HorizontalLayout {
-                    // Equalized 4px/8px -> 6px/6px (header-icon-edge-
-                    // alignment mission): a shared single-digit inset used
-                    // as the edge-alignment convention on every in-scope
-                    // header (see the leading/trailing pinning below), which
-                    // as a side effect also exact-balances the centered
-                    // title — the old 4/8 asymmetry left it ~4px off true
-                    // center (68px reserved left vs 72px reserved right).
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-
-                    // Back button
-                    HeaderIconButton {
-                        // 64px (was 44px) — widened in lockstep with the
-                        // balancing spacer below so the centered title stays
-                        // centered; see that spacer's own comment for why the
-                        // width grew.
-                        width: 64px;
-                        icon: "‹";
-                        icon_size: Theme.size-display;
-                        icon_color: Theme.brand-signal;
-                        clicked => { root.back_pressed(); }
-                    }
-
-                    Text {
-                        text: contact_name;
-                        font-size: Theme.size-body-lg;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        horizontal-stretch: 1.0;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    // Balance the back button's width so the title stays
-                    // centered on the full header. Without this,
-                    // the title only centers in the space beside the back
-                    // button, landing right of true screen center — the
-                    // same fix `gps_status.rs`'s header already carries.
-                    //
-                    // The `SignalMeter` (ADR-0010) nests INSIDE this spacer
-                    // (same "don't touch the spacer's own reserved width"
-                    // reasoning as `gps_status.rs`'s identical placement).
-                    //
-                    // # Edge alignment (header-icon-edge-alignment mission)
-                    //
-                    // The pair now pins to the spacer's RIGHT edge instead of
-                    // its left — `BatteryIndicator` flush at `x: width -
-                    // self.width` (so its own right edge sits exactly at the
-                    // spacer's, and thus the header's, right edge once
-                    // `padding-right: 6px` is applied above), `SignalMeter`
-                    // immediately to its left with the same 2px gap the pair
-                    // has always used. This was previously left-pinned to
-                    // stay clear of the static `Comet` motif that used to
-                    // occupy this spacer's top-right corner; that motif was
-                    // dropped 2026-08-17 (see this file's module doc), which
-                    // is what freed this edge for the pair to move to. The
-                    // spacer stays 64px wide (unchanged, still balances the
-                    // back button's width for title centering) — only the
-                    // pair's position within it moved.
-                    Rectangle {
-                        width: 64px; height: 36px;
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
-                            x: parent.width - self.width; // flush to the spacer's (and header's) right edge
-                            y: (parent.height - self.height) / 2;
-                        }
-                        SignalMeter {
-                            signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width - 14px - 2px; // battery's width + 2px gap, left of it
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
-
-                // Comet-on-notify sweep — same shared asset, animated,
-                // sweeping the header's bottom 14px band exactly like
-                // `contact_list.rs`'s header comet. See `notify_trigger`'s
-                // doc above for the firing rule.
-                CometOnNotify {
-                    x: 0px;
-                    y: parent.height - 14px;
-                    play: root.notify_trigger;
-                }
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment/balancing-spacer
+            // rationale that used to live in comments here (and the
+            // `HeaderIconButton` component it fed) now lives in that
+            // component's module doc.
+            //
+            // This screen's own choices: a 64px leading slab (widened in
+            // lockstep with the 64px trailing balance spacer so the centred
+            // title stays centred — every other band here is 44px), a
+            // hover highlight that hugs the glyph rather than the whole
+            // slab, and the notify comet. The
+            // `SignalMeter`/`BatteryIndicator` pair lives inside the
+            // trailing spacer's 64px column, pinned to its right edge,
+            // which is where it already was.
+            StatusBar {
+                title: contact_name;
+                back-width: 64px;
+                trailing-width: 64px;
+                // `message_view`'s chevron sits in a glyph-hugging box
+                // (`HeaderIconButton`'s old `min(parent.width, icon_size +
+                // 12px)`), not the full 64px slab — see that property's doc.
+                back-highlight-width: 34px;
+                back-highlight-fill: Theme.surface-raised;
+                show-comet: true;
+                comet-play: root.notify_trigger;
+                signal-level: root.signal_level;
+                battery-level: root.battery_level;
+                back_pressed => { root.back_pressed(); }
             }
 
             // ── Message list ──────────────────────────────────────────────────

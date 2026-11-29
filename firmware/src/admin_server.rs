@@ -38,7 +38,7 @@
 //! | `FRAME_QUERY_REGION`    | host→device | reply `RSP_REGION` with the region name read fresh from the dedicated `mc_region` store (`name_len == 0` ⇒ no region configured), or `RSP_ERROR(REGION_INVALID)` if the stored name cannot be keyed |
 //! | `FRAME_SET_REGION`      | host→device | set/clear the MeshCore region name in the dedicated `mc_region` store (immediate persist, `name_len == 0` clears), reply `RSP_OK` / `RSP_ERROR` — takes effect on air at the NEXT BOOT (the emission scope is a boot-time snapshot) |
 //! | `FRAME_SET_LOCK_PIN`    | host→device | set/reset the screen-lock PIN (distinct from the admin PIN above), persist to the dedicated `mc_lock` NVS store, forward `UiEvent::LockPinChanged` to the UI thread so it takes effect live rather than only at next boot, reply `RSP_OK` / `RSP_ERROR` |
-//! | `FRAME_SET_LOCK_CONFIG` | host→device | forward the new enable-flags/timeout to the UI thread as `UiEvent::LockConfigChanged` over the cloned `evt_tx` — **not** persisted by this thread (the `mc_rts` single-writer invariant, see this file's own module doc below); `RSP_OK` means "accepted and forwarded," not "persisted" |
+//! | `FRAME_SET_LOCK_CONFIG` | host→device | forward the new enable-flags/timeout to the UI thread as `UiEvent::LockConfigChanged` over the cloned `evt_tx` — **not** persisted by this thread (the `mc_rts` single-writer invariant, see this file's own module doc below); `RSP_OK` means "accepted and forwarded," not "persisted". An ENABLE bit is refused with `RSP_ERROR(LOCK_PIN_REQUIRED)` when no screen-lock PIN is stored — the lockout fence; `--disable` (no enable bit) is always forwarded, including from the inconsistent state |
 //!
 //! `QUERY_STATUS` is the host CLI's connect-and-verify command (`meshcadet
 //! status` / `identity`).  The unprovisioned [`provisioning_server`] answers it
@@ -108,7 +108,7 @@ use protocol::provisioning::{
     FRAME_RSP_CONTACTS_DONE, FRAME_RSP_ERROR, FRAME_RSP_HISTORY_DONE, FRAME_RSP_HISTORY_ENTRY,
     FRAME_RSP_IDENTITY, FRAME_RSP_LOCK, FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_STATUS,
     FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS,
-    FRAME_SET_PIN, FRAME_SET_REGION, FRAME_OVERHEAD, LOCK_PIN_LEN, MAX_NAME_LEN,
+    FRAME_SET_PIN, FRAME_SET_REGION, FRAME_OVERHEAD, LOCK_PIN_LEN, LOCK_SCREEN_ENABLE, MAX_NAME_LEN,
     MAX_REGION_NAME_LEN, PROV_MAGIC, ProvError, RspLockPayload, RspStatusPayload,
     decode_add_channel, decode_add_contact, decode_del_channel, decode_del_contact, decode_frame,
     decode_set_device_name, decode_set_lock_config, decode_set_lock_pin, decode_set_notif_defaults,
@@ -175,6 +175,14 @@ mod err {
     /// than silently degraded to unscoped emission. Same code as
     /// `provisioning_server`'s, so the host sees one error either way.
     pub const REGION_INVALID: u8    = 0x08;
+    /// `FRAME_SET_LOCK_CONFIG` asked to set the screen-lock ENABLE bit, but no
+    /// screen-lock PIN is stored (`mc_lock`'s length is 0). The lock screen
+    /// verifies against that PIN and the admin PIN deliberately does not
+    /// unlock it, so this combination would boot to an unsatisfiable lock
+    /// screen — the field lockout this fence exists to make unreachable from
+    /// the host/provisioner path too. `--disable`/`lock_flags = 0` is never
+    /// refused; it is the recovery direction.
+    pub const LOCK_PIN_REQUIRED: u8 = 0x09;
 }
 
 /// Entry point for the admin server thread.
@@ -1095,9 +1103,37 @@ fn handle_frame(
         // UI thread is gone) is surfaced as `RSP_ERROR(FORWARD_ERROR)` rather
         // than swallowed — a dropped forward must never look like an
         // accepted change to the host.
+        //
+        // LOCKOUT FENCE (layer 3): an ENABLE bit is refused here, BEFORE the
+        // forward, when `mc_lock` holds no screen-lock PIN. The lock screen
+        // verifies against that PIN and the admin PIN deliberately does not
+        // unlock it, so `lock-config --enable` with no PIN would produce a
+        // device whose lock screen nothing can satisfy — the field incident
+        // this fix exists for. A lockout must not be reachable from a script
+        // either, so the refusal is a real `RSP_ERROR(LOCK_PIN_REQUIRED)` the
+        // host CLI prints (`device returned error 9: ...`), never a silent
+        // no-op. `--disable` sends `lock_flags = 0`, which has no enable bit,
+        // so the recovery path is untouched — including on a device already
+        // in the inconsistent state.
         FRAME_SET_LOCK_CONFIG => {
             match decode_set_lock_config(payload) {
                 Ok(cfg) => {
+                    if cfg.lock_flags & LOCK_SCREEN_ENABLE != 0 {
+                        let (_lock_pin, lock_pin_len) =
+                            crate::lock_store::load(nvs_partition.clone());
+                        if lock_pin_len == 0 {
+                            log::warn!(
+                                "admin_server: SET_LOCK_CONFIG — REFUSING to enable the screen \
+                                 lock: no lock PIN is stored (lock_pin_len=0). The lock screen \
+                                 cannot be satisfied without one; run `set-lock-pin` first."
+                            );
+                            return send_error(
+                                out,
+                                err::LOCK_PIN_REQUIRED,
+                                b"screen-lock PIN not set; run set-lock-pin first",
+                            );
+                        }
+                    }
                     let sent = send_or_count(
                         evt_tx,
                         UiEvent::LockConfigChanged {

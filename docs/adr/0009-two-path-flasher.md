@@ -58,6 +58,15 @@ two cases applies. This is the load-bearing enforcement point ADR-0008
 D2/Consequences calls out: "the site-flasher child... MUST NOT offer Upgrade
 for `upgrade_safe:false`."
 
+Per-board app images extend the same gate rather than duplicating it: the
+top-level `upgrade_safe`/`layout_hash` stay shared (the partition table is
+identical across boards), and `resolveUpdateMetaApp` picks the selected
+board's `{app_asset, app_offset}` out of `builds[]`. A release that has no
+valid app entry for the selected board is refused for that board alone
+(Fresh install only), and legacy `update-meta.json` files without `builds[]`
+resolve only for the T-Deck Plus, whose top-level unsuffixed app asset they
+actually published. `upgrade_safe:false` still disables Upgrade for every board.
+
 Selecting Upgrade for a `upgrade_safe:true` version still shows an honest
 caveat in copy (not just gated by the radio's disabled state): "preserves
 data only if the device already runs a compatible build" — `upgrade_safe`

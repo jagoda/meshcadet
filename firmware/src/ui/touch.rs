@@ -3,11 +3,16 @@
 //!
 //! # Hardware
 //!
-//! The GT911 is a 5-point capacitive touch IC connected via I2C1:
-//! - SDA = GPIO18
-//! - SCL = GPIO8
-//! - INT = GPIO16 (open-drain output from GT911; polled via I2C status register,
-//!   not ISR-driven)
+//! The GT911 is a 5-point capacitive touch IC connected via I2C1. The wiring is
+//! a board fact and lives in `firmware_core::board`'s T-Deck Plus claim table;
+//! `crate::board_pins` binds it. This module receives only the constructed bus
+//! driver, never a pin number (ADR-0016 D3 slice (c)):
+//! - SDA = `Role::TouchSda`
+//! - SCL = `Role::TouchScl`
+//! - INT = `Role::TouchInt` (open-drain output from GT911; polled via I2C status
+//!   register, not ISR-driven). On this board the table records the same pin as
+//!   both `Role::LcdRst` and `Role::TouchInt` — a *known conflict*: LCD reset
+//!   owns it, so the GT911 INT line is not usable here.
 //! - No RST pin is wired to the GT911 on the T-Deck Plus.
 //!
 //! # Address-select
@@ -52,10 +57,17 @@ use std::rc::Rc;
 
 use esp_idf_hal::i2c::I2cDriver;
 
+use firmware_core::ui::orientation::Orientation;
+
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::delay::FreeRtos;
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::gpio::{Output, PinDriver};
+
 /// Shared handle to the single I2C1 bus driver.
 ///
 /// The GT911 touch controller (`0x5D`) and the T-Deck Plus keyboard
-/// co-processor (`0x55`) both live on I2C1 (SDA=GPIO18 / SCL=GPIO8).  Because
+/// co-processor (`0x55`) both live on I2C1 (`Role::TouchSda` / `Role::TouchScl`).  Because
 /// the UI runs as a single cooperative task, the bus is software-serialised:
 /// each driver borrows the `RefCell` for the duration of one transaction and
 /// releases it, so the borrows never overlap.  This `Rc<RefCell<…>>` lets both
@@ -64,15 +76,26 @@ use esp_idf_hal::i2c::I2cDriver;
 pub type I2cBus<'d> = Rc<RefCell<I2cDriver<'d>>>;
 
 /// I2C address of the GT911 when INT is LOW at power-on (T-Deck Plus default).
+///
+/// Driver gating: the GT911 register map below is T-Deck-only. `touch.rs` is genuinely
+/// shared (the `TouchPoint`/`TouchEvent`/`I2cBus` vocabulary every screen and
+/// both drivers use), so the module declaration cannot be gated; the GT911
+/// item set is gated instead, the same way `display.rs`'s `TDeckDisplay` is.
+/// `TouchDriver` and the CHSC6x driver below were already gated per board.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub const GT911_ADDR: u8 = 0x5D;
 /// I2C address of the GT911 when INT is HIGH at power-on (alternate; not T-Deck Plus).
+#[cfg(not(feature = "board-heltec-v4"))]
 const GT911_ADDR_ALT: u8 = 0x14;
 
 /// Status register address (2-byte big-endian register addressing on GT911).
+#[cfg(not(feature = "board-heltec-v4"))]
 const REG_STATUS: u16 = 0x814E;
 /// First touch-point data register.
+#[cfg(not(feature = "board-heltec-v4"))]
 const REG_POINT0: u16 = 0x8150;
 /// Bytes read per touch point from REG_POINT0 (x_lo/x_hi/y_lo/y_hi/size_lo/size_hi; track_id at 0x814F is excluded).
+#[cfg(not(feature = "board-heltec-v4"))]
 const BYTES_PER_POINT: usize = 6;
 
 /// A single touch contact point (first finger only; we are touch-first but
@@ -114,6 +137,7 @@ pub use firmware_core::ui::touch::TouchKind;
 ///
 /// Owns the I2C bus.  Wrap in a `Mutex` if sharing between tasks (not required
 /// for the cooperative single-thread model used here).
+#[cfg(not(feature = "board-heltec-v4"))]
 pub struct TouchDriver<'d> {
     i2c: I2cBus<'d>,
     /// Confirmed I2C address of the GT911 (0x5D or 0x14); resolved at init.
@@ -127,6 +151,7 @@ pub struct TouchDriver<'d> {
     last_update_ms: u64,
 }
 
+#[cfg(not(feature = "board-heltec-v4"))]
 impl<'d> TouchDriver<'d> {
     /// Create a new `TouchDriver` wrapping the given `I2cDriver`.
     ///
@@ -166,6 +191,19 @@ impl<'d> TouchDriver<'d> {
         };
         log::info!("GT911 touch controller found at I2C 0x{:02X}", addr);
         Ok(TouchDriver { i2c, addr, last: None, last_update_ms: 0 })
+    }
+
+    /// The T-Deck has one fixed landscape frame; the GT911's raw→logical
+    /// transform lives at the platform stage (`TouchTransformStage::Platform`)
+    /// and is a compile-time constant there. This method exists only so
+    /// `UiRuntime::apply_orientation` can call the same plumbing on both
+    /// boards; the policy never requests another orientation here.
+    pub fn set_ui_orientation(&mut self, orientation: Orientation) {
+        debug_assert_eq!(
+            orientation,
+            Orientation::Landscape,
+            "T-Deck touch is fixed to the landscape frame"
+        );
     }
 
     /// Write a 2-byte register address (big-endian) then read `n` bytes.
@@ -315,4 +353,249 @@ impl<'d> TouchDriver<'d> {
 // workspace — see `Cargo.toml`'s doc comment — so a `#[cfg(test)]` block
 // written here would type-check but never run). Only `TouchDriver` (real
 // I2C I/O) stays. See `docs/adr/0005-firmware-core-extraction.md`.
+#[cfg(not(feature = "board-heltec-v4"))]
 use firmware_core::ui::touch::silence_implies_release;
+
+// ── CHSC6x driver (Heltec V4 TFT kit) ───────────────────────────────────────
+
+/// Real I2C transport for the CHSC6x touch controller on the Heltec V4 TFT kit.
+///
+/// The wire decode, press/release debounce and raw→UI rotation transform are
+/// `firmware_core::ui::chsc6x` (host-tested); this type owns only the bus, the
+/// address probe and the reset pulse. Polling matches upstream's ~8 ms period
+/// (the UI task's awake tick is 8 ms on this board — see `ui_task::UI_TICK_MS`).
+///
+/// # Rotation follows the active orientation, in both measured frames
+///
+/// The transform starts on the landscape `[IN-TREE]` value
+/// (`CHSC6X_LANDSCAPE_UI_ROTATION = Deg270`) and
+/// [`Self::set_ui_orientation`] switches it with the display's frame. Both
+/// selections are measured by the four-corner tap test on the Heltec V4 R2
+/// TFT kit: landscape `Deg270` as shipped, portrait `Deg0` after the guessed
+/// `Deg180` was measured to be a 180° error (a tap on the visual top-left
+/// activated the diagonally opposite target). See those constants' docs in
+/// `firmware_core::ui::chsc6x`.
+#[cfg(feature = "board-heltec-v4")]
+pub type TouchDriver<'d> = Chsc6xTouchDriver<'d>;
+
+#[cfg(feature = "board-heltec-v4")]
+pub struct Chsc6xTouchDriver<'d> {
+    i2c: I2cBus<'d>,
+    addr: u8,
+    debouncer: firmware_core::ui::chsc6x::Chsc6xDebouncer,
+    transform: firmware_core::ui::chsc6x::Chsc6xTransform,
+    /// Reset (GPIO44) is held HIGH after the init pulse — deasserted.
+    _rst: PinDriver<'static, Output>,
+    /// Bring-up log: print the first decoded frame (all 16 raw bytes) once.
+    logged_first: bool,
+    /// Touch-calibration instrumentation (`diagnostics` only): running
+    /// min/max of every event's raw point since boot.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    diag_range: firmware_core::ui::chsc6x::Chsc6xRawRange,
+    /// `now_ms` of the press currently being held, for the long-press
+    /// summary. Cleared on release.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    diag_press_start_ms: Option<u64>,
+    /// The summary is printed at most once per press.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    diag_summary_logged: bool,
+}
+
+#[cfg(feature = "board-heltec-v4")]
+impl<'d> Chsc6xTouchDriver<'d> {
+    /// Probe `0x2E`/`0x15`/`0x14`, pulse the kit's reset line, and construct
+    /// the driver.
+    pub fn new(i2c: I2cBus<'d>) -> anyhow::Result<Self> {
+        use firmware_core::ui::chsc6x::{CHSC6X_PROBE_ADDRS, CHSC6X_READ_LEN, CHSC6X_REG_STATUS};
+
+        // Reset pulse: GPIO44 LOW → HIGH, with the controller's documented
+        // settle windows. The kit wires reset to this pin; it is not a strap.
+        let mut rst = crate::board_pins::output(firmware_core::board::Role::TouchRst)?;
+        rst.set_low()?;
+        FreeRtos::delay_ms(10);
+        rst.set_high()?;
+        FreeRtos::delay_ms(50);
+
+        let mut addr = None;
+        for candidate in CHSC6X_PROBE_ADDRS {
+            let mut probe = [0u8; CHSC6X_READ_LEN];
+            let ok = {
+                let mut bus = i2c.borrow_mut();
+                bus.write(candidate, &[CHSC6X_REG_STATUS], 50).is_ok()
+                    && bus.read(candidate, &mut probe, 50).is_ok()
+            };
+            if ok {
+                addr = Some(candidate);
+                break;
+            }
+        }
+        let Some(addr) = addr else {
+            anyhow::bail!(
+                "CHSC6x not found at any of {:?} — I2C bus error or device absent",
+                CHSC6X_PROBE_ADDRS,
+            );
+        };
+        log::info!("CHSC6x touch controller found at I2C 0x{addr:02X}");
+
+        Ok(Self {
+            i2c,
+            addr,
+            debouncer: firmware_core::ui::chsc6x::Chsc6xDebouncer::new(),
+            // Landscape until `set_ui_orientation` pins the active frame;
+            // `UiRuntime::new` calls it before the first poll.
+            transform: firmware_core::ui::chsc6x::Chsc6xTransform::default(),
+            _rst: rst,
+            logged_first: false,
+            #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+            diag_range: firmware_core::ui::chsc6x::Chsc6xRawRange::new(),
+            #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+            diag_press_start_ms: None,
+            #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+            diag_summary_logged: false,
+        })
+    }
+
+    /// Follow the display's active frame with the raw→logical transform.
+    ///
+    /// Landscape selects `Deg270` and portrait `Deg0` — both measured by the
+    /// four-corner tap test on the R2 kit; see
+    /// `firmware_core::ui::chsc6x::{CHSC6X_LANDSCAPE_UI_ROTATION,
+    /// CHSC6X_PORTRAIT_UI_ROTATION}`. Portrait's identity is what replaced the
+    /// guessed `Deg180`, whose taps landed on the diagonally opposite target.
+    pub fn set_ui_orientation(&mut self, orientation: Orientation) {
+        self.transform = firmware_core::ui::chsc6x::Chsc6xTransform::for_orientation(orientation);
+        log::info!(
+            "CHSC6x touch transform -> {:?} ({:?} logical)",
+            self.transform.rotation,
+            orientation
+        );
+    }
+
+    /// One 16-byte status burst, then the debouncer/transform.
+    ///
+    /// A decode error (truncated/garbage/all-0xFF frame) is treated as no
+    /// fresh contact and only feeds the release-by-silence path — it never
+    /// produces a fabricated coordinate.
+    pub fn poll_event(&mut self, now_ms: u64) -> anyhow::Result<Option<TouchEvent>> {
+        use firmware_core::ui::chsc6x::{
+            decode_sample, Chsc6xEncoding, CHSC6X_READ_LEN, CHSC6X_REG_STATUS,
+        };
+
+        let mut buf = [0u8; CHSC6X_READ_LEN];
+        {
+            let mut bus = self.i2c.borrow_mut();
+            bus.write(self.addr, &[CHSC6X_REG_STATUS], 50)?;
+            bus.read(self.addr, &mut buf, 50)?;
+        }
+
+        let report = match decode_sample(&buf, Chsc6xEncoding::Bits12Be) {
+            Ok(report) => report,
+            Err(error) => {
+                log::debug!("chsc6x decode: {error}");
+                let event = self.debouncer.poll_silence(now_ms);
+                #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+                self.log_touch_diagnostics(now_ms, event);
+                return Ok(event.map(|event| self.convert(event)));
+            }
+        };
+
+        if !self.logged_first {
+            self.logged_first = true;
+            log::info!("chsc6x first frame: {report}");
+            // Formatted in `firmware_core` so the line's numbers — in
+            // particular `screen`, which must equal `screen_extent()` — are
+            // pinned by a host test rather than by this argument list.
+            let transform_line = self.transform.log_line();
+            log::info!("{transform_line}");
+        }
+
+        let event = self.debouncer.update(now_ms, report.sample()).or_else(|| {
+            // No fresh frame arrived at this poll (the caller polls on the
+            // 8 ms UI tick, but a device may still miss one); infer a release
+            // after the documented silence window.
+            self.debouncer.poll_silence(now_ms)
+        });
+        #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+        self.log_touch_diagnostics(now_ms, event);
+        Ok(event.map(|event| self.convert(event)))
+    }
+
+    /// Emit the touch-calibration diagnostic for one driver event, plus the
+    /// long-press summary when it is due.
+    ///
+    /// Called on every poll (not only when an event is produced) so a held
+    /// finger that neither moves nor releases still gets its summary at the
+    /// threshold. The range is accumulated from reported events only — the
+    /// same events the per-line `n=` counts — so the two fields agree.
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    fn log_touch_diagnostics(
+        &mut self,
+        now_ms: u64,
+        event: Option<firmware_core::ui::chsc6x::Chsc6xEvent>,
+    ) {
+        use firmware_core::ui::chsc6x::{
+            format_calibration_summary, format_touch_event, long_press_summary_due,
+            CHSC6X_LONG_PRESS_SUMMARY_MS,
+        };
+
+        if let Some(event) = event {
+            self.diag_range.update(event.raw);
+            match event.kind {
+                TouchKind::Pressed => {
+                    self.diag_press_start_ms = Some(now_ms);
+                    self.diag_summary_logged = false;
+                }
+                TouchKind::Released => {
+                    self.diag_press_start_ms = None;
+                    self.diag_summary_logged = false;
+                }
+                TouchKind::Moved => {}
+            }
+            let line = format_touch_event(event.kind, event.raw, self.transform, &self.diag_range);
+            self.emit_touch_diagnostic_line(&line);
+        }
+
+        if let Some(start_ms) = self.diag_press_start_ms {
+            if !self.diag_summary_logged
+                && long_press_summary_due(start_ms, now_ms, CHSC6X_LONG_PRESS_SUMMARY_MS)
+            {
+                let line = format_calibration_summary(self.transform, &self.diag_range);
+                self.emit_touch_diagnostic_line(&line);
+                self.diag_summary_logged = true;
+            }
+        }
+    }
+
+    /// Write one pre-formatted line straight to the console, without the
+    /// ESP-IDF logger's timestamp/target header — the same contract as the
+    /// boot board dump (see `firmware/src/board_diag.rs`). Under the shared
+    /// serial-TX lock when that module exists (`hil` builds have no
+    /// `serial_console`, but they also have no frame-TX thread).
+    #[cfg(all(feature = "diagnostics", feature = "board-heltec-v4"))]
+    fn emit_touch_diagnostic_line(&self, line: &str) {
+        use std::io::Write as _;
+
+        #[cfg(not(feature = "hil"))]
+        let _tx = crate::serial_console::lock_tx();
+
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.write_all(b"\n");
+        let _ = stdout.flush();
+    }
+
+    fn convert(&self, event: firmware_core::ui::chsc6x::Chsc6xEvent) -> TouchEvent {
+        let (x, y) = self.transform.to_screen(event.raw);
+        TouchEvent {
+            point: TouchPoint {
+                x: x as u16,
+                y: y as u16,
+                // CHSC6x has no contact-size field; 0 means "not reported",
+                // not "zero pressure".
+                size: 0,
+            },
+            kind: event.kind,
+        }
+    }
+}

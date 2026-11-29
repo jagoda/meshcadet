@@ -526,16 +526,16 @@ enforced:** `Asserted` ⇒ DIO1 is asserted right now.
 `gpio_isr_handler_add`/`gpio_install_isr_service` route through
 `esp_intr_alloc` internally (`esp-idf-hal`'s `enable_isr_service`,
 `gpio.rs:1344-1358`), so the DIO1 GPIO interrupt is allocated on whichever
-core calls it — which is `Radio::init`, called once from `main()`'s startup
-sequence, which runs on the IDF main task. The campaign plan's own §1
-establishes that task's affinity: "the main task therefore takes the IDF
-default (pinned to CPU0)" — and ADR-0012's split keeps it there: "radio
-stays on the dispatcher task/core 0; only UI moved to its own task." **The
-DIO1 ISR is therefore allocated on core 0, the SAME core the dispatcher
-task (which alone ever calls `wait_high`) runs on — by construction, not by
-accident.** There is no cross-core race for this specific interrupt/task
-pair under the as-built M1 topology: the ISR and its sole waiter are always
-core-0-local.
+core calls it. Since the arm-once / interrupt-budget fix that core is the
+dispatcher task itself: the one arm happens on the first blocking
+`wait_high` (see `GpioDio1Wait`'s "When the one arm happens" doc and
+`docs/interrupt-budget.md`), not in `Radio::init`. Before that fix its call
+site was `Radio::init`, on the IDF main task, which ADR-0012 also pins to
+core 0. **The DIO1 ISR is therefore allocated on core 0, the SAME core the
+dispatcher task (which alone ever calls `wait_high`) runs on — by
+construction, not by accident.** There is no cross-core race for this
+specific interrupt/task pair under the as-built M1 topology: the ISR and its
+sole waiter are always core-0-local.
 
 **R7's SMP rules — satisfied regardless, not merely true by pinning.** Even
 though this repo's construction happens to keep the ISR and its waiter
@@ -567,7 +567,7 @@ the primitive itself already guarantees.
 | Wake latency / lost-wakeup | The faster primitive (no separate kernel object to allocate/lock); unconditional OR-set from ISR, never lost, consumed exactly once — proven as a runnable test, not just cited | §4.2, §3.2 |
 | Re-arm race | Cannot miss an edge — level-triggered hardware property + software fast path, both independently verified | §4.3 |
 | Spurious `Asserted` from a stale notification (fixed by `meshcadet-perf-radio-dio1-wait-postcondition`) | A wake — genuine or stale — is re-checked against the live line before being reported `Asserted`; a stale wake with the line low keeps waiting instead | §4.2 correction, §4.3 correction, §3.2 |
-| M1-split core interaction | ISR allocated on the calling core (core 0, by `Radio::init`'s call site) — same core as its sole waiter, by construction; R7 satisfied by the primitive's own cross-core-safe design regardless | §4.4 |
+| M1-split core interaction | ISR allocated on the calling core (core 0 — since the interrupt-budget fix, by the dispatcher task's first blocking `wait_high`) — same core as its sole waiter, by construction; R7 satisfied by the primitive's own cross-core-safe design regardless | §4.4 |
 
 **No NO-GO condition found within this mission's own charter.** Every
 question the mission charter posed is answered from source, with the one

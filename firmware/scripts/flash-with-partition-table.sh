@@ -69,6 +69,11 @@
 # hardware, not guessed from documentation alone.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Self-heal the recursive `out/target` directory copies the build just
+# left behind before flashing; see prune-nested-targets.sh for why.
+bash "$SCRIPT_DIR/prune-nested-targets.sh"
+
 ELF="${1:?usage: flash-with-partition-table.sh <path-to-elf>}"
 BIN_DIR="$(dirname "$ELF")"
 PARTITION_TABLE_BIN="$BIN_DIR/partition-table.bin"

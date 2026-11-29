@@ -130,6 +130,13 @@ undetected, before an entire campaign had budgeted every phase-5/6 decision
 against it — see `xtask/src/partition_budget.rs`'s module doc for the full
 incident.
 
+There is a second, equally full per-board budget: **core-0 interrupt lines**.
+Both boards use 11 of the 11 level-1–3 `LOWMED` lines, so a new driver that
+installs a peripheral interrupt fails at boot in whichever driver asks last.
+Read [`docs/interrupt-budget.md`](docs/interrupt-budget.md) before planning
+one, and add it to the machine-checked ledger in
+`firmware-core/src/interrupt_budget.rs` (`cargo test -p firmware-core`).
+
 ### Upstream wire conformance
 
 `protocol/tests/upstream_conformance.rs` pins whole on-air frames against the

@@ -11,7 +11,9 @@
 //! the root component) but are never opened for this screenshot — a clean,
 //! populated draft-in-progress is the compelling shot, not the picker
 //! overlay. Imports the REAL `theme.slint` / `motifs.slint` by relative
-//! path (not forked token values or re-derived components).
+//! path (not forked token values or re-derived components), and the header
+//! band is the shared `StatusBar` from `firmware/src/ui/status_bar.slint` —
+//! the same file `compose.rs` composes.
 //!
 //! Captures the Send button ARMED (star-gold, draft populated) with the
 //! rocket mid-flight — same "capture mid-flight so the render shows
@@ -56,15 +58,19 @@ pub const HEIGHT: u32 = 240;
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
     import { RocketOnSend, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
-    import { SignalMeter } from "../../firmware/src/ui/signal_meter.slint";
-    import { BatteryIndicator } from "../../firmware/src/ui/battery_indicator.slint";
+    import { StatusBar } from "../../firmware/src/ui/status_bar.slint";
 
-    // Verbatim copy of `compose.rs`'s markup — see this file's module doc
-    // for why a copy (not an import) is used here.
+    // ── Emoji picker overlay ──────────────────────────────────────────────────
 
     struct EmojiCell {
-        codepoint_str: string,
+        codepoint_str: string,  // UTF-8 char as string — inserted into the draft on tap
         label:         string,
+        // Color raster for this cell (`ui/emoji_color.rs`'s build-time-
+        // generated, palette-indexed picker art — see
+        // `meshcadet-emoji-picker-color-cells`). Cells render this `Image`
+        // now, not `codepoint_str` as `Text`; `codepoint_str` is unchanged
+        // and still what gets inserted into the draft on tap — this is a
+        // presentation-only swap, no wire-format change.
     }
 
     // ── Category tabs (meshcadet-emoji-picker-expansion) ───────────────────
@@ -74,11 +80,10 @@ slint::slint! {
     // array in Slint (which has no array-filter primitive that would keep
     // the GridLayout's `col`/`row` indices contiguous for a subset), Rust
     // splits `EMOJI_TABLE` into 6 fixed per-category models ONCE at
-    // construction (`ComposeScreen::new`/`ComposePromoFrame::new`) and
-    // hands each its own property below. Which one is shown is then PURE
-    // Slint-local state (`active_category`, exactly like this screen's
-    // existing `picker_open` toggle) — no Rust round-trip needed on tab
-    // tap.
+    // construction (`ComposeScreen::new`, below) and hands each its own
+    // property. Which one is shown is then PURE Slint-local state
+    // (`active_category`, exactly like this screen's existing
+    // `picker_open` toggle) — no Rust round-trip needed on tab tap.
     component EmojiPickerGrid {
         in property <[EmojiCell]> faces_cells;
         in property <[EmojiCell]> gestures_cells;
@@ -96,11 +101,24 @@ slint::slint! {
         width:  320px;
         height: 164px;
 
+        // One-shot reveal fade — the overlay's own "screen entry" per the
+        // theme's animation language (module: `theme.slint`'s doc).
+        // `reveal_opacity` is declared at its
+        // hidden (0) default; `init` fires exactly once per mount (this
+        // component is created/destroyed by the `if picker_open` conditional
+        // in `ComposeScreenUi` below, so it re-fires — and re-fades-in — every
+        // time the picker opens) and writes the settled (1.0) value, which is
+        // the change that triggers `animate` below. Same deferred-write
+        // mechanism as `splash.rs`'s `start_animation`, but self-contained in
+        // Slint since there is no boot-bring-up gap here to defer past: the
+        // dispatcher's `step()` loop is already ticking every frame by the
+        // time a screen is interactively navigated to.
         in-out property <float> reveal_opacity: 0;
         animate reveal_opacity { duration: 200ms; easing: ease-out; }
         init => { self.reveal_opacity = 1.0; }
         opacity: reveal_opacity;
 
+        // Opaque backdrop (background isn't a property of the implicit root)
         Rectangle { background: Theme.surface; }
 
         // The active category's cells — a ternary chain over the 6 fixed
@@ -148,16 +166,25 @@ slint::slint! {
             }
         }
 
-        // Cell grid for the active category — SAME Flickable-wrapped
-        // GridLayout technique as the pre-tabs 40-cell picker (see this
-        // component's own BUG-FIX history in `compose.rs`'s module doc):
-        // an EXPLICIT width/height on the Flickable (164px minus the 24px
-        // tab strip above) so `viewport-height` auto-binds to the active
-        // category's own natural content height, keeping every one of its
-        // (up to 16) cells reachable by touch-scroll — re-verified for the
-        // 96-entry/6-tab shape by
-        // `ui_sim/tests/compose_picker_categories.rs`, not just assumed to
-        // scale from the 40-cell case.
+        // Cell grid for the active category. 5 columns; up to 16 cells (4
+        // rows) per category — natural content height 4*36 + 3*2 + 2*4 =
+        // 158px, taller than the 140px visible under the 24px tab strip
+        // (164px - 24px), so the SAME Flickable-wrapped-GridLayout
+        // technique the pre-tabs 40-cell/8-row picker used remains
+        // necessary and is kept unchanged: an EXPLICIT width/height on the
+        // Flickable (rather than leaving it to default-fill, which the
+        // compiler's `flickable` pass would instead resolve by growing the
+        // Flickable itself to the content's preferred size — see
+        // i-slint-compiler's `passes/flickable.rs::fixup_geometry`, which
+        // only forwards a content-driven height when the Flickable has no
+        // explicit height binding of its own) keeps the *visible* viewport
+        // pinned at 140px, while `viewport-height` auto-binds to the active
+        // category's own full natural content height — so every one of its
+        // cells stays reachable by touch-scroll, same guarantee the
+        // original BUG FIX (see this file's module doc) established for
+        // the flat 40-cell grid, re-verified for the 96-entry/6-tab shape
+        // (not just assumed to scale) by
+        // `ui_sim/tests/compose_picker_categories.rs`.
         Flickable {
             x: 0px; y: 24px;
             width: parent.width;
@@ -176,6 +203,16 @@ slint::slint! {
                     animate background { duration: 100ms; easing: ease-out; }
                     border-radius: 6px;
 
+                    // Color raster (`meshcadet-emoji-picker-color-cells`) —
+                    // replaces the mono bitmap-font `Text` this cell used to
+                    // render. `width`/`height` match the font-rendered
+                    // predecessor's `Theme.icon-lg` (20px) box exactly, so
+                    // this is a same-footprint swap within the unchanged
+                    // 58x36 cell, not a re-layout. `image-fit: contain`
+                    // rather than `fill`: every source raster is generated
+                    // square (`build_emoji_color.rs`'s `CELL_PX`x`CELL_PX`),
+                    // so `contain` is a no-op for aspect ratio today, but
+                    // guards against distortion if that ever changes.
                     Text {
                         text: cell.codepoint_str;
                         font-size: Theme.icon-lg;
@@ -193,6 +230,8 @@ slint::slint! {
         }
     }
 
+    // ── Shortcode autocomplete bar ─────────────────────────────────────────────
+
     struct AutocompleteEntry {
         shortcode: string,
         emoji_str: string,
@@ -201,9 +240,14 @@ slint::slint! {
     component AutocompleteBar {
         in property <[AutocompleteEntry]> entries;
         in property <bool> visible_bar;
-        callback selected(string, string);
+        callback selected(string, string);  // (shortcode, emoji_str)
 
         height: visible_bar ? 32px : 0px;
+        // One-shot slide per the theme's animation language: this bar is
+        // always mounted (only its `height` toggles), so — unlike
+        // `EmojiPickerGrid`'s mount/unmount reveal above — a direct `animate`
+        // on the live `visible_bar`-driven binding is enough; no deferred
+        // `init` write needed.
         animate height { duration: 150ms; easing: ease-out; }
 
         Rectangle {
@@ -222,12 +266,12 @@ slint::slint! {
                     padding-right: 6px;
                     Text {
                         text: e.emoji_str;
-                        font-size: Theme.size-title;
+                        font-size: Theme.size-title; // 16px
                         vertical-alignment: center;
                     }
                     Text {
                         text: ":" + e.shortcode + ":";
-                        font-size: Theme.size-meta;
+                        font-size: Theme.size-meta; // 10px
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                     }
@@ -240,11 +284,17 @@ slint::slint! {
         }
     }
 
-    export component ComposePromoUi inherits Window {
-        width: 320px;
-        height: 240px;
+    // ── Main compose screen ───────────────────────────────────────────────────
+
+    export component ComposeScreenUi inherits Window {
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
+        // Physical keyboard is the only text-entry path (no on-screen keyboard).
+        // Forward window focus to the draft input so key events injected via
+        // `dispatch_key` land in the TextInput as soon as the screen is shown.
         forward-focus: draft_input;
 
         in property <string>            to_name;
@@ -256,98 +306,133 @@ slint::slint! {
         in property <[EmojiCell]>       objects_cells;
         in property <[string]>          category_names;
         in property <[AutocompleteEntry]> completions;
-        in-out property <string>        draft;
-        // Phase B (`meshcadet-room-firmware-post-and-notify`) room-permission
-        // gate — mirrors `compose.rs`'s `read_only` property (see that
-        // file's doc). Always `false` for this promo shot (a read-only
-        // banner is not the compelling screenshot), but declared here so
-        // this rig's markup stays a structural match to the real screen
-        // rather than silently missing the gate entirely.
-        in property <bool>              read_only: false;
+        in-out property <string>        draft;         // two-way bound to TextInput
         in-out property <bool>          picker_open: false;
         in-out property <bool>          show_completions: false;
         // Repeater signal-meter reading (ADR-0010): 0 = direct-only,
-        // 1..=5 = bars. See `SignalMeter`'s embedding below.
+        // 1..=5 = bars. Pushed by `ComposeScreen::set_signal_level`; see
+        // `SignalMeter`'s embedding below.
         in property <int>               signal_level: 0;
-        // Coarse battery-level bucket (`meshcadet-battery-glanceable-
-        // indicator`): 0 = Unknown, 1 = Charging, 2..=5 =
-        // Critical/Low/Medium/High. See `BatteryIndicator`'s embedding below.
+        // Coarse battery-level bucket (`meshcadet-battery-soc-filtering` /
+        // `meshcadet-battery-glanceable-indicator`): 0 = Unknown, 1 =
+        // Charging, 2..=4 = Low/Partial/Full. Pushed by
+        // `ComposeScreen::set_battery_level`; see `BatteryIndicator`'s
+        // embedding below.
         in property <int>               battery_level: 0;
+        // Shared full-window starfield texture, set once by Rust right after
+        // construction (`ui::backdrop_asset::shared_backdrop_image()`) — see
+        // that module's doc for why this isn't a `SpaceBackdrop` default.
+
+        // Phase B (`meshcadet-room-firmware-post-and-notify`): a room this
+        // session can't post to (GUEST/READ_ONLY permission) sets this and
+        // gets BOTH a disabled Send button AND a read-only draft area — the
+        // server silently drops a sub-ReadWrite post (no ACK, no error), so
+        // this screen must never let the user believe a tap here does
+        // anything. `false` for every non-room conversation (DM/channel),
+        // set by `ComposeScreen::set_read_only` from `navigate_to_compose`.
+        in property <bool>              read_only: false;
+
+        // Drives the Send button's `RocketOnSend` one-shot (see module doc's
+        // "Outer-space theme" section) — flipped `true` in the Send button's
+        // own `clicked` handler below, and auto-reset back to `false` by the
+        // sibling `Timer` once the fired-state animation has settled.
         in-out property <bool>          rocket_trigger: false;
+
+        // BUG FIX:
+        // `ui/mod.rs` now defers the Compose → MessageView navigation ~450ms
+        // past the Send tap so `RocketOnSend`'s one-shot has time to render
+        // before this screen is torn down (see that file's
+        // `deferred_message_view_nav_at_ms` doc). That means this screen —
+        // and its Send button — stays live and (absent this flag) still
+        // tappable for the whole deferred window; without a guard a second
+        // tap in that window would re-fire `send_pressed` and queue a
+        // duplicate send of the same draft. `sent` latches `true` on the
+        // first tap and gates both the button's `enabled` state and the
+        // `clicked` handler below; never reset back to `false` because this
+        // screen is always freshly constructed on the next
+        // `navigate_to_compose` (see the `ComposeScreen` NOTE below on why
+        // there's no `clear_draft`), so a fresh instance already starts with
+        // `sent: false`.
         in-out property <bool>          sent: false;
 
         callback back_pressed;
-        callback send_pressed(string);
-        callback emoji_chosen(string);
-        callback draft_changed(string);
+        callback send_pressed(string);      // sends the draft text
+        callback emoji_chosen(string);      // inserts a codepoint into draft
+        callback draft_changed(string);     // notifies Rust of text change (for autocomplete)
 
+        // Move the text cursor to the end of whatever `draft` currently holds.
+        // Called from Rust right after `set_draft` seeds a keypress-to-write
+        // character (see `navigate_to_compose` in `ui/mod.rs`) — assigning
+        // `draft`/`text` programmatically does not itself move the TextInput's
+        // cursor, so without this the seeded character is left BEFORE the
+        // cursor and continued typing prepends ahead of it instead of
+        // appending after it. `set-selection-offsets` clamps any out-of-range
+        // byte offset to the text's length (see Slint's `safe_byte_offset`),
+        // so an oversized sentinel always lands exactly at the end regardless
+        // of the seeded text's byte length. Same "Rust drives a public
+        // function after a property update" pattern as
+        // `ContactListScreenUi.scroll_selected_into_view()`.
         public function move_cursor_to_end() {
             draft_input.set-selection-offsets(2147483647, 2147483647);
         }
 
+        // Auto-reset for `rocket_trigger` (see module doc + Send button
+        // below). `running` is bound to the trigger itself: arming the
+        // trigger starts the timer, and the instant it fires and clears the
+        // trigger back to `false`, `running` follows it back to `false` too
+        // — a self-disabling one-shot, no separate "armed" bookkeeping
+        // needed. 500ms comfortably clears `RocketOnSend`'s 400ms
+        // arc-up+fade duration before quietly resetting the rocket back to
+        // its rest position, off the user's attention by the time the
+        // reverse transition plays.
         Timer {
             interval: 500ms;
             running: root.rocket_trigger;
             triggered => { root.rocket_trigger = false; }
         }
 
-        // `SpaceBackdrop` no longer carries a default `source` (production
-        // fan-out feeds it a Rust-shared `Image` instead — see
-        // `firmware/src/ui/backdrop_asset.rs`'s module doc); this
-        // single-consumer host-sim demo binds the literal directly, no
-        // duplication concern applies here.
+        // Full-window dim starfield backdrop — same z-bottom placement
+        // `admin_menu.rs`'s `SpaceBackdrop` doc establishes, declared first
+        // so it paints behind the header, the draft text area, and the
+        // action bar (Send button) below. The draft area's own background
+        // is switched to `transparent` and the action bar's to a
+        // translucent wash (see those Rectangles below) so the backdrop
+        // shows behind AND below the Send button too, by deliberate design
+        // — matching the settings view's reference
+        // treatment of transparent content over this shared backdrop.
+        // `source` comes from `backdrop_image` above, not a component
+        // default — see `backdrop_asset.rs`.
         SpaceBackdrop { source: @image-url("../../firmware/assets/space/starfield_full.png"); }
 
         VerticalLayout {
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-                HorizontalLayout {
-                    // See `compose.rs`'s identical header for the
-                    // edge-alignment mission's 6px/6px convention.
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-                    Rectangle {
-                        width: 44px; height: 36px;
-                        Text { text: "‹"; font-size: Theme.size-display; color: Theme.brand-signal;
-                               horizontal-alignment: left; vertical-alignment: center; }
-                        back_touch := TouchArea {
-                            width: parent.width;
-                            height: parent.height;
-                            clicked => { root.back_pressed(); }
-                        }
-                    }
-                    Text {
-                        text: "To: " + to_name;
-                        font-size: Theme.size-body; color: Theme.text-primary;
-                        horizontal-stretch: 1.0;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                    }
-
-                    // Right-pinned pair — see `compose.rs`'s identical
-                    // spacer for the edge-alignment mission's rationale.
-                    Rectangle {
-                        width: 36px; height: 36px;
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
-                            x: parent.width - self.width;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        SignalMeter {
-                            signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width - 14px - 2px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
+            // ── Header bar ─────────────────────────────────────────────────
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment rationale that used
+            // to live in comments here now lives in that component's module
+            // doc.
+            //
+            // This screen's own choices: the "To: <name>" line is a
+            // label+value header rather than a page title, so it reads
+            // left-aligned (`title-centered: false`) at `Theme.size-body` /
+            // weight 400 instead of the title convention's 14px/600; and its
+            // trailing 36px slot is sized for the indicator pair alone —
+            // there is no centred title here for a wider spacer to balance.
+            StatusBar {
+                title: "To: " + to_name;
+                title-centered: false;
+                title-font-size: Theme.size-body;
+                title-font-weight: 400;
+                back-width: 44px;
+                trailing-width: 36px;
+                signal-level: root.signal_level;
+                battery-level: root.battery_level;
+                back_pressed => { root.back_pressed(); }
             }
 
+            // ── Autocomplete bar (appears when typing :shortcode) ───────────
             AutocompleteBar {
                 entries: completions;
                 visible_bar: show_completions;
@@ -356,18 +441,36 @@ slint::slint! {
                 }
             }
 
+            // ── Draft text area ─────────────────────────────────────────────
+            // Fill switched from opaque `Theme.bg-space` to `transparent` —
+            // same bare `transparent` fill the settings view's `ToggleRow`/
+            // `NavRow` rest-state uses over their shared `SpaceBackdrop`, so
+            // the starfield shows directly behind the typed draft text.
             Rectangle {
                 background: transparent;
                 vertical-stretch: 1.0;
 
+                // `padding` has no effect on a plain `Rectangle` (it's not a
+                // layout element) — the 8px inset needs an actual layout
+                // wrapper around the single child to take effect.
                 VerticalLayout {
                     padding: 8px;
                     spacing: 4px;
 
-                    // Read-only indicator (Phase B) — mirrors `compose.rs`'s
-                    // identical banner. Never shown for this promo shot
-                    // (`read_only` defaults `false`), but declared so the
-                    // rig's markup stays a structural match.
+                    // Read-only indicator (Phase B) — a plain, always-in-
+                    // flow banner (not an overlay) so it never obscures the
+                    // draft/emoji-picker geometry below; `warn` is this
+                    // theme's own "caution / needs-attention state" token,
+                    // an exact fit for "you can look, you can't post here".
+                    // `size-preview` (11px), not `size-meta` (10px): 11px is
+                    // one of `gen_emoji_font.c`'s curated `EMOJI_SIZES`, so
+                    // the leading 🔒 glyph actually rasterises here — 10px is
+                    // NOT in that set, which would silently ship a BLANK lock
+                    // glyph on real hardware (the exact failure mode
+                    // `gen_emoji_font.c`'s own module doc calls out; the host
+                    // glyph-coverage harness can't catch a Theme-token
+                    // font-size indirection like this one, so this is a
+                    // by-inspection fix, not a harness-driven one).
                     if read_only : Text {
                         text: "🔒 Read-only — you can't post in this room";
                         font-size: Theme.size-preview;
@@ -375,6 +478,21 @@ slint::slint! {
                         wrap: word-wrap;
                     }
 
+                    // `single-line: false` + `wrap: word-wrap` keep long typed text
+                    // auto-wrapping across multiple visual lines, but this TextInput
+                    // never sees a Return/Enter key at all: `UiRuntime::step()`
+                    // (firmware/src/ui/mod.rs) intercepts the Return byte from the
+                    // physical keyboard BEFORE dispatching into Slint and triggers
+                    // Send instead (this mesh
+                    // device's short messages don't need literal multi-line entry,
+                    // so Return-inserts-newline is superseded outright rather than
+                    // left reachable through some other path). Nothing here needs
+                    // to special-case Return; the interception happens upstream.
+                    //
+                    // `read-only: root.read_only` (Phase B) uses Slint's own
+                    // built-in `TextInput.read-only` property — a read-only
+                    // room's draft area rejects edits outright, on top of
+                    // the Send button's own `enabled` gate below.
                     draft_input := TextInput {
                         text <=> draft;
                         font-size: Theme.size-body-lg;
@@ -388,6 +506,13 @@ slint::slint! {
                 }
             }
 
+            // ── Action bar ──────────────────────────────────────────────────
+            // Fill switched from opaque `Theme.surface` to the same
+            // translucent wash `contact_list.rs`'s header uses — so the
+            // backdrop shows behind AND below the Send button, by deliberate
+            // design. Both child buttons (emoji
+            // picker toggle, Send) keep their own opaque pill fills,
+            // unchanged, so tap-target contrast is unaffected.
             Rectangle {
                 height: 40px;
                 background: Theme.surface.with-alpha(0.55);
@@ -396,21 +521,26 @@ slint::slint! {
                     spacing: 8px;
                     alignment: center;
 
+                    // Emoji picker toggle
                     Rectangle {
                         width: 36px; height: 28px;
                         background: picker_open ? Theme.brand-signal : Theme.surface-raised;
+                        // Subtle one-shot feedback transition on toggle — the
+                        // theme's animation language applied to interactive
+                        // state, not a screen entry (see EmojiPickerGrid above
+                        // for that case).
                         animate background { duration: 120ms; easing: ease-out; }
                         border-radius: 8px;
                         Text {
                             text: "😀";
-                            font-size: Theme.icon-sm;
-                            // Kept in sync with compose.rs's real `color:
-                            // Theme.star-gold;` (mono-glyph-legibility
-                            // mission) — this is a verbatim copy of that
-                            // screen's markup (see module doc), so a
-                            // fixed-emoji color change on the real screen
-                            // must land here too or this promo rig silently
-                            // drifts from what it's supposed to mirror.
+                            font-size: Theme.icon-sm; // 18px
+                            // `star-gold` — a warm accent distinct from this
+                            // bar's cyan (`brand-signal`) toggle-state fill,
+                            // giving the picker-toggle glyph its own intended
+                            // color now that the emoji face rasterises solid
+                            // ink instead of washed-out gray (mono-glyph-
+                            // legibility mission). Isolated in its own Text
+                            // already — no split needed.
                             color: Theme.star-gold;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -422,8 +552,15 @@ slint::slint! {
                         }
                     }
 
+                    // Spacer
                     Rectangle { horizontal-stretch: 1.0; }
 
+                    // Send button — `star-gold` affordance + rocket-on-send
+                    // (see module doc's "Outer-space theme" section). Phase
+                    // B: `read_only` forces the idle (`surface-raised`)
+                    // look regardless of draft content — same visual as "no
+                    // draft yet", so a read-only room never shows the
+                    // "armed" affordance for a send that can't happen.
                     Rectangle {
                         width: 80px; height: 28px;
                         background: (draft != "" && !read_only) ? Theme.star-gold : Theme.surface-raised;
@@ -440,6 +577,13 @@ slint::slint! {
                         TouchArea {
                             width: parent.width;
                             height: parent.height;
+                            // `!root.sent` — see that property's doc above:
+                            // this screen now outlives the send tap by the
+                            // deferred nav window, so the button must stop
+                            // reacting after the first tap or a second tap
+                            // would queue a duplicate send. `!root.read_only`
+                            // is Phase B's gate — never send from a room the
+                            // server would silently drop the post from.
                             enabled: draft != "" && !root.sent && !root.read_only;
                             clicked => {
                                 root.sent = true;
@@ -448,6 +592,9 @@ slint::slint! {
                             }
                         }
 
+                        // Floats above the button on its own explicit x/y —
+                        // does not perturb this Rectangle's fixed 80x28 size
+                        // or the action bar's HorizontalLayout flow.
                         RocketOnSend {
                             x: parent.width / 2 - self.width / 2;
                             y: -20px;
@@ -457,6 +604,7 @@ slint::slint! {
                 }
             }
 
+            // ── Emoji picker overlay (overlays rest of screen when open) ────
             if picker_open : EmojiPickerGrid {
                 faces_cells: faces_cells;
                 gestures_cells: gestures_cells;
@@ -467,6 +615,19 @@ slint::slint! {
                 category_names: category_names;
                 height: 164px;
                 emoji_selected(cp) => {
+                    // `root.draft += cp` assigns `draft`/the two-way-bound
+                    // `draft_input.text` programmatically — same mechanism as
+                    // `set_draft` in `navigate_to_compose` (see the module-doc
+                    // BUG FIXes section) — which does NOT move the
+                    // `TextInput`'s cursor. Left alone, the cursor stays at
+                    // wherever it was before the insert (typically right
+                    // before the newly appended codepoint), so continued
+                    // typing would land ahead of the just-picked emoji instead
+                    // of after it. The `+=` always appends at the very end of
+                    // `draft` (there is no mid-draft insertion path here), so
+                    // "after the inserted emoji" and "end of draft" coincide —
+                    // `move_cursor_to_end()` is exactly the fix, mirroring the
+                    // keypress-seeded-draft precedent.
                     root.draft += cp;
                     root.move_cursor_to_end();
                     root.picker_open = false;
@@ -499,7 +660,7 @@ impl Platform for ComposePromoPlatform {
 /// ensure exactly one [`ComposePromoFrame::new`] runs per process.
 pub struct ComposePromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: ComposePromoUi,
+    ui: ComposeScreenUi,
 }
 
 impl ComposePromoFrame {
@@ -513,8 +674,8 @@ impl ComposePromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = ComposePromoUi::new().expect("ComposePromoUi::new");
-        ui.show().expect("ComposePromoUi::show");
+        let ui = ComposeScreenUi::new().expect("ComposeScreenUi::new");
+        ui.show().expect("ComposeScreenUi::show");
         // Empty models — the picker/autocomplete overlays are never opened
         // for this screenshot (see module doc), but the properties are
         // still `in property` on the root and must be given a model.

@@ -42,15 +42,20 @@
 //!
 //! # T-Deck Plus SX1262 pin mapping
 //! Verified against LilyGo `examples/UnitTest/utilities.h` (Xinyuan-LilyGO/T-Deck).
-//! ```
+//!
+//! The list below is *documentation*: the numbers are **not** duplicated in this
+//! module any more. Each line's single source of truth is the T-Deck Plus claim
+//! table in `firmware_core::board` (`T_DECK_PLUS_CLAIMS`), bound to hardware by
+//! `crate::board_pins` — see ADR-0016 D3 slice (c).
+//! ```text
 //! BOARD_POWERON → GPIO 10   (master peripheral rail; drive HIGH before SPI)
-//! SPI SCK   → GPIO 40       (BOARD_SPI_SCK)
-//! SPI MISO  → GPIO 38       (BOARD_SPI_MISO)
-//! SPI MOSI  → GPIO 41       (BOARD_SPI_MOSI)
-//! SPI CS    → GPIO 9        (RADIO_CS_PIN)
-//! RESET     → GPIO 17       (RADIO_RST_PIN)
-//! BUSY      → GPIO 13       (RADIO_BUSY_PIN)
-//! DIO1/IRQ  → GPIO 45       (RADIO_DIO1_PIN)
+//! SPI SCK   → GPIO 40       (BOARD_SPI_SCK,   Role::RadioSck,  shared with LCD)
+//! SPI MISO  → GPIO 38       (BOARD_SPI_MISO,  Role::RadioMiso, shared with LCD)
+//! SPI MOSI  → GPIO 41       (BOARD_SPI_MOSI,  Role::RadioMosi, shared with LCD)
+//! SPI CS    → GPIO 9        (RADIO_CS_PIN,    Role::RadioCs)
+//! RESET     → GPIO 17       (RADIO_RST_PIN,   Role::RadioRst)
+//! BUSY      → GPIO 13       (RADIO_BUSY_PIN,  Role::RadioBusy)
+//! DIO1/IRQ  → GPIO 45       (RADIO_DIO1_PIN,  Role::RadioDio1 — an S3 boot strap)
 //! ```
 //! The SX1262 reference clock is a TCXO powered from DIO3 — the LilyGo UnitTest
 //! brings the radio up via RadioLib `begin()`, whose default `tcxoVoltage` is
@@ -59,68 +64,33 @@
 //! Source references: SX1262 datasheet rev 2.1 (Semtech), MeshCore
 //! `src/helpers/SX126XLT.cpp` @ dee3e26a.
 
+#[cfg(feature = "board-heltec-v4")]
+use crate::board_pins::FemTxGate;
+use core::sync::atomic::{AtomicBool, Ordering};
 use esp_idf_hal::{
     delay::{FreeRtos, TickType},
     gpio::{Input, InterruptType, Output, PinDriver},
     spi::{SpiDeviceDriver, SpiDriver},
+    sys::EspError,
     task::notification::Notification,
 };
-use firmware_core::radio_wait::{Dio1Wait, Dio1WaitKind, Dio1WaitOutcome};
+use firmware_core::board::TcxoVoltage;
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::board::{checked_radio_dbm, FemKind, FemMode, RadioClampError};
+use firmware_core::radio_wait::{
+    ArmOnceState, Dio1Wait, Dio1WaitKind, Dio1WaitOutcome, InterruptAction,
+};
+use std::sync::Arc;
 
 // ── Pin assignments ───────────────────────────────────────────────────────────
 
-// All pins per LilyGo examples/UnitTest/utilities.h (Xinyuan-LilyGO/T-Deck).
-/// Master peripheral power-enable (BOARD_POWERON) — must be HIGH before SPI.
-#[allow(dead_code)]
-pub const PIN_POWERON: i32 = 10;
-#[allow(dead_code)]
-pub const PIN_SCK: i32 = 40; // BOARD_SPI_SCK
-#[allow(dead_code)]
-pub const PIN_MISO: i32 = 38; // BOARD_SPI_MISO
-#[allow(dead_code)]
-pub const PIN_MOSI: i32 = 41; // BOARD_SPI_MOSI
-#[allow(dead_code)]
-pub const PIN_CS: i32 = 9; // RADIO_CS_PIN
-#[allow(dead_code)]
-pub const PIN_RST: i32 = 17; // RADIO_RST_PIN
-#[allow(dead_code)]
-pub const PIN_BUSY: i32 = 13; // RADIO_BUSY_PIN
-#[allow(dead_code)]
-pub const PIN_DIO1: i32 = 45; // RADIO_DIO1_PIN
-
-/// SPI2 bus-hold GPIO-toggle probe (D9/D11, `docs/perf/collection-kit.md`
-/// Part F). Compiled in only with `--features diagnostics` — see
-/// [`Radio::spi_transfer`]/[`Radio::write_cmd`]'s bracketing and
-/// `docs/perf/ui-perf-baseline.md` §9.1.
-///
-/// **Chosen pin: GPIO 39 (`BOARD_SDCARD_CS` per LilyGo `utilities.h`).**
-/// Rationale, in order:
-/// - **Genuinely free.** MeshCadet has no SD-card driver anywhere in this
-///   workspace (`grep -ri sdcard\|sd_card firmware/src` — no hits); this is
-///   the only pin on the whole board whose *sole* documented function this
-///   firmware does not use for anything, so claiming it perturbs no other
-///   peripheral.
-/// - **Not a strapping pin** (ESP32-S3 strapping is GPIO0/3/45/46 only) and
-///   not one of the fixed USB-D+/D- pins (GPIO19/20, already committed to
-///   `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`) — safe to drive from first boot.
-///   It sits in the same GPIO39-42 JTAG-alternate-function group as
-///   `PIN_SCK`/`PIN_MOSI`/`PIN_POWERON`'s backlight pin (GPIO40-42), all
-///   already repurposed as plain GPIO in this exact firmware — GPIO39
-///   following the same precedent is nothing new for this board.
-/// - **Physically reachable.** It breaks out to the microSD card slot's CS
-///   pad — a standard-pitch solder point on the card slot, not a fine-pitch
-///   IC leg — easy to land a scope hook or probe clip on without disturbing
-///   any active signal.
-/// - **Caveat, stated once here so it travels with the constant:** GPIO39
-///   physically shares SPI2's SCK/MOSI/MISO lines with the LCD and radio
-///   (only CS is dedicated per device). With no microSD card inserted (the
-///   normal state — this firmware never talks to one) the pad is otherwise
-///   unconnected and toggling it is side-effect-free. **Remove any microSD
-///   card before running the Part F probe** — a card left in the slot could
-///   otherwise be woken by the shared clock and drive MISO while the radio
-///   is also on the bus.
-#[allow(dead_code)]
-pub const PIN_SPI_PROBE: i32 = 39; // BOARD_SDCARD_CS, repurposed — see doc above
+// This driver holds no pin numbers and no pin constants. The SX1262's wiring is
+// a board fact, so it lives in `firmware_core::board`'s T-Deck Plus claim table
+// (`Role::RadioSck`/`RadioMosi`/`RadioMiso`/`RadioCs`/`RadioRst`/`RadioBusy`/
+// `RadioDio1`, sourced from LilyGo `examples/UnitTest/utilities.h`) and is bound
+// to hardware by `crate::board_pins`. `Radio::init` receives the RST/BUSY/DIO1
+// pin drivers and the SPI device as arguments, exactly as before; what changed
+// (ADR-0016 D3 slice (c)) is that this module no longer restates the numbers.
 
 // ── Preset constants ──────────────────────────────────────────────────────────
 
@@ -181,10 +151,45 @@ pub const SYNC_WORD_LO: u8 = 0x24;
 /// PA config for +22 dBm on SX1262 HP PA path.
 pub const PA_DUTY_CYCLE: u8 = 0x04;
 pub const PA_HP_MAX: u8 = 0x07;
-/// TX power: +22 dBm (SX1262 raw value = 0x16).
-pub const TX_POWER: u8 = 0x16;
+/// The SX1262 drive this build programs with `SetTxParams`, in dBm.
+///
+/// This is **not** the board's antenna power. On the T-Deck (direct path, no
+/// FEM) the two happen to be equal: 22 dBm. On the Heltec it is **9 dBm** —
+/// `radio_dbm_for_antenna(22, Kct8103L, Pa22)` — and the FEM's 13 dB PA gain
+/// (a figure not cited to a datasheet in this tree) supplies the rest of the
+/// nominal 22 dBm antenna output, which has not been bench-measured on this
+/// unit. Writing the 22 dBm antenna figure here on that board is the
+/// documented way to destroy the PA input; `checked_radio_dbm` refuses it
+/// before any SPI and `board_pins` rejects it at compile time.
+pub const TX_POWER_DBM: u8 = crate::board_pins::RADIO_POWER_DBM;
+/// `SetTxParams` power code, in dBm (1 dBm per LSB: 22 = 0x16, 9 = 0x09).
+pub const TX_POWER: u8 = TX_POWER_DBM;
 /// Ramp time: 200 µs (code 0x04).
 pub const RAMP_TIME: u8 = 0x04;
+
+/// `SetTx` timeout unit: 15.625 µs per step (DS_SX1261-2 V2.1 §13.1.4), i.e.
+/// 64 steps per millisecond.
+const SET_TX_TIMEOUT_STEPS_PER_MS: u32 = 64;
+
+/// Largest finite `SetTx` timeout the driver will ever program, in 15.625 µs
+/// steps.
+///
+/// `SetTx`'s timeout field is three bytes wide (`timeout(23:0)`); the datasheet
+/// documents `0x000000` as "timeout disable, Tx single mode" and every other
+/// value as an active timeout that returns the radio to STBY_RC on end-of-count,
+/// with a 262 s maximum (DS_SX1261-2 V2.1 §13.1.4, Table 13-7). The clamp stops
+/// one step short of all-ones anyway: `0xFFFFFF` is the sentinel the
+/// neighbouring `SetRx` field uses for *continuous* mode, so avoiding it removes
+/// any doubt about which field a value that large belongs to. The derivation
+/// below cannot exceed ≈134 400 steps (≈2100 ms) at this preset, so the clamp is
+/// unreachable in production — it exists only so the arithmetic can never land
+/// on a value that disables the timeout it is there to set.
+const SET_TX_TIMEOUT_MAX_STEPS: u32 = 0xFF_FFFE;
+
+/// Fixed slack, in ms, added to the analytic airtime for BOTH the host-side
+/// DIO1 deadline and the radio-level hardware TX timeout budget — one constant
+/// so the two derivations cannot silently drift apart.
+const TX_SLACK_MS: u32 = 500;
 
 // ── SX1262 opcodes ────────────────────────────────────────────────────────────
 
@@ -225,7 +230,18 @@ const STDBY_XOSC: u8 = 0x01;
 /// SetDIO3AsTcxoCtrl tcxoVoltage code (DS Table 13-35): 0x00 = 1.6 V.
 /// The T-Deck Plus SX1262 reference is a DIO3-powered TCXO; the LilyGo UnitTest
 /// relies on RadioLib `begin()`'s default `tcxoVoltage` of 1.6 V.
-const TCXO_CTRL_1_6V: u8 = 0x00;
+pub const TCXO_CTRL_1_6V: u8 = 0x00;
+/// SetDIO3AsTcxoCtrl code 0x02 = 1.8 V. The Heltec V4 (V4.3) TCXO is 1.8 V
+/// (owner-measured, and corroborated by upstream Heltec/ESPHome board notes).
+pub const TCXO_CTRL_1_8V: u8 = 0x02;
+
+/// Map the board's declared TCXO supply to the radio's control byte.
+pub const fn tcxo_ctrl_byte(voltage: TcxoVoltage) -> u8 {
+    match voltage {
+        TcxoVoltage::V1_6 => TCXO_CTRL_1_6V,
+        TcxoVoltage::V1_8 => TCXO_CTRL_1_8V,
+    }
+}
 
 /// TCXO startup timeout in 15.625 µs steps. 5000 µs / 15.625 µs = 320 = 0x000140,
 /// matching RadioLib SX126x::setTCXO's default 5000 µs delay.
@@ -275,6 +291,16 @@ const TX_CLAMP_CONFIG_MASK: u8 = 0x1E;
 /// Left at the reset default (0x00 = IRQ), DIO2 sits low, so the external switch
 /// stays on its default (PA/TX) leg: TX radiates fine but the LNA/RX leg is never
 /// connected and the PHY hears nothing — the exact "0 RxDone / 0 CrcErr" symptom.
+///
+/// The Heltec V4.3 KCT8103L uses the same command for a different line: CTX is
+/// GPIO5 (driven by [`crate::board_pins::FemTxGate`]) and **DIO2 drives CPS**,
+/// the RF path select. So TX needs both CTX=1 and CPS=1, and RX needs CTX=0 with
+/// CPS=0 — exactly what this hardware RF-switch control produces (`HIGH` in TX,
+/// `LOW` in RX). Nothing else in this firmware claims DIO2: it is an SX1262 pad,
+/// not an ESP32 GPIO, and the only GPIO-side FEM claims on this part are
+/// `FemCsd` (GPIO2), `FemLdo` (GPIO7) and `FemCtx` (GPIO5). On a GC1109 the
+/// same pad is CTX instead, which is why the board table gates `FemCps` to
+/// GC1109 only and reserves GPIO46 on the KCT8103L.
 const DIO2_AS_RF_SWITCH: u8 = 0x01;
 
 /// SX1262 LoRa sync word register address (two bytes at 0x0740–0x0741).
@@ -310,7 +336,61 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 /// cannot matter, because arming after the fact still observes the latched
 /// level. The `is_high()` check in [`GpioDio1Wait::wait_high`] below is
 /// therefore NOT required for correctness — it is kept purely as a fast
-/// path that skips the ISR round trip when the answer is already known.
+/// path that skips the ISR round trip when the answer is already known, and
+/// (under the arm-once policy below) skips the re-enable too.
+///
+/// # Arm-once, never arm-per-wait
+///
+/// The pin interrupt is armed **exactly once**: `set_interrupt_type` +
+/// `enable_interrupt`, performed by the state machine on the first *blocking*
+/// `wait_high`. It is never armed again.
+///
+/// This is a correctness requirement, not a micro-optimisation.
+/// `esp-idf-hal`'s `PinDriver::enable_interrupt` re-enters ESP-IDF's GPIO ISR
+/// service / handler-registration path, which can log; ESP-IDF's logger
+/// shares the newlib stdout recursive mutex with the application logger
+/// (`serial_console::locked_vprintf` and `EspStdout`). Arming per wait put
+/// that path on the continuous-RX hot path, so a per-poll driver log could
+/// collide with an ordinary UI `log::info!`; on the Heltec V4 it did, and
+/// both cores ended up spinning in `xPortEnterCriticalTimeout` until the
+/// interrupt WDT fired on both. The arm-once policy removes every per-poll
+/// call into that path.
+///
+/// # When the one arm happens — after UART1, not in `Radio::init`
+///
+/// The arm is **lazy**, and that deferral is load-bearing: installing the GPIO
+/// ISR service takes a non-shared, level-triggered `LOWMED` (`ESP_INTR_FLAG_*
+/// levels 1–3`) CPU interrupt line, and core 0 has only 11 of them
+/// (`firmware_core::interrupt_budget` transcribes ESP-IDF v5.2.2's table for
+/// the ESP32-S3). By the time `Radio::init` runs, 9 are already in use: five
+/// by IDF startup (esp_timer, task WDT, brownout, cross-core, systick) and four
+/// by this firmware (USB-Serial-JTAG, SPI2 and I2C on both boards, plus SPI3 on
+/// the Heltec / the I2S buzzer's GDMA channel on the T-Deck). The GNSS UART1
+/// driver installed a few steps later in `main::run` needs the last one.
+///
+/// Arming in [`GpioDio1Wait::new`] (which is what this type did between
+/// `dba0b45` and this fix) took that line first, and UART1 then failed with
+/// `No free interrupt inputs for UART1 interrupt (flags 0xE)` → fatal
+/// `ESP_ERR_NOT_FOUND` at boot. Arming on the first wait restores the ordering
+/// the wait always had before the arm-once work (first wait is well after
+/// UART1 init) **without** reintroducing a registration per wait: the state
+/// machine makes it exactly once, and a failure is permanent and logged once.
+/// [`GpioDio1Wait::arm`] documents the call itself; the budget ledger and the
+/// per-board headroom live in `firmware_core::interrupt_budget`.
+///
+/// Re-arming after a fire is still required, because `esp-idf-hal`'s ISR
+/// entry point calls `gpio_intr_disable` on EVERY fire before invoking the
+/// subscribed callback (`handle_isr`). The ISR closure below therefore sets
+/// [`GpioDio1Wait::fired`]; before the next blocking wait, `wait_high` flips
+/// the pin's interrupt-enable bit back on with the register-level
+/// `gpio_intr_enable` — one call per actual assertion, never per wait, and
+/// no handler re-registration, allocation or logging. The decision is
+/// [`ArmOnceState`]'s (host-tested in `firmware_core::radio_wait`): ordinary
+/// waits, including every timeout in the waiting-for-a-packet steady state,
+/// take [`InterruptAction::Block`] and make no GPIO/ISR call at all. A failed
+/// one-time arm, or a failed re-enable, selects the bounded spin-poll for
+/// every subsequent wait (see "Fallback") and logs that transition exactly
+/// once.
 ///
 /// # Lost-wakeup semantics of the ISR → task signal
 ///
@@ -338,9 +418,7 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 /// Because the notification above is sticky, a call to `Notification::wait`
 /// can return due to a notification left over from an EARLIER,
 /// already-serviced-and-cleared DIO1 assertion — one whose line has since
-/// gone low again (the seed: a DIO1 edge landing in the gap between this
-/// wait's own timeout and the `disable_interrupt()` that follows it; see
-/// "Timeout path" below). [`GpioDio1Wait::wait_high`] therefore never treats
+/// gone low again. [`GpioDio1Wait::wait_high`] therefore never treats
 /// a wake as proof by itself: every wake, genuine or stale, is followed by
 /// re-reading `is_high()` before reporting `Asserted`, and a stale wake
 /// (line still low) loops back and keeps waiting out the *remaining*
@@ -349,25 +427,29 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 ///
 /// # Timeout path
 ///
-/// On timeout, [`GpioDio1Wait::wait_high`] disables the interrupt before
-/// returning [`Dio1WaitOutcome::TimedOut`], rather than leaving it armed. A
-/// caller that times out (`try_receive`'s per-poll cadence, `channel_
-/// activity_detection`'s 20 ms CAD window) always re-arms on its NEXT
-/// `wait_high` call, so nothing is missed by disabling — but leaving a
-/// level-triggered interrupt armed with no one waiting on its notification
-/// would otherwise re-fire and re-disable itself in a loop the instant the
-/// SPI-side latch next asserts, for no reason (the driver framework already
-/// self-disables per-fire; see `esp-idf-hal`'s `PinDriver::enable_interrupt`
-/// doc — this is belt-and-suspenders tidiness, not a correctness fix).
+/// On timeout, [`GpioDio1Wait::wait_high`] deliberately LEAVES the interrupt
+/// armed and returns [`Dio1WaitOutcome::TimedOut`]. Disarming would mean a
+/// handler re-registration (`enable_interrupt`) on the next wait, i.e. the
+/// per-poll path this type exists to remove. Leaving a level-triggered
+/// interrupt armed with no one waiting is bounded and cheap: it fires at most
+/// once per assertion, self-disables in `handle_isr`, sets the sticky
+/// notification/`fired` latch, and is only re-enabled by the next blocking
+/// wait. A caller that times out (`try_receive`'s per-poll cadence,
+/// `channel_activity_detection`'s 20 ms CAD window) simply calls `wait_high`
+/// again, and that next call is a no-op driver-wise unless a fire happened in
+/// between.
 ///
 /// # Fallback
 ///
-/// If arming the interrupt itself fails (`set_interrupt_type`/
+/// If the one-time arm fails (`set_interrupt_type`/
 /// `enable_interrupt` return an `EspError` — e.g. the ISR service is out of
-/// slots), this falls back to the exact spin-poll the driver used before
-/// this mission rather than silently hanging: an interrupt-driven radio that
-/// can miss a wakeup is strictly worse than a spin-poll that cannot, and
-/// that is true of a failed-to-arm interrupt too.
+/// slots), or a per-fire `gpio_intr_enable` fails, this falls back to the
+/// exact bounded spin-poll the driver used before the interrupt work: check
+/// the line, sleep 1 ms, honour the absolute deadline. That is strictly
+/// safer than an interrupt path that may have missed a wakeup. The failure
+/// is logged once at the transition (on the first blocking wait, or at the
+/// failed re-enable); it is never logged per wait, because the fallback itself
+/// is the steady state from then on.
 ///
 /// # Task affinity
 ///
@@ -380,12 +462,25 @@ pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 struct GpioDio1Wait<'d> {
     dio1: PinDriver<'d, Input>,
     notification: Notification,
+    /// Set by the ISR closure before it signals `notification`. `esp-idf-hal`'s
+    /// ISR entry point disables the pin interrupt on every fire, so this
+    /// records "the hardware interrupt is off; flip it back on before the
+    /// next block". It is the only per-fire driver work the wait does — never
+    /// per wait. `Arc<AtomicBool>` because the closure lives in `PinDriver`'s
+    /// ISR registration while the task reads it here.
+    fired: Arc<AtomicBool>,
+    /// Arm-once decision state — see `firmware_core::radio_wait::ArmOnceState`
+    /// and this type's "Arm-once" doc. Lives in `firmware-core` so its
+    /// decisions are host-tested; this struct drives it at runtime.
+    arm: ArmOnceState,
 }
 
 impl<'d> GpioDio1Wait<'d> {
     fn new(mut dio1: PinDriver<'d, Input>) -> Result<Self, RadioError> {
         let notification = Notification::new();
         let notifier = notification.notifier();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_in_isr = Arc::clone(&fired);
         // SAFETY: `notifier` is an `Arc<Notifier>` that must not outlive the
         // task that created its `Notification` (see `Notifier::notify`'s own
         // safety doc). That task is the dispatcher task, which owns `Radio`
@@ -393,11 +488,16 @@ impl<'d> GpioDio1Wait<'d> {
         // whose `Notifier` this closure holds a clone of) for the process's
         // entire lifetime — the task never exits while this closure could
         // still be invoked. The closure runs in ISR context and calls
-        // nothing beyond `Notifier::notify_and_yield`, which is documented
-        // ISR-safe (it is exactly the primitive `esp-idf-hal`'s own
-        // ISR-to-async-waker bridge uses).
+        // nothing beyond an atomic store and `Notifier::notify_and_yield`,
+        // which is documented ISR-safe (it is exactly the primitive
+        // `esp-idf-hal`'s own ISR-to-async-waker bridge uses).
         unsafe {
             dio1.subscribe_nonstatic(move || {
+                // Store BEFORE signalling: by the time the task observes the
+                // notification, the interrupt-enable bit this latch asks us
+                // to restore is known to be off (`handle_isr` disables it
+                // before calling this closure).
+                fired_in_isr.store(true, Ordering::Release);
                 // eSetBits, not eSetValueWithOverwrite — see this type's doc
                 // "Lost-wakeup semantics" for why a notification fired here
                 // can never be lost even if no one is waiting yet.
@@ -411,15 +511,53 @@ impl<'d> GpioDio1Wait<'d> {
             })
         }
         .map_err(|_| RadioError::Spi)?;
-        Ok(Self { dio1, notification })
+
+        // Deliberately NOT armed here — see "When the one arm happens" above.
+        // `Radio::init` runs before the GNSS UART1 driver is installed, and the
+        // GPIO ISR service install this would perform is a non-shared
+        // `LOWMED` line that core 0 does not have spare at that point.
+        Ok(Self {
+            dio1,
+            notification,
+            fired,
+            arm: ArmOnceState::unarmed(),
+        })
     }
 
-    /// The exact spin-poll this mission replaces, kept ONLY as the fallback
-    /// path for when arming the GPIO interrupt itself fails (see this
-    /// type's "Fallback" doc) — never invoked when interrupt arming
-    /// succeeds.
-    fn spin_poll_fallback(dio1: &mut PinDriver<'_, Input>, timeout_ms: u32) -> Dio1WaitOutcome {
-        let deadline = uptime_ms() + timeout_ms as u64;
+    /// THE one arm: install the GPIO ISR service (first call only, inside
+    /// ESP-IDF), set DIO1's interrupt type to level-triggered, and enable it.
+    ///
+    /// Called from [`Self::prepare_to_block`] on the first blocking wait —
+    /// never from `new`, and never again. See this type's "When the one arm
+    /// happens" doc for why the deferral is load-bearing (it is what keeps
+    /// UART1's interrupt allocatable) and `firmware_core::interrupt_budget`
+    /// for the ledger.
+    fn arm(&mut self) -> bool {
+        let armed = self
+            .dio1
+            .set_interrupt_type(InterruptType::HighLevel)
+            .and_then(|()| self.dio1.enable_interrupt())
+            .is_ok();
+        self.arm.note_armed(armed);
+        if !armed {
+            // One line, once — NOT per wait. This is the observability the old
+            // per-wait fallback log provided, without putting a stdio lock on
+            // the RX poll path. A failed arm is not an init error: the wait
+            // degrades to the bounded spin-poll for the rest of the run, and
+            // the state machine makes that permanent so this fires once.
+            log::warn!(
+                "radio: DIO1 interrupt arm failed on the first blocking wait — \
+                 every wait will use the bounded spin-poll"
+            );
+        }
+        armed
+    }
+
+    /// The exact spin-poll this driver used before the interrupt work — the
+    /// fallback whenever the interrupt path is unusable (see "Fallback"
+    /// doc). Bounded by an ABSOLUTE deadline so a mid-wait degradation never
+    /// restarts the caller's budget.
+    fn spin_poll_until(dio1: &mut PinDriver<'_, Input>, deadline: u64) -> Dio1WaitOutcome {
         loop {
             if dio1.is_high() {
                 return Dio1WaitOutcome::Asserted;
@@ -428,6 +566,52 @@ impl<'d> GpioDio1Wait<'d> {
                 return Dio1WaitOutcome::TimedOut;
             }
             FreeRtos::delay_ms(1);
+        }
+    }
+
+    /// Prepare to block. Performs the one-time arm if it has not happened yet
+    /// (see [`Self::arm`]), consumes the ISR's `fired` latch, and — if a fire
+    /// disabled the pin interrupt — flips the interrupt-enable bit back on with
+    /// the register-level `gpio_intr_enable`, NOT `PinDriver::enable_interrupt`,
+    /// which would re-enter the GPIO ISR service/registration path this type
+    /// exists to keep off the wait path.
+    ///
+    /// Returns `false` when the wait must use the bounded spin-poll instead
+    /// (the one arm failed, or a re-enable did). Each failure transition is
+    /// logged exactly once: `ArmOnceState` then keeps returning `SpinPoll`, so
+    /// neither warn is reachable again.
+    fn prepare_to_block(&mut self) -> bool {
+        if self.fired.swap(false, Ordering::AcqRel) {
+            self.arm.note_fired();
+        }
+        match self.arm.next_action() {
+            InterruptAction::Arm => self.arm(),
+            InterruptAction::SpinPoll => false,
+            InterruptAction::Block => true,
+            InterruptAction::ReEnable => {
+                // SAFETY: plain IDF driver call on this driver's own pin.
+                // The GPIO ISR service and this pin's handler were installed
+                // exactly once by `arm()`; this only sets the pin's
+                // interrupt-enable bit back on, exactly reversing the
+                // `gpio_intr_disable` that `esp-idf-hal`'s ISR entry point
+                // performs before invoking our callback. The pin is valid
+                // (constructed from a `PinDriver`), the service is installed
+                // (the one arm succeeded, otherwise `ArmOnceState` would
+                // answer `SpinPoll`), and this runs in non-ISR context (the
+                // dispatcher task), matching `PinDriver::enable_interrupt`'s
+                // documented requirement.
+                let reenabled = unsafe {
+                    EspError::convert(esp_idf_hal::sys::gpio_intr_enable(self.dio1.pin() as _))
+                }
+                .is_ok();
+                self.arm.note_reenable(reenabled);
+                if !reenabled {
+                    log::warn!(
+                        "radio: DIO1 interrupt re-enable failed — every subsequent wait will use the bounded spin-poll"
+                    );
+                }
+                reenabled
+            }
         }
     }
 }
@@ -439,20 +623,16 @@ impl Dio1Wait for GpioDio1Wait<'_> {
 
     fn wait_high(&mut self, timeout_ms: u32) -> Dio1WaitOutcome {
         // Fast path only — see this type's doc for why this check is not
-        // load-bearing for correctness.
+        // load-bearing for correctness. Deliberately BEFORE any driver call:
+        // a latched line needs neither an arm nor a re-enable.
         if self.dio1.is_high() {
             return Dio1WaitOutcome::Asserted;
         }
-        if self.dio1.set_interrupt_type(InterruptType::HighLevel).is_err()
-            || self.dio1.enable_interrupt().is_err()
-        {
-            // Observability: this path is otherwise silent — without a log
-            // line, a real ISR-service exhaustion in the field is
-            // indistinguishable from the interrupt-driven path ever having
-            // run at all, since the fallback's OWN behaviour (bounded,
-            // correct) gives no external signal that it fired.
-            log::warn!("radio: DIO1 interrupt arm failed — falling back to spin-poll for this wait");
-            return Self::spin_poll_fallback(&mut self.dio1, timeout_ms);
+        if self.arm.is_fallback() {
+            return Self::spin_poll_until(&mut self.dio1, uptime_ms() + timeout_ms as u64);
+        }
+        if !self.prepare_to_block() {
+            return Self::spin_poll_until(&mut self.dio1, uptime_ms() + timeout_ms as u64);
         }
         // Track an absolute deadline (not a per-wait timeout) so a spurious
         // or stale wake does not restart the budget — see this type's
@@ -463,10 +643,8 @@ impl Dio1Wait for GpioDio1Wait<'_> {
         loop {
             let now = uptime_ms();
             if now >= deadline {
-                // Timed out — disable so a later, unrelated fire doesn't
-                // land on a wait no one issued (see "Timeout path" doc
-                // above).
-                let _ = self.dio1.disable_interrupt();
+                // Timed out — leave the interrupt armed (see "Timeout path"
+                // doc above); we never disable/re-arm per wait.
                 return Dio1WaitOutcome::TimedOut;
             }
             let ticks = TickType::new_millis(deadline - now).ticks();
@@ -474,30 +652,110 @@ impl Dio1Wait for GpioDio1Wait<'_> {
                 // A notification is a hint, not a snapshot of the line (see
                 // "Postcondition" doc above) — re-check before trusting it.
                 if self.dio1.is_high() {
+                    // The ISR already disabled the pin interrupt; leave the
+                    // `fired` latch set so the next blocking wait re-enables
+                    // it once. A fast-path Asserted here (or next call, if
+                    // the latch is still high) needs no interrupt at all.
                     return Dio1WaitOutcome::Asserted;
                 }
                 // Stale/spurious: the notification is already consumed, so
                 // looping back genuinely re-blocks for the remaining
-                // deadline rather than spinning.
+                // deadline rather than spinning. The `fired` latch was set by
+                // the ISR that produced this notification; the prepare below
+                // flips the interrupt back on before that block (a no-op if
+                // a fresh fire already did so).
                 //
                 // Observability: this is the exact condition the checkpoint
                 // gate found undetectable in the field (a silently dropped
                 // TX with no signal it ever happened) — one `debug!` per
                 // occurrence turns "how often does this race actually fire
                 // on real hardware" from an open question into something a
-                // log capture answers directly.
+                // log capture answers directly. It is bounded by fires, not
+                // by polls: each stale wake consumes one notification, and
+                // the only producer is an actual DIO1 assertion.
                 log::debug!(
                     "radio: stale DIO1 notification observed with the line low — waiting for a genuine edge"
                 );
+                if !self.prepare_to_block() {
+                    // Degraded mid-wait (a failed re-enable): finish THIS
+                    // wait with the bounded spin-poll, still honouring the
+                    // caller's original absolute deadline.
+                    return Self::spin_poll_until(&mut self.dio1, deadline);
+                }
             } else {
-                let _ = self.dio1.disable_interrupt();
+                // Timed out — leave the interrupt armed, exactly as above.
                 return Dio1WaitOutcome::TimedOut;
             }
         }
     }
 }
 
+/// Finite hardware TX timeout to program into `SetTx`, in the command's
+/// 15.625 µs steps (`timeout_steps = ms × 64`, DS_SX1261-2 V2.1 §13.1.4).
+///
+/// # Why a hardware timeout at all
+///
+/// `SetTx` with timeout `0x000000` means *no timeout*: the SX1262 stays in TX
+/// with its PA energised until a `SetStandby`/`SetRx`/`SetCad` command arrives.
+/// If the host-side TxDone wait misses its IRQ — a DIO1 glitch, an SPI hiccup,
+/// a task stall, a watchdog hiccup — nothing ever issues that command, and the
+/// PA transmits indefinitely. The datasheet singles out this exact use: the TX
+/// timeout "can be used as a security to ensure that if for any reason the Tx
+/// is aborted or does not succeed (i.e. the TxDone IRQ is never triggered), the
+/// TxTimeout prevents the system from waiting for an undefined amount of time"
+/// (§13.1.4). It is the last-resort backstop *under* the active abort in
+/// [`Radio::transmit`], which is the primary recovery.
+///
+/// # Derivation and margin
+///
+/// `airtime_ms` is the same analytic airtime `transmit` returns and the caller
+/// budgets for, computed from the packet parameters in use (SF7 / 62.5 kHz /
+/// CR4/5 / 8-symbol preamble / explicit header / CRC on) by
+/// `crate::dispatcher::lora_airtime_ms`. The budget is `2 × airtime + 500 ms`:
+///
+/// - `1 × airtime` covers the frame itself and `+ TX_SLACK_MS` is the same
+///   fixed slack the host-side wait already allows, so a healthy frame can
+///   never be cut short even if the analytic airtime runs slightly under the
+///   real one (it is `ceil`-ed, so normally it does not);
+/// - the second `airtime` makes the hardware timeout strictly *longer* than the
+///   host-side deadline (`airtime + TX_SLACK_MS`, unchanged), so the host's own
+///   abort is always the first thing to run and the radio-level timer fires
+///   only in the case this fix exists for — software never got to run the abort
+///   at all. That is why the margin is 2× and not 1×: a 1× budget would race
+///   the host deadline and could truncate a legitimate frame.
+///
+/// At the locked preset a 255-byte frame is ≈800 ms of airtime, so the largest
+/// value this can yield is ≈2100 ms ≈ 134 400 steps — far below
+/// [`SET_TX_TIMEOUT_MAX_STEPS`], which is unreachable here and present only as
+/// an overflow guard.
+fn tx_timeout_steps(airtime_ms: u32) -> u32 {
+    let budget_ms = airtime_ms.saturating_mul(2).saturating_add(TX_SLACK_MS);
+    budget_ms
+        .saturating_mul(SET_TX_TIMEOUT_STEPS_PER_MS)
+        .min(SET_TX_TIMEOUT_MAX_STEPS)
+}
+
 // ── Radio struct ──────────────────────────────────────────────────────────────
+
+/// What the radio is allowed to do on TX for this build.
+///
+/// This is deliberately a two-variant permission, not a runtime board lookup:
+/// the damaging decision (whether an external FEM PA path may be keyed) is a
+/// compile-time board fact. The T-Deck has no FEM, so `Direct` preserves its
+/// existing behaviour byte-for-byte. The Heltec build carries the FEM kind and
+/// mode into [`checked_radio_dbm`], which refuses TX entirely while the mode is
+/// [`FemMode::Disabled`] or [`FemMode::RxOnly`] and accepts `Pa22` only at the
+/// PA-safe drive — see `Radio::transmit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxPath {
+    /// No external FEM: the SX1262's own PA is the whole TX path.
+    Direct,
+    /// External FEM fitted; every TX must pass the board model's clamp.
+    /// Heltec builds only — the T-Deck has no FEM, so the default build does
+    /// not even carry the variant.
+    #[cfg(feature = "board-heltec-v4")]
+    Fem { kind: FemKind, mode: FemMode },
+}
 
 /// SX1262 radio driver.
 pub struct Radio<'d> {
@@ -505,12 +763,24 @@ pub struct Radio<'d> {
     rst: PinDriver<'d, Output>,
     busy: PinDriver<'d, Input>,
     dio1: GpioDio1Wait<'d>,
-    /// SPI2 bus-hold probe (D9/D11) — see [`PIN_SPI_PROBE`]'s doc for the
-    /// pin choice and rationale. `--features diagnostics` only; every read
-    /// site is `#[cfg]`-gated the same way, so this field does not exist at
-    /// all in a non-diagnostics build (no idle GPIO claimed in production).
-    #[cfg(feature = "diagnostics")]
+    /// SPI2 bus-hold probe (D9/D11) — see [`crate::board_pins::spi_probe`]'s
+    /// doc for the pin choice and rationale. `--features diagnostics` only;
+    /// every read site is `#[cfg]`-gated the same way, so this field does not
+    /// exist at all in a non-diagnostics build (no idle GPIO claimed in
+    /// production).
+    #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
     probe: PinDriver<'d, Output>,
+    /// TX permission for this board build — checked before any TX SPI
+    /// transaction. See [`TxPath`].
+    tx_path: TxPath,
+    /// KCT8103L TX-path control (CTX, GPIO5). Raised only for the keyed
+    /// interval of one `transmit` and lowered on every exit path; see
+    /// [`crate::board_pins::FemTxGate`] and [`Radio::end_fem_tx`]. The
+    /// Heltec build only — the T-Deck has no FEM control line.
+    #[cfg(feature = "board-heltec-v4")]
+    fem_tx: FemTxGate,
+    /// SX1262 reference-oscillator supply from the board profile.
+    tcxo_voltage: TcxoVoltage,
     /// `true` while the radio is armed in continuous RX (SetRx 0xFFFFFF).
     /// `transmit` and `channel_activity_detection` clear it because they take
     /// the radio out of RX; `ensure_continuous_rx` re-arms only when it is clear,
@@ -535,7 +805,10 @@ impl<'d> Radio<'d> {
         rst: PinDriver<'d, Output>,
         busy: PinDriver<'d, Input>,
         dio1: PinDriver<'d, Input>,
-        #[cfg(feature = "diagnostics")] probe: PinDriver<'d, Output>,
+        tx_path: TxPath,
+        tcxo_voltage: TcxoVoltage,
+        #[cfg(feature = "board-heltec-v4")] fem_tx: FemTxGate,
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))] probe: PinDriver<'d, Output>,
         apb_lock: crate::pm::ApbFreqMaxLock,
     ) -> Result<Self, RadioError> {
         let dio1 = GpioDio1Wait::new(dio1)?;
@@ -544,7 +817,11 @@ impl<'d> Radio<'d> {
             rst,
             busy,
             dio1,
-            #[cfg(feature = "diagnostics")]
+            tx_path,
+            tcxo_voltage,
+            #[cfg(feature = "board-heltec-v4")]
+            fem_tx,
+            #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
             probe,
             in_continuous_rx: false,
             apb_lock,
@@ -559,12 +836,104 @@ impl<'d> Radio<'d> {
 
     /// Transmit `frame` (already fully encoded wire bytes).
     ///
-    /// Blocks until TxDone IRQ fires (or timeout after ~500 ms).
-    /// Returns the actual airtime in milliseconds.
+    /// Blocks until the TxDone IRQ fires, with a host-side deadline of the
+    /// analytic airtime + `TX_SLACK_MS`. Returns the actual airtime in
+    /// milliseconds.
+    ///
+    /// `SetTx` is issued with a finite hardware timeout derived from that same
+    /// airtime (see `tx_timeout_steps`), long enough never to truncate a
+    /// healthy frame and short enough that a missed TxDone IRQ cannot leave the
+    /// PA transmitting indefinitely. If the host-side wait still times out, the
+    /// radio is actively returned to standby before [`RadioError::TxTimeout`]
+    /// is returned — see `abort_tx`.
+    ///
+    /// # Antenna safety — read before enabling TX on a board
+    ///
+    /// **Firmware cannot detect whether an antenna is attached.** Do not enable
+    /// TX by default on a board whose antenna has not been verified: the
+    /// SX1262 still reports TxDone, and the PA dissipates the reflected power
+    /// instead of radiating it. On the Heltec V4.3 the KCT8103L PA path has no
+    /// TX bypass, so every TX is a PA-path TX. The 9 dBm radio drive derived by
+    /// `radio_dbm_for_antenna(22, Kct8103L, Pa22)` and validated against
+    /// `checked_radio_dbm` is what keeps the PA's input inside its rating;
+    /// requesting 22 dBm directly at the radio on this path is refused because
+    /// it is the documented way to destroy the front end.
+    ///
+    /// # Brownout caveat
+    ///
+    /// High-power TX can brown out on a weak cell — the hardware review
+    /// measured ~750 mA peaks on the 28 dBm boost path and ~400 mA at 22 dBm —
+    /// and a brownout resets the SoC mid-frame, which is also a flash write
+    /// hazard. The Heltec battery path is now real (schematic 390k/100k
+    /// divider, ADC1_CH0/GPIO1, enable GPIO37), and the dispatcher loop blocks
+    /// TX below `firmware_core::battery_heltec::TX_LOW_VOLTAGE_BLOCK_MV`
+    /// (3.3 V, below the cell's knee) once the meter has boot-settled and is
+    /// not reporting external power. This is a voltage guard, not an
+    /// impedance/health measurement: a cell that is above 3.3 V but has very
+    /// high internal resistance can still sag under a PA pulse, so an antenna
+    /// and a supply that can carry the PA remain mandatory.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<u32, RadioError> {
+        // 1. TX permission is checked BEFORE any SPI transaction and before
+        //    CTX is raised, so a refusal never keys the PA. `FemMode::Disabled`
+        //    and `FemMode::RxOnly` refuse even 0 dBm; an unknown FEM resolves
+        //    to Disabled inside `checked_radio_dbm`. The T-Deck's `Direct` path
+        //    is unchanged.
+        match self.tx_path {
+            TxPath::Direct => {}
+            #[cfg(feature = "board-heltec-v4")]
+            TxPath::Fem { kind, mode } => {
+                if let Err(error) = checked_radio_dbm(TX_POWER_DBM, kind, mode) {
+                    // Refused: no SPI has run and CTX was never raised. Drive
+                    // the safe level anyway so "refused" has the same FEM
+                    // postcondition as every other outcome, even if an earlier
+                    // attempt's cleanup did not complete.
+                    self.fem_tx.lower();
+                    return Err(RadioError::TxRefused(error));
+                }
+            }
+        }
         let n = frame.len().min(255) as u8;
         let airtime = crate::dispatcher::lora_airtime_ms(n as usize);
 
+        // 2. Prepare the whole TX with the PA path still deselected. Every `?`
+        //    in `prepare_tx` exits with CTX low, so there is nothing to unwind.
+        self.prepare_tx(n, frame)?;
+
+        // 3. Select the FEM PA path for the keyed interval only. VFEM and CSD
+        //    have been up since `board_pins::heltec_early_init`; `FemTxGate`
+        //    cannot exist before that sequence completes, so CTX cannot be
+        //    raised into an unpowered FEM.
+        #[cfg(feature = "board-heltec-v4")]
+        if let Err(e) = self.fem_tx.raise() {
+            self.fem_tx.lower();
+            log::error!(
+                "radio: FEM CTX could not be raised ({e:?}) — TX abandoned before SetTx with the PA path deselected"
+            );
+            return Err(RadioError::FemControl);
+        }
+
+        // 4. Key the radio and wait for TxDone. Every `?`/early return inside
+        //    `key_and_wait` returns here, to step 5 — no path from CTX-high
+        //    back to the caller bypasses the single cleanup call below.
+        let result = self.key_and_wait(airtime);
+
+        // 5. SINGLE exit funnel for the CTX-high interval: success, timeout,
+        //    SPI error and every other `?` all leave through here, which stops
+        //    the radio, drives CTX low (ADR-0017 D3 steps 4→5) and re-arms RX.
+        #[cfg(feature = "board-heltec-v4")]
+        self.end_fem_tx();
+
+        result
+    }
+
+    /// Program the payload, packet parameters and TX IRQ mask, with the PA path
+    /// still deselected.
+    ///
+    /// Split out of [`Self::transmit`] so the whole CTX-high interval is the
+    /// single `key_and_wait` call between [`crate::board_pins::FemTxGate::raise`]
+    /// and [`Self::end_fem_tx`]: a `?` here cannot strand CTX high because CTX
+    /// has not been raised yet.
+    fn prepare_tx(&mut self, n: u8, frame: &[u8]) -> Result<(), RadioError> {
         self.wait_not_busy()?;
         // Set payload length in packet params (field index 2 = PayloadLength)
         self.set_packet_params(n)?;
@@ -588,22 +957,83 @@ impl<'d> Radio<'d> {
         ])?;
         self.clear_irq(0xFFFF)?;
 
-        // SetTx with timeout 0 (no timeout; we poll DIO1). This takes the radio
-        // out of continuous RX, so clear the armed flag — `ensure_continuous_rx`
-        // re-arms it on the next `try_receive`, immediately after this TX.
+        // SetTx takes the radio out of continuous RX, so clear the armed flag —
+        // `ensure_continuous_rx` re-arms it after this TX (on the Heltec build
+        // `end_fem_tx` re-arms it immediately; the T-Deck's next `try_receive`
+        // does so exactly as before).
         self.in_continuous_rx = false;
+        Ok(())
+    }
+
+    /// Issue `SetTx` with the finite hardware timeout and wait for TxDone.
+    ///
+    /// On the Heltec build this is the entire interval in which CTX (and, via
+    /// DIO2/CPS, the FEM's PA path) is selected. Its caller is the single
+    /// cleanup funnel in [`Self::transmit`]; this function deliberately returns
+    /// every outcome through that caller rather than lowering CTX itself.
+    fn key_and_wait(&mut self, airtime: u32) -> Result<u32, RadioError> {
+        // SetTx with a FINITE hardware timeout — never 0 ("no timeout"): see
+        // `tx_timeout_steps` for the derivation and for why a missed TxDone IRQ
+        // must not be able to leave the PA on.
+        let hw_timeout_steps = tx_timeout_steps(airtime);
         self.wait_not_busy()?;
-        self.write_cmd(&[CMD_SET_TX, 0x00, 0x00, 0x00])?;
+        self.write_cmd(&[
+            CMD_SET_TX,
+            ((hw_timeout_steps >> 16) & 0xFF) as u8,
+            ((hw_timeout_steps >> 8) & 0xFF) as u8,
+            (hw_timeout_steps & 0xFF) as u8,
+        ])?;
 
         // Wait for TxDone on DIO1 (interrupt/notification-driven — see
         // `GpioDio1Wait`'s doc for the re-arm-race and lost-wakeup argument).
-        // Generous timeout above the analytically computed airtime.
-        let deadline_ms = (airtime as u64 + 500).min(u32::MAX as u64) as u32;
+        // Generous timeout above the analytically computed airtime; unchanged,
+        // and deliberately shorter than the hardware timeout above so this
+        // recovery wins the race and the radio timer is only the backstop for
+        // "this task never ran again". `Dio1Wait::wait_high` is infallible by
+        // signature (an ISR-arm failure degrades to the bounded spin-poll
+        // inside `GpioDio1Wait`), so `TimedOut` is the only failure it can
+        // report.
+        let tx_start_ms = uptime_ms();
+        let deadline_ms = (airtime as u64 + TX_SLACK_MS as u64).min(u32::MAX as u64) as u32;
         if self.dio1.wait_high(deadline_ms) == Dio1WaitOutcome::TimedOut {
+            log::warn!(
+                "radio: TX timed out — no TxDone after {}ms (airtime {}ms, radio TxTimeout {} steps = {}ms); aborting TX to standby",
+                uptime_ms().saturating_sub(tx_start_ms),
+                airtime,
+                hw_timeout_steps,
+                hw_timeout_steps / SET_TX_TIMEOUT_STEPS_PER_MS,
+            );
+            self.abort_tx();
             return Err(RadioError::TxTimeout);
         }
         self.clear_irq(IRQ_TX_DONE)?;
         Ok(airtime)
+    }
+
+    /// Leave the Heltec FEM in its safe, RX-selected state after a TX attempt.
+    ///
+    /// The order is ADR-0017 D3's, applied to the TX error paths as well:
+    /// 1. **stop the radio** (D3 step 4) — [`Self::abort_tx`] issues
+    ///    `SetStandby(XOSC)`, which is the SX1262's only abort. On a successful
+    ///    TX the radio has already returned to standby, so this is an
+    ///    idempotent re-assert of a defined state, not a second abort.
+    /// 2. **CTX low** (D3 step 5) — only now, with the radio in standby and
+    ///    DIO2/CPS low, is the PA path deselected.
+    /// 3. **return to RX** — re-arm continuous RX, best-effort. A failure here
+    ///    is logged and retried by the next `try_receive`; it must not turn a
+    ///    completed TX into an error.
+    ///
+    /// Called unconditionally for every `key_and_wait` outcome, including the
+    /// finite-timeout abort and any SPI error after `SetTx` was issued.
+    #[cfg(feature = "board-heltec-v4")]
+    fn end_fem_tx(&mut self) {
+        self.abort_tx();
+        self.fem_tx.lower();
+        if let Err(e) = self.ensure_continuous_rx() {
+            log::warn!(
+                "radio: TX cleanup — re-arming continuous RX failed ({e:?}); next poll retries"
+            );
+        }
     }
 
     // ── Receive ──────────────────────────────────────────────────────────────
@@ -788,16 +1218,24 @@ impl<'d> Radio<'d> {
         self.write_cmd(&[CMD_SET_STANDBY, STDBY_RC])?;
         self.wait_not_busy()?;
 
-        // 2. SetDIO3AsTcxoCtrl: power the TCXO from DIO3 at 1.6 V; 24-bit startup
-        //    timeout in 15.625 µs steps (DS Table 13-35).
+        // 2. SetDIO3AsTcxoCtrl: power the TCXO from DIO3 at the voltage the
+        //    board profile declares (1.6 V T-Deck, 1.8 V Heltec V4); 24-bit
+        //    startup timeout in 15.625 µs steps (DS Table 13-35).
+        let tcxo_ctrl = tcxo_ctrl_byte(self.tcxo_voltage);
         self.write_cmd(&[
             CMD_SET_DIO3_AS_TCXO_CTRL,
-            TCXO_CTRL_1_6V,
+            tcxo_ctrl,
             ((TCXO_TIMEOUT_STEPS >> 16) & 0xFF) as u8,
             ((TCXO_TIMEOUT_STEPS >> 8) & 0xFF) as u8,
             (TCXO_TIMEOUT_STEPS & 0xFF) as u8,
         ])?;
         self.wait_not_busy()?;
+        log::info!(
+            "radio: TCXO DIO3 = {:?} (ctrl byte 0x{:02X}), startup {} µs",
+            self.tcxo_voltage,
+            tcxo_ctrl,
+            TCXO_TIMEOUT_STEPS * 15_625 / 1000,
+        );
 
         // 3. Recalibrate all blocks now the reference clock has changed.
         self.write_cmd(&[CMD_CALIBRATE, CALIBRATE_ALL])?;
@@ -892,18 +1330,24 @@ impl<'d> Radio<'d> {
         ])?;
         self.wait_not_busy()?;
 
-        // 11. Route DIO2 to the external antenna RF switch (SetDIO2AsRfSwitchCtrl,
-        //    opcode 0x9D, data 0x01). The T-Deck Plus has no discrete RXEN/TXEN/LNA
-        //    GPIO (see utilities.h); the SX1262's DIO2 drives the board's antenna
-        //    SPDT switch and must be put under radio control so it auto-toggles the
-        //    LNA path into circuit during RX. Without this the switch idles on its
-        //    PA leg, leaving the receiver deaf at the PHY. Mirrors stock RadioLib
-        //    SX126x::begin() → setDio2AsRfSwitch(true), issued in STDBY.
+        // 11. Route DIO2 to the external RF switch (SetDIO2AsRfSwitchCtrl,
+        //    opcode 0x9D, data 0x01). Two boards, one command, two meanings:
+        //    the T-Deck Plus has no discrete RXEN/TXEN/LNA GPIO (see utilities.h)
+        //    and its antenna SPDT needs DIO2 under radio control; the Heltec
+        //    V4.3 KCT8103L has CTX on GPIO5 and takes **CPS from DIO2**, so this
+        //    is what makes CPS follow TX/RX (`HIGH` in TX → PA path, `LOW` in
+        //    RX → LNA path). Nothing else claims DIO2 — it is a radio pad, not
+        //    a GPIO, and this is the only writer. The command is issued in
+        //    STDBY while CTX is still low; CTX is only raised later by
+        //    `transmit`, after this configuration. Mirrors stock RadioLib
+        //    SX126x::begin() → setDio2AsRfSwitch(true).
         self.write_cmd(&[CMD_SET_DIO2_AS_RF_SWITCH_CTRL, DIO2_AS_RF_SWITCH])?;
         self.wait_not_busy()?;
 
         log::info!(
-            "radio: SX1262 configured — 910.525 MHz / 62.5 kHz / SF7 / CR4/5 / +22 dBm / DIO2 RF-switch on"
+            "radio: SX1262 configured — 910.525 MHz / 62.5 kHz / SF7 / CR4/5 / \
+             SetTxParams=+{} dBm / DIO2 RF-switch on (CPS on KCT8103L)",
+            TX_POWER_DBM,
         );
         Ok(())
     }
@@ -923,6 +1367,41 @@ impl<'d> Radio<'d> {
         ])
     }
 
+    /// Take the radio out of TX after a missed/failed TxDone.
+    ///
+    /// The SX1262 exposes no TX-abort opcode: any mode command terminates an
+    /// in-progress `SetTx` (DS_SX1261-2 V2.1 §13.1.4), so `SetStandby` *is* the
+    /// abort. This leaves the radio in the same state the successful path
+    /// leaves it in — `STDBY_XOSC`, `in_continuous_rx == false` — which is the
+    /// driver's existing convention for "next operation re-arms what it needs":
+    /// every operation that waits on DIO1 programs its own IRQ mask, the payload
+    /// length is rewritten per TX, and the next `try_receive` re-arms continuous
+    /// RX through `ensure_continuous_rx`. A failed TX therefore wedges neither a
+    /// following RX nor a following TX.
+    ///
+    /// Both commands are best-effort: this runs on the error path and must return
+    /// the caller's typed `TxTimeout` rather than substitute a secondary SPI
+    /// error. A failure is logged; the finite hardware timeout `transmit`
+    /// programmed into `SetTx` (see [`tx_timeout_steps`]) still bounds the PA.
+    fn abort_tx(&mut self) {
+        let standby = self
+            .wait_not_busy()
+            .and_then(|()| self.write_cmd(&[CMD_SET_STANDBY, STDBY_XOSC]));
+        if let Err(e) = standby {
+            log::error!(
+                "radio: TX abort — SetStandby failed ({:?}); the hardware TxTimeout is the remaining backstop",
+                e,
+            );
+        }
+        // Drop any IRQ that latched after the host-side wait gave up (a late
+        // TxDone, or the radio's own TxTimeout), so the next operation starts
+        // from a clean IRQ status instead of inheriting a stale latch.
+        if let Err(e) = self.clear_irq(0xFFFF) {
+            log::warn!("radio: TX abort — ClearIrqStatus failed ({:?})", e);
+        }
+        self.in_continuous_rx = false;
+    }
+
     fn wait_not_busy(&mut self) -> Result<(), RadioError> {
         let deadline = uptime_ms() + 100; // 100 ms max
         while self.busy.is_high() {
@@ -938,12 +1417,12 @@ impl<'d> Radio<'d> {
         let mut buf = [0u8; 16];
         let n = data.len().min(16);
         buf[..n].copy_from_slice(&data[..n]);
-        // D9/D11 probe bracket — see `PIN_SPI_PROBE`'s doc. High immediately
-        // before the SPI acquire/wait point, low immediately after the
-        // transaction returns; a probe-pin error is swallowed (`let _ =`) so
-        // a diagnostics-only instrumentation fault can never fail a real SPI
+        // D9/D11 probe bracket — see `crate::board_pins::spi_probe`'s doc. High
+        // immediately before the SPI acquire/wait point, low immediately after
+        // the transaction returns; a probe-pin error is swallowed (`let _ =`)
+        // so a diagnostics-only instrumentation fault can never fail a real SPI
         // transfer. Cost argued in `docs/perf/ui-perf-baseline.md` §9.1 (D9).
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_high();
         // `ESP_PM_APB_FREQ_MAX` bracket (meshcadet-power-optimization
         // Phase 7, `crate::pm`) — SPI2's clock is APB-derived (constraint
@@ -952,21 +1431,21 @@ impl<'d> Radio<'d> {
         self.apb_lock.acquire();
         let result = self.spi.write(&buf[..n]).map_err(|_| RadioError::Spi);
         self.apb_lock.release();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_low();
         result
     }
 
     fn spi_transfer(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
         // Same D9/D11 probe bracket as `write_cmd` — see that fn's comment.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_high();
         // Same `ESP_PM_APB_FREQ_MAX` bracket as `write_cmd` — see that fn's
         // comment.
         self.apb_lock.acquire();
         let result = self.spi.transfer_in_place(buf).map_err(|_| RadioError::Spi);
         self.apb_lock.release();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         let _ = self.probe.set_low();
         result
     }
@@ -1022,11 +1501,24 @@ pub enum RadioError {
     TxTimeout,
     CadTimeout,
     CrcError,
+    /// TX refused by the board model before any SPI transaction — the FEM is
+    /// disabled, unknown, or the requested power exceeds its clamp.
+    #[cfg(feature = "board-heltec-v4")]
+    TxRefused(RadioClampError),
+    /// The Heltec FEM TX-path gate (CTX) could not be driven, so the TX was
+    /// abandoned before `SetTx` with the PA path deselected. A GPIO fault, not
+    /// an SPI one — kept distinct so the log names the failing side.
+    #[cfg(feature = "board-heltec-v4")]
+    FemControl,
 }
 
 impl core::fmt::Display for RadioError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?}", self)
+        match self {
+            #[cfg(feature = "board-heltec-v4")]
+            Self::TxRefused(error) => write!(f, "TX refused: {error}"),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 

@@ -34,7 +34,7 @@
 //! # Ownership partition (D2)
 //!
 //! `ui_task` is the exclusive, lifetime-long owner of: the ST7789
-//! `SpiDeviceDriver` (LCD, CS GPIO12, 40 MHz), the DC/RST pins, the LEDC
+//! `SpiDeviceDriver` (LCD, `Role::LcdCs`, 40 MHz), the DC/RST pins, the LEDC
 //! backlight channel/timer, I2C1 (GT911 touch @0x5D, the ESP32-C3 keyboard
 //! co-processor @0x55), the I2S0 buzzer, the trackball's five GPIOs, and —
 //! obviously — the whole Slint runtime and every `UiRuntime` field. None of
@@ -55,7 +55,7 @@
 //!   until C2's drop-and-count policy kicks in, and no command is ever
 //!   produced. This is the direct descendant of the pre-split
 //!   `(Err(e), _) | (_, Err(e)) => { ...; None }` match arms.
-//! - Display bring-up (`TDeckDisplay::new`), the GT911 touch probe
+//! - Display bring-up (`BoardDisplay::new`), the GT911 touch probe
 //!   (`TouchDriver::new`), and `UiRuntime::new()` itself run INSIDE the
 //!   spawned thread and can still fail there (real hardware can be present
 //!   at the I2C/SPI-registration level yet fail to answer its own bring-up
@@ -102,11 +102,16 @@ use esp_idf_hal::spi::{SpiDeviceDriver, SpiDriver};
 use esp_idf_hal::sys::EspError;
 use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
 
-use crate::ui::display::TDeckDisplay;
+use crate::ui::display::BoardDisplay;
+// Driver gating: these two drivers are T-Deck-only modules now — the Heltec build has no
+// `ui::keyboard`/`ui::trackball` at all, so their imports must be gated too
+// (an ungated import here is the compile error the module gating surfaces).
+#[cfg(not(feature = "board-heltec-v4"))]
 use crate::ui::keyboard::KeyboardDriver;
 use crate::ui::touch::TouchDriver;
+#[cfg(not(feature = "board-heltec-v4"))]
 use crate::ui::trackball::TrackballDriver;
-use crate::ui::{BuzzerDriver, UiCommand, UiEvent, UiRuntime};
+use crate::ui::{Buzzer, UiCommand, UiEvent, UiRuntime};
 
 /// C7: wake on a message or this tick deadline — the direct analogue of the
 /// loop model's `split_ui_idle_tick` parameter (`perf_loop_model/src/
@@ -133,7 +138,15 @@ use crate::ui::{BuzzerDriver, UiCommand, UiEvent, UiRuntime};
 /// down. This constant stays the single source of truth for the awake
 /// value; `next_tick_period_ms` takes it as a parameter rather than
 /// duplicating it in `firmware_core::ui::idle_tick`.
+#[cfg(not(feature = "board-heltec-v4"))]
 const UI_TICK_MS: u64 = 16;
+/// Heltec V4: the CHSC6x has no ready/clear handshake and upstream polls it
+/// every 8 ms, so the awake UI tick is 8 ms too — `UiRuntime::step()` is where
+/// `Chsc6xTouchDriver::poll_event` runs. The render path still applies
+/// `UiRuntime::RENDER_MIN_INTERVAL_MS` (16 ms), so this doubles input sampling
+/// without doubling SPI frame flushes.
+#[cfg(feature = "board-heltec-v4")]
+const UI_TICK_MS: u64 = 8;
 
 /// D3: dispatcher → UI event queue capacity. Steady-state production is
 /// ≲2 events per dispatcher iteration; this is a safety valve, not a design
@@ -182,7 +195,10 @@ pub(crate) struct UiHardware<C: LedcChannel, D> {
     pub backlight_channel: C,
     pub backlight_timer: LedcTimerDriver<'static, C::SpeedMode>,
     pub backlight_pin: D,
-    pub buzzer: Option<BuzzerDriver<'static>>,
+    pub buzzer: Option<Buzzer<'static>>,
+    /// Driver gating: present only in the T-Deck build (see `ui::trackball`'s module
+    /// gating); the Heltec kit has no trackball hardware.
+    #[cfg(not(feature = "board-heltec-v4"))]
     pub trackball: Option<TrackballDriver<'static>>,
 }
 
@@ -219,6 +235,7 @@ where
         backlight_timer,
         backlight_pin,
         buzzer,
+        #[cfg(not(feature = "board-heltec-v4"))]
         trackball,
     } = *hardware;
 
@@ -272,6 +289,7 @@ where
                 backlight_timer,
                 backlight_pin,
                 buzzer,
+                #[cfg(not(feature = "board-heltec-v4"))]
                 trackball,
                 provisioned,
                 &pubkey_hex,
@@ -305,7 +323,8 @@ fn ui_task_main<C>(
     backlight_channel: C,
     backlight_timer: LedcTimerDriver<'static, C::SpeedMode>,
     backlight_pin: impl OutputPin + Send + 'static,
-    buzzer: Option<BuzzerDriver<'static>>,
+    buzzer: Option<Buzzer<'static>>,
+    #[cfg(not(feature = "board-heltec-v4"))]
     trackball: Option<TrackballDriver<'static>>,
     provisioned: bool,
     pubkey_hex: &str,
@@ -320,7 +339,7 @@ fn ui_task_main<C>(
     // software-serialised (one transaction at a time), same as pre-split.
     let i2c_bus: crate::ui::touch::I2cBus<'static> = Rc::new(RefCell::new(i2c1));
 
-    let display = match TDeckDisplay::new(lcd_spi, dc, rst, backlight_channel, backlight_timer, backlight_pin) {
+    let display = match BoardDisplay::new(lcd_spi, dc, rst, backlight_channel, backlight_timer, backlight_pin) {
         Ok(d) => d,
         Err(e) => {
             log::error!("display init failed: {:?} — running headless", e);
@@ -338,6 +357,12 @@ fn ui_task_main<C>(
 
     // Probe the physical QWERTY keyboard co-processor (0x55) on the same
     // bus. Absence is non-fatal: the UI degrades to touch-only.
+    //
+    // Driver gating: T-Deck-only. The Heltec V4 touch kit has no keyboard co-processor —
+    // and no `ui::keyboard` module or `KeyboardDriver` type in that build — so
+    // the driver, its probe and the runtime argument simply do not exist there
+    // (rather than existing as a permanently-`None` `Option`).
+    #[cfg(not(feature = "board-heltec-v4"))]
     let keyboard = match KeyboardDriver::new(i2c_bus.clone()) {
         Ok(kb) => Some(kb),
         Err(e) => {
@@ -349,13 +374,31 @@ fn ui_task_main<C>(
         }
     };
 
-    let mut ui = match UiRuntime::new(
+    // One constructor call per board: the Heltec build has no keyboard or
+    // trackball arguments at all (see `UiRuntime::new`'s gated parameter list).
+    #[cfg(not(feature = "board-heltec-v4"))]
+    let ui_result = UiRuntime::new(
         display, touch, keyboard, buzzer, trackball, provisioned, pubkey_hex, self_name, cmd_tx,
-    ) {
+    );
+    #[cfg(feature = "board-heltec-v4")]
+    let ui_result = UiRuntime::new(
+        display, touch, buzzer, provisioned, pubkey_hex, self_name, cmd_tx,
+    );
+
+    let mut ui = match ui_result {
         Ok(runtime) => {
+            // Report the frame actually in use, not the panel profile's boot
+            // frame: on the Heltec the runtime has already switched to portrait
+            // (240x320) by the time this line prints, while `DISPLAY_WIDTH` is
+            // still the 320-wide boot frame the line buffer is sized for.
+            let (frame_w, frame_h) = runtime.active_frame();
+            #[cfg(not(feature = "board-heltec-v4"))]
+            log::info!("touch UI runtime initialised — {frame_w}×{frame_h} ST7789 + GT911");
+            #[cfg(feature = "board-heltec-v4")]
             log::info!(
-                "touch UI runtime initialised — {}×240 ST7789 + GT911",
-                crate::ui::display::DISPLAY_WIDTH,
+                "touch UI runtime initialised — {frame_w}×{frame_h} ST7789 (SPI3, \
+                 ColorInversion::{}) + CHSC6x",
+                crate::ui::display::PANEL.inversion.as_str(),
             );
             runtime
         }

@@ -8,7 +8,9 @@
 //!    build, derive a fixed compiled Ed25519 seed (`hil_keys.rs`).
 //! 3. Initialise SX1262 at the locked preset.
 //! 4. Initialise GPS UART1 (GPIO43/44, 9600 baud, L76K).
-//! 4.5. Initialise the battery ADC (GPIO4, `battery` module).
+//! 4.5. Initialise the battery ADC (`battery` module): GPIO4/ADC1_CH3 on the
+//!    T-Deck, GPIO1/ADC1_CH0 through the switched 390k/100k divider on the
+//!    Heltec V4 (enable GPIO37).
 //! 5. Provision a single TEST contact for M1 on-air validation.
 //! 6. Run the dispatcher loop: CAD → TX (if pending) → RX poll → dedup → decode.
 //!
@@ -37,9 +39,15 @@
 //!   non-enabled contacts' requests are silently dropped (no ACK, no log leak).
 //!
 //! # Battery status
-//! - ADC voltage divider on GPIO4 (`BOARD_BAT_ADC`) — no PMU/fuel-gauge IC on
-//!   this board; see `battery` module docs for the full hardware-feasibility
-//!   gate and the charging-state inference mechanism.
+//! - T-Deck: ADC voltage divider on GPIO4 (`BOARD_BAT_ADC`) — no PMU/fuel-gauge
+//!   IC on this board; see `battery` module docs for the full
+//!   hardware-feasibility gate and the charging-state inference mechanism.
+//! - Heltec V4: ADC1_CH0 on GPIO1 behind a switched 390k/100k divider
+//!   (`HTIT-WB32LAF_V4.3.pdf`, block "LiPo electtricity&Vext Ctrl"), enabled
+//!   by `ADC_Ctrl` GPIO37 only while sampling. The ratio (4.9) is Heltec's
+//!   published schematic value, not an upstream guess; the optional NVS
+//!   `batt_cal` factor defaults to unity, and a blocking 3.3 V TX guard is
+//!   active only on the Heltec path. See `firmware_core::battery_heltec`.
 //! - Originally two fields surfaced to the on-air telemetry RESPONSE and the
 //!   on-device admin-menu screen (charge percentage + charging state, never
 //!   raw voltage there — 2026-07-03); `raw_mv` widened into both later
@@ -76,6 +84,13 @@
 //! - **Telemetry gating**: GPS replies only to contacts with the telemetry flag.
 //! - **No auto-discovery**: contacts never added from the air.
 
+// In a `heltec-probe` build `main()` runs the self-contained probe and exits
+// the normal path there, so the whole application (UI, radio, dispatcher,
+// stores) is compiled but unreachable by design. That makes it dead code and leaves its
+// imports unused — expected, not a defect. Scoped to the probe feature so
+// production builds keep every warning.
+#![cfg_attr(feature = "heltec-probe", allow(dead_code, unused_imports))]
+
 use esp_idf_svc::{
     eventloop::EspSystemEventLoop,
     nvs::EspDefaultNvsPartition,
@@ -83,7 +98,7 @@ use esp_idf_svc::{
     log::EspLogger,
 };
 use esp_idf_hal::{
-    gpio::{AnyIOPin, PinDriver, Pull},
+    gpio::{AnyIOPin, Pull},
     peripherals::Peripherals,
     spi::{SpiDeviceDriver, SpiDriver, SpiDriverConfig, config::Config as SpiConfig},
     uart::{UartDriver, config::Config as UartConfig},
@@ -125,7 +140,12 @@ use esp_idf_hal::i2c::{I2cDriver, config::Config as I2cConfig};
 use esp_idf_hal::ledc::{LedcTimerDriver, config::TimerConfig as LedcTimerConfig};
 
 mod battery;
+// THE board selection point + the one place `firmware_core::board`'s claim
+// table becomes real `esp-idf-hal` pins (ADR-0016 D3 slice (c)). Every GPIO in
+// this file is named by `Role`, never by number — see that module's doc.
+mod board_pins;
 mod dispatcher;
+mod gnss_power;
 mod gps;
 mod gps_baud_store;
 // Persisted self-advert anti-replay timestamp — production builds only
@@ -182,6 +202,36 @@ mod ui_task;
 // itself gated on `--features diagnostics` (see that module's doc), so this
 // is a no-op without the feature.
 mod perf;
+// Boot-time board/pin-map diagnostic (`--features diagnostics` only). The
+// module and every line it references compile out of production builds; the
+// formatter itself lives in `firmware_core::board_diag` so its tests run on
+// the host. See that module's doc for the output contract.
+#[cfg(feature = "diagnostics")]
+mod board_diag;
+// Heltec V4 hardware-identify probe (`--features heltec-probe` only).
+//
+// Self-contained by design: `main()` runs this INSTEAD of the normal app when
+// the feature is on, so the UI, radio and dispatcher never start. It
+// never initialises the SX1262, never touches GPIO5 and leaves the FEM PA path
+// disabled — read the module doc before changing anything here. Every line it
+// prints is a timestamp-free `probe:` fact formatted by
+// `firmware_core::heltec_probe` (host-tested).
+#[cfg(feature = "heltec-probe")]
+mod heltec_probe;
+
+// The probe runs on a Heltec V4 and its image carries the `heltec-v4`
+// app-descriptor slug, so it must be compiled against the Heltec board table
+// too. `heltec-probe` enables `board-heltec-v4` (firmware/Cargo.toml), so this
+// guard only fires if that implication is ever removed — and then the probe
+// would be an image labelled heltec-v4 built against the T-Deck's pin table,
+// exactly the mislabelled-build class the descriptor gates exist to close.
+#[cfg(all(feature = "heltec-probe", not(feature = "board-heltec-v4")))]
+compile_error!(
+    "heltec-probe requires board-heltec-v4: the probe runs on a Heltec V4 and its \
+     image is labelled heltec-v4, so it must not be compiled against the T-Deck \
+     board table. Build it with `--features heltec-probe` (which enables \
+     board-heltec-v4) or via firmware/scripts/build-heltec-probe.sh."
+);
 // PIN-menu — pure Rust, no ESP-IDF deps; compiled in ALL builds so that
 // ui/mod.rs can call pin_menu::verify_pin without a #[cfg] gate.
 mod pin_menu;
@@ -258,7 +308,9 @@ static BATTERY_STATUS: std::sync::Mutex<battery::BatteryStatus> =
 static ROOM_CLOCK_SOURCE: std::sync::Mutex<room_session::ClockSource> =
     std::sync::Mutex::new(room_session::ClockSource::None);
 
+#[cfg(not(feature = "board-heltec-v4"))]
 use battery::BatteryDriver;
+use firmware_core::board::Role;
 use firmware_core::region_scope::RegionScope;
 use firmware_core::ui::battery_indicator::level_to_indicator_level;
 use dispatcher::{
@@ -584,28 +636,66 @@ const _: () = assert!(
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() {
+    // Required in every build: patches esp-idf's newlib/std integration and
+    // installs the logger backend. Kept outside the feature branches (and
+    // first, as before) because the probe also uses `std` — stdout, String —
+    // and must run with the patches installed.
     link_patches();
     EspLogger::initialize_default();
 
-    // Serialise the ESP-IDF C logger against the binary frame TX: both share the
-    // USB-Serial-JTAG stdout, and without one lock a radio/UI-thread log line can
-    // interleave mid-frame and corrupt the host's frame parse (list-channels
-    // "no channels configured" defect). Install before any frame-TX thread spawns.
-    // Production builds only — HIL rigs have no host frame protocol.
-    #[cfg(not(feature = "hil"))]
-    serial_console::install();
+    // Hardware-identify probe build: a single early branch so the normal app
+    // below never becomes reachable. Preferred over a second `[[bin]]` because
+    // the esp-idf entry point and `build.rs` assume one binary; see
+    // `heltec_probe`'s module doc for the safety constraints. The `cfg` blocks
+    // are plain blocks (not a second function) so a default build keeps
+    // byte-identical codegen.
+    #[cfg(feature = "heltec-probe")]
+    {
+        heltec_probe::run()
+    }
 
-    log::info!("meshcadet firmware — radio+identity+policy+GPS telemetry bring-up");
-    // Authoritative build identity for the flashed Rust app (firmware git
-    // describe, refreshed every incremental build by build.rs). Use THIS line —
-    // not the esp-idf "App version" boot tag — to confirm `cargo run` landed the
-    // latest build: the esp-idf tag is generated by esp-idf-sys's CMake and can
-    // lag on incremental runs.
-    log::info!("firmware build: {}", env!("MESHCADET_BUILD_VERSION"));
+    #[cfg(not(feature = "heltec-probe"))]
+    {
+        // Serialise the ESP-IDF C logger against the binary frame TX: both share the
+        // USB-Serial-JTAG stdout, and without one lock a radio/UI-thread log line can
+        // interleave mid-frame and corrupt the host's frame parse (list-channels
+        // "no channels configured" defect). Install before any frame-TX thread spawns.
+        // Production builds only — HIL rigs have no host frame protocol.
+        #[cfg(not(feature = "hil"))]
+        serial_console::install();
 
-    if let Err(e) = run() {
-        log::error!("fatal error in run(): {:?}", e);
-        unsafe { esp_idf_svc::sys::esp_restart() };
+        log::info!("meshcadet firmware — radio+identity+policy+GPS telemetry bring-up");
+        // Authoritative build identity for the flashed Rust app (firmware git
+        // describe, refreshed every incremental build by build.rs). Use THIS line
+        // to confirm `cargo run` landed the latest build. The esp-idf
+        // "App version" boot tag is NOT build identity: it is a static per-board
+        // slug from sdkconfig.defaults (`tdeck-plus`; each Heltec overlay restates
+        // it as `heltec-v4`), so it cannot tell two builds of the same board
+        // apart.
+        log::info!("firmware build: {}", env!("MESHCADET_BUILD_VERSION"));
+
+        // Heltec V4 build witness: the `board-heltec-v4` feature plus the
+        // PSRAM mode `scripts/build-heltec-v4.sh` compiled in. The actual
+        // esp_psram size is checked (and logged) later in `run()`; this line
+        // makes the BUILD configuration visible even when that check refuses.
+        #[cfg(feature = "board-heltec-v4")]
+        log::info!(
+            "board: Heltec V4 R2 TFT kit target — build_psram_mode={}",
+            option_env!("MESHCADET_HELTEC_V4_PSRAM_MODE").unwrap_or("unset"),
+        );
+
+        // Boot-time board/pin-map diagnostic (`--features diagnostics` only).
+        // Deliberately before `run()`: no peripheral has been claimed and the UI
+        // task has not been spawned, so a console write here cannot perturb the
+        // render deadline. Prints a stable, timestamp-free block exactly once;
+        // see `board_diag`'s module doc for the format and gating.
+        #[cfg(feature = "diagnostics")]
+        board_diag::print_boot_diagnostic();
+
+        if let Err(e) = run() {
+            log::error!("fatal error in run(): {:?}", e);
+            unsafe { esp_idf_svc::sys::esp_restart() };
+        }
     }
 }
 
@@ -633,6 +723,20 @@ fn send_ui_event(evt_tx: &SyncSender<ui::UiEvent>, dropped: &mut u32, event: ui:
 }
 
 fn run() -> anyhow::Result<()> {
+    // ── CORE-0 INTERRUPT BUDGET: read `docs/interrupt-budget.md` before adding
+    //    a peripheral driver to this function. ────────────────────────────────
+    // Every driver below that installs an ISR (`usb_serial_jtag_driver_install`,
+    // SPI, I2C, LEDC, UART, the GPIO ISR service) takes one non-shared,
+    // level-triggered `LOWMED` CPU interrupt line on the core that calls it —
+    // and core 0 has exactly ELEVEN of them on the ESP32-S3, of which FIVE are
+    // already gone to ESP-IDF startup. Both boards now end the boot at 11/11:
+    // there is no spare line. The Heltec V4 regression this branch fixes was a
+    // single extra allocation (the GPIO ISR service moved ahead of UART1), and
+    // its symptom was a fatal `ESP_ERR_NOT_FOUND` from the *UART* driver.
+    // The machine-checked ledger lives in `firmware_core::interrupt_budget`
+    // (`cargo test -p firmware-core`); add a new consumer there in the same
+    // commit that adds it here.
+
     // 1.5. USB-Serial-JTAG interrupt-driven RX driver (production builds only).
     //
     // With CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y, ESP-IDF startup wires VFS
@@ -706,7 +810,52 @@ fn run() -> anyhow::Result<()> {
     pm::configure_dynamic_frequency_scaling();
 
     let peripherals = Peripherals::take()?;
+    // The pin tokens are intentionally dropped unused: every driver below is
+    // created from the board table's GPIO number via `board_pins`, not from a
+    // `peripherals.pins.gpioNN` token. Dropping them first makes "no token is
+    // used after this line" explicit to a reader, and it is half of the safety
+    // argument for `AnyIOPin::steal` in that module (`board_pins::any_pin`).
+    let _ = peripherals.pins;
     let _sysloop = EspSystemEventLoop::take()?;
+
+    // ADR-0016 slice (d1): the Heltec V4 build checks the memory configuration
+    // the board profile declares against what ESP-IDF actually initialised,
+    // BEFORE any pin is configured. A quad/octal mismatch (wrong sdkconfig
+    // overlay, or an R8 image on an R2 part) must refuse to boot rather than
+    // run the UI against a memory map it did not plan for.
+    //
+    // The returned hold owns the FEM RX-state GPIOs (VFEM/CSD high, CTX low)
+    // and the enabled Vext rail (GPIO36 active LOW) for the rest of the run.
+    // The CTX gate is returned separately because it moves into the radio: only
+    // `Radio::transmit` may raise the PA path, and only for a keyed TX.
+    #[cfg(feature = "board-heltec-v4")]
+    let (_heltec_hold, heltec_fem_tx) = {
+        match board_pins::psram_matches_profile() {
+            Ok((declared, actual)) => log::info!(
+                "board: PSRAM check OK — declared {} bytes, esp_psram reports {} bytes",
+                declared,
+                actual,
+            ),
+            Err(detail) => {
+                log::error!("board: PSRAM MISMATCH — {detail}; refusing to run");
+                loop {
+                    esp_idf_hal::delay::FreeRtos::delay_ms(1000);
+                }
+            }
+        }
+        // Seam checkpoint 1/3: the baseline, before any board pin or rail is
+        // touched. See `psram_seam_report` — the PSRAM heap in this build
+        // starts on the page immediately after the flash `.rodata` mapping, so
+        // this logs the exact addresses and proves the page is usable now.
+        board_pins::psram_seam_report("pre-early-init");
+        let hold = board_pins::heltec_early_init()?;
+        // Seam checkpoint 2/3: after the FEM/Vext pin work, which is the only
+        // code in this build that reconfigures pads the ESP32-S3R2 shares with
+        // its external-memory bus (GPIO33-37 are free only because this build
+        // selects QUAD PSRAM — see `sdkconfig.heltec-v4.defaults`).
+        board_pins::psram_seam_report("post-early-init");
+        hold
+    };
 
     // 2. Load identity
     let nvs_partition = EspDefaultNvsPartition::take()?;
@@ -744,16 +893,24 @@ fn run() -> anyhow::Result<()> {
     let mut contact_display_names: std::collections::HashMap<u8, String> =
         std::collections::HashMap::new();
 
-    // 4. Board peripheral power-enable (BOARD_POWERON = GPIO10).
+    // 4. Board peripheral power-enable (`Role::BoardPowerOn` — BOARD_POWERON).
     //    Must be HIGH before any SPI/UART peripheral traffic, including the
     //    display — moved before the provisioning gate so the display is
     //    initialised on unprovisioned first boot (§A acceptance).
-    let mut board_power = PinDriver::output(peripherals.pins.gpio10)?;
-    board_power.set_high()?;
-    esp_idf_hal::delay::FreeRtos::delay_ms(100); // rail + TCXO settle
-    let _board_power = board_power; // hold HIGH for program lifetime
+    //
+    //    The Heltec V4 has no `BoardPowerOn` GPIO: its rail sequencing is the
+    //    FEM-hold + Vext sequence `board_pins::heltec_early_init` already ran
+    //    above (Vext on GPIO36 is ACTIVE LOW).
+    #[cfg(not(feature = "board-heltec-v4"))]
+    let _board_power = {
+        let mut board_power = board_pins::output(Role::BoardPowerOn)?;
+        board_power.set_high()?;
+        esp_idf_hal::delay::FreeRtos::delay_ms(100); // rail + TCXO settle
+        board_power // hold HIGH for program lifetime
+    };
 
-    // 5a. SPI2 bus driver — shared between radio (CS=GPIO9) and LCD (CS=GPIO12).
+    // 5a. SPI2 bus driver — shared between the radio and LCD devices (each has
+    //     its own chip-select; see `Role::RadioCs` / `Role::LcdCs`).
     //     Declared here (before the display init below) so its lifetime covers
     //     both the LCD SpiDeviceDriver and the radio SpiDeviceDriver
     //     (registered immediately below, step 5b).
@@ -775,9 +932,9 @@ fn run() -> anyhow::Result<()> {
     // newtype fallback exists if CI disagrees.
     let spi_driver: &'static SpiDriver<'static> = Box::leak(Box::new(SpiDriver::new(
         peripherals.spi2,
-        peripherals.pins.gpio40,          // SCK
-        peripherals.pins.gpio41,          // MOSI
-        Some(peripherals.pins.gpio38),    // MISO
+        board_pins::pin(Role::RadioSck),         // SCK  (shared radio/LCD bus)
+        board_pins::pin(Role::RadioMosi),        // MOSI (shared radio/LCD bus)
+        Some(board_pins::pin(Role::RadioMiso)),  // MISO (shared radio/LCD bus)
         &SpiDriverConfig::new(),
     )?));
 
@@ -792,7 +949,7 @@ fn run() -> anyhow::Result<()> {
     // handle is simply held until then.
     let spi_device = SpiDeviceDriver::new(
         spi_driver,
-        Some(peripherals.pins.gpio9),      // CS
+        Some(board_pins::pin(Role::RadioCs)), // CS
         &SpiConfig::new().baudrate(8u32.MHz().into()),
     )?;
 
@@ -809,11 +966,13 @@ fn run() -> anyhow::Result<()> {
     // to every device registered on a bus regardless of which task/core
     // issues the transaction (see docs/perf/spi2-arbitration-r1.md Q1).
     //
-    // Touch IC: GT911, I2C1, SDA=GPIO18, SCL=GPIO8.
-    // Buzzer: onboard I2S speaker, WS=GPIO5 / BCK=GPIO7 / DOUT=GPIO6 (I2S0).
+    // Touch IC: GT911, I2C1, shared with the ESP32-C3 keyboard co-processor
+    // (`Role::TouchSda` / `Role::TouchScl`).
+    // Buzzer: onboard I2S speaker, I2S0, `Role::I2sWs` / `Role::I2sBck` /
+    // `Role::I2sDout`.
     // CORRECTION: earlier revisions of
     // this comment claimed a passive piezo on GPIO46 driven via LEDC PWM.
-    // That hardware does not exist on the T-Deck / T-Deck Plus — GPIO46 is
+    // That hardware does not exist on the T-Deck / T-Deck Plus — that pin is
     // the keyboard co-processor's interrupt line (`BOARD_KEYBOARD_INT` per
     // LilyGo's own `utilities.h`), not a buzzer. The board's actual — and
     // only — audio-output path is the I2S peripheral driving the onboard
@@ -843,43 +1002,95 @@ fn run() -> anyhow::Result<()> {
     // headless-fallback contract this preserves.
     #[cfg(not(feature = "hil"))]
     let (evt_tx, cmd_rx): (SyncSender<ui::UiEvent>, Receiver<ui::UiCommand>) = {
-        // ── I2C1 for GT911 capacitive touch ─────────────────────────────────
+        // ── I2C for touch ───────────────────────────────────────────────────
         // Bus clock = 100 kHz (standard mode), NOT 400 kHz fast mode.
         //
-        // This bus is SHARED by the GT911 touch IC (0x5D) and the ESP32-C3
-        // keyboard co-processor (0x55).  The GT911 is a hardware IC rated for
-        // fast mode and ACKs fine at 400 kHz — so "touch works at 400 kHz" does
-        // NOT clear the keyboard.  The C3 keyboard is a firmware I2C *slave*
-        // (LilyGo's keyboard firmware) and LilyGo's own reference brings the
-        // bus up at the Wire default (100 kHz) — it is only proven at standard
-        // mode.  A 400 kHz clock the C3 slave cannot service presents host-side
-        // as ESP_ERR_TIMEOUT / no-ACK at 0x55 while touch keeps working: the
-        // exact reported symptom.  Standard mode is within GT911 spec, so the
-        // only cost is slightly slower touch transactions (sub-ms, imperceptible
-        // in the cooperative UI loop).
+        // T-Deck Plus: this bus is SHARED by the GT911 touch IC (0x5D) and the
+        // ESP32-C3 keyboard co-processor (0x55).  The GT911 is a hardware IC
+        // rated for fast mode and ACKs fine at 400 kHz — so "touch works at
+        // 400 kHz" does NOT clear the keyboard.  The C3 keyboard is a firmware
+        // I2C *slave* (LilyGo's keyboard firmware) and LilyGo's own reference
+        // brings the bus up at the Wire default (100 kHz) — it is only proven
+        // at standard mode.  A 400 kHz clock the C3 slave cannot service
+        // presents host-side as ESP_ERR_TIMEOUT / no-ACK at 0x55 while touch
+        // keeps working: the exact reported symptom.  Standard mode is within
+        // GT911 spec, so the only cost is slightly slower touch transactions
+        // (sub-ms, imperceptible in the cooperative UI loop).
+        //
+        // Heltec V4 TFT kit: CHSC6x at 0x2E on SDA 47 / SCL 48. The owner's
+        // probe scanned this bus at 100 kHz and got an ACK, so the same
+        // standard-mode clock is the proven setting here too.
+        #[cfg(not(feature = "board-heltec-v4"))]
         let i2c1_result = I2cDriver::new(
             peripherals.i2c1,
-            peripherals.pins.gpio18,        // SDA
-            peripherals.pins.gpio8,         // SCL
+            board_pins::pin(Role::TouchSda), // SDA
+            board_pins::pin(Role::TouchScl), // SCL
+            &I2cConfig::new().baudrate(100_000u32.Hz()),
+        );
+        // The owner's probe brought the CHSC6x bus up on the first I2C
+        // controller (`peripherals.i2c0`, SDA 47 / SCL 48 at 100 kHz); use
+        // that same controller rather than the T-Deck's i2c1.
+        #[cfg(feature = "board-heltec-v4")]
+        let i2c1_result = I2cDriver::new(
+            peripherals.i2c0,
+            board_pins::pin(Role::TouchSda), // SDA 47
+            board_pins::pin(Role::TouchScl), // SCL 48
             &I2cConfig::new().baudrate(100_000u32.Hz()),
         );
 
-        // ── LCD SPI device — shares SPI2 (same bus as radio, CS=GPIO12) ─────
+        // ── LCD SPI device ──────────────────────────────────────────────────
         // Registration only (like the radio's `spi_device` above); the
         // fallible display BRING-UP transactions run on `ui_task` itself.
+        //
+        // T-Deck Plus: shares SPI2 with the radio (GPIO40/41/38, MISO present).
+        //
+        // Heltec V4 TFT kit: a separate write-only SPI3 bus — SCK 17, MOSI 33,
+        // **no MISO** (the 3-wire kit leaves it disconnected). The bus is
+        // leaked to `'static` for the same reason as the T-Deck's, so the LCD
+        // device has the identical `SpiDeviceDriver<'static, &'static
+        // SpiDriver<'static>>` type and `UiHardware`/`ui_task` need no
+        // board-specific device type.
+        #[cfg(not(feature = "board-heltec-v4"))]
         let lcd_spi_result = SpiDeviceDriver::new(
             spi_driver,
-            Some(peripherals.pins.gpio12), // LCD CS
-            &SpiConfig::new().baudrate(40u32.MHz().into()),
+            Some(board_pins::pin(Role::LcdCs)), // LCD CS
+            &SpiConfig::new().baudrate(
+                crate::ui::display::DISPLAY_BAUD_HZ.Hz(),
+            ),
         );
+        #[cfg(feature = "board-heltec-v4")]
+        let lcd_spi_result = {
+            let lcd_bus: &'static SpiDriver<'static> = Box::leak(Box::new(SpiDriver::new(
+                peripherals.spi3,
+                board_pins::pin(Role::LcdSck),          // SCK 17
+                board_pins::pin(Role::LcdMosi),         // MOSI 33
+                Option::<AnyIOPin>::None,               // no MISO: write-only kit
+                &SpiDriverConfig::new(),
+            )?));
+            SpiDeviceDriver::new(
+                lcd_bus,
+                Some(board_pins::pin(Role::LcdCs)), // CS 15
+                &SpiConfig::new()
+                    .baudrate(crate::ui::display::DISPLAY_BAUD_HZ.Hz())
+                    .duplex(esp_idf_hal::spi::config::Duplex::Half)
+                    .write_only(true),
+            )
+        };
 
-        let dc  = PinDriver::output(peripherals.pins.gpio11)?; // LCD DC
-        let lcd_rst = PinDriver::output(peripherals.pins.gpio16)?; // LCD RST
-        // Backlight: LEDC PWM on GPIO42 (channel1 / timer1 / 2 kHz / 10-bit / 100% duty).
+        let dc  = board_pins::output(Role::LcdDc)?; // LCD DC
+        let lcd_rst = board_pins::output(Role::LcdRst)?; // LCD RST
+        // Backlight: LEDC PWM on `Role::LcdBacklight` (channel1 / timer1 /
+        // 2 kHz / 10-bit / 100% duty).
         // A plain GPIO set_high() does NOT activate the T-Deck Plus backlight: the
-        // boost converter on GPIO42 needs a PWM switching signal, not static DC.
+        // boost converter on that pin needs a PWM switching signal, not static DC.
         // Channel1 / timer1 are reserved for the backlight; LEDC channel0/timer0
         // are unused by this firmware (the buzzer is I2S, not LEDC — see above).
+        //
+        // Heltec V4 TFT kit: the panel's GPIO21 backlight is digital on/off.
+        // The same LEDC timer/channel objects are constructed only because
+        // `UiHardware` has one shape across boards; `HeltecDisplay::new`
+        // drops them unused and drives the pin as a plain output. PWM dimming
+        // on this panel is unproven, so no duty cycle is fabricated.
         let bl_timer = LedcTimerDriver::new(
             peripherals.ledc.timer1,
             &LedcTimerConfig::new()
@@ -887,17 +1098,22 @@ fn run() -> anyhow::Result<()> {
                 .resolution(esp_idf_hal::ledc::config::Resolution::Bits10),
         )?;
 
-        // ── I2S buzzer — onboard speaker (WS=GPIO5, BCK=GPIO7, DOUT=GPIO6) ──
+        // ── Audible notifications — one sink per board ──────────────────────
         // Independent of the touch/display bring-up below; a failure here
         // degrades to visual-only notifications rather than failing UI init
         // entirely (same graceful-degradation pattern as the keyboard probe).
+        //
+        // T-Deck Plus: the onboard I2S speaker (BCK / WS(LRCK) / DOUT). The
+        // Heltec kit has no I2S speaker and the T-Deck's I2S roles are not
+        // claimed by its table — absent is `None`, not a probe.
+        #[cfg(not(feature = "board-heltec-v4"))]
         let buzzer = match ui::BuzzerDriver::new(
             peripherals.i2s0,
-            peripherals.pins.gpio7, // BCK
-            peripherals.pins.gpio5, // WS (LRCK)
-            peripherals.pins.gpio6, // DOUT
+            board_pins::pin(Role::I2sBck),  // BCK
+            board_pins::pin(Role::I2sWs),   // WS (LRCK)
+            board_pins::pin(Role::I2sDout), // DOUT
         ) {
-            Ok(b) => Some(b),
+            Ok(b) => Some(ui::Buzzer::I2s(b)),
             Err(e) => {
                 log::warn!(
                     "I2S buzzer init failed: {:?} — notifications will be visual-only",
@@ -906,25 +1122,66 @@ fn run() -> anyhow::Result<()> {
                 None
             }
         };
+        // Heltec V4 + TFT kit: the kit's passive piezo on `Role::Buzzer`
+        // (GPIO6), driven by LEDC timer0/channel0 at the notification tone
+        // frequency — see `ui::heltec_buzzer` for the part identification and
+        // why those two LEDC resources are free on this board (the kit's
+        // backlight is a digital GPIO, so the display path drops the
+        // backlight's LEDC timer/channel unused).
+        //
+        // `board_pins::BUZZER_FITTED` is the kit-only gate: the buzzer is an
+        // expansion-kit accessory, not a part on the bare board, so a bare
+        // build must never drive GPIO6 (load unknown) even though the claim
+        // table reserves the role.
+        #[cfg(feature = "board-heltec-v4")]
+        let buzzer = if board_pins::BUZZER_FITTED {
+            match ui::heltec_buzzer::PiezoBuzzer::new(
+                peripherals.ledc.channel0,
+                peripherals.ledc.timer0,
+                board_pins::pin(Role::Buzzer), // GPIO6
+            ) {
+                Ok(b) => Some(ui::Buzzer::Piezo(b)),
+                Err(e) => {
+                    log::warn!(
+                        "buzzer init failed: {:?} — notifications will be visual-only",
+                        e,
+                    );
+                    None
+                }
+            }
+        } else {
+            // Bare-panel build: no kit, no buzzer wire, do not drive the pin.
+            log::info!("buzzer: not fitted on this panel variant — staying silent");
+            None
+        };
 
-        // ── Trackball — roll (Up=GPIO3/Down=GPIO15/Left=GPIO1/Right=GPIO2) +
-        // center click (GPIO0) — a PARALLEL input modality alongside touch and
-        // the physical keyboard. None of
+        // ── Trackball — roll (Up/Down/Left/Right) + center click — a PARALLEL
+        // input modality alongside touch and the physical keyboard. None of
         // these five GPIOs are claimed anywhere else in this firmware's pin
-        // budget (see `ui::trackball` module doc for the full feasibility
-        // check). Independent of the touch/display bring-up below, same
+        // budget (`board_pins::BOUND_ROLES` proves it at compile time — these
+        // roles and every other bound role resolve to pairwise distinct GPIOs;
+        // see `ui::trackball` module doc for the hardware feasibility check).
+        // Independent of the touch/display bring-up below, same
         // graceful-degradation pattern as the buzzer/keyboard probes: a
         // failure here degrades to touch+keyboard-only, not a headless boot.
+        //
+        // The Heltec kit has no trackball; absent is `None`.
+        #[cfg(not(feature = "board-heltec-v4"))]
         let trackball = match ui::trackball::TrackballDriver::new(
-            peripherals.pins.gpio3,  // Up
-            peripherals.pins.gpio15, // Down
-            peripherals.pins.gpio1,  // Left
-            peripherals.pins.gpio2,  // Right
-            peripherals.pins.gpio0,  // Click
+            board_pins::pin(Role::TrackballUp),    // Up
+            board_pins::pin(Role::TrackballDown),  // Down
+            board_pins::pin(Role::TrackballLeft),  // Left
+            board_pins::pin(Role::TrackballRight), // Right
+            board_pins::pin(Role::TrackballClick), // Click
         ) {
             Ok(t) => {
                 log::info!(
-                    "trackball initialised — Up=GPIO3 Down=GPIO15 Left=GPIO1 Right=GPIO2 Click=GPIO0"
+                    "trackball initialised — Up=GPIO{} Down=GPIO{} Left=GPIO{} Right=GPIO{} Click=GPIO{}",
+                    board_pins::gpio(Role::TrackballUp),
+                    board_pins::gpio(Role::TrackballDown),
+                    board_pins::gpio(Role::TrackballLeft),
+                    board_pins::gpio(Role::TrackballRight),
+                    board_pins::gpio(Role::TrackballClick),
                 );
                 Some(t)
             }
@@ -951,6 +1208,15 @@ fn run() -> anyhow::Result<()> {
 
         // Bundled behind one `Box` — not passed as separate by-value
         // arguments — see `ui_task::UiHardware`'s doc for why.
+        //
+        // Seam checkpoint 3/3: every driver this boot registers is in place and
+        // the UI task (whose Slint buffers are the app's first allocations
+        // large enough for `malloc` to place in PSRAM —
+        // `SPIRAM_MALLOC_ALWAYSINTERNAL` is 16384) is about to start. If the
+        // boot dies at the seam after this line, it dies in the UI's own first
+        // PSRAM use, not in board bring-up.
+        #[cfg(feature = "board-heltec-v4")]
+        board_pins::psram_seam_report("pre-ui-spawn");
         ui_task::spawn(
             Box::new(ui_task::UiHardware {
                 i2c1: i2c1_result,
@@ -959,8 +1225,12 @@ fn run() -> anyhow::Result<()> {
                 rst: lcd_rst,
                 backlight_channel: peripherals.ledc.channel1,
                 backlight_timer: bl_timer,
-                backlight_pin: peripherals.pins.gpio42,
+                backlight_pin: board_pins::pin(Role::LcdBacklight),
                 buzzer,
+                // Driver gating: no trackball field on the Heltec build at all — the
+                // driver module is T-Deck-only (see `ui::trackball`'s gated
+                // `mod` declaration), not a permanently-`None` Option.
+                #[cfg(not(feature = "board-heltec-v4"))]
                 trackball,
             }),
             provisioned,
@@ -1195,8 +1465,17 @@ fn run() -> anyhow::Result<()> {
                                 cfg.contacts[i].telemetry_enable,
                             );
                             let hash = cfg.contacts[i].pub_hash();
+                            // Clamp against the backing array (defense in depth):
+                            // `deserialize_config_checked` already rejects a blob
+                            // whose `display_name_len` exceeds `MAX_NAME_LEN`, so a
+                            // config that reaches here is in-bounds by contract —
+                            // but this slice must never be the thing that panics
+                            // at boot (`panic = "abort"` ⇒ boot loop) if some
+                            // future writer bypasses that validator. Same clamp as
+                            // `admin_server`'s QUERY_CONTACTS handler.
                             let display_name = if cfg.contacts[i].display_name_len > 0 {
-                                let len = cfg.contacts[i].display_name_len as usize;
+                                let len = (cfg.contacts[i].display_name_len as usize)
+                                    .min(cfg.contacts[i].display_name.len());
                                 String::from_utf8_lossy(
                                     &cfg.contacts[i].display_name[..len]
                                 ).into_owned()
@@ -1312,7 +1591,9 @@ fn run() -> anyhow::Result<()> {
                                     let kl = (ch.key_len as usize).min(ch.secret.len());
                                     let ch_hash = channel_hash_var(&ch.secret[..kl]);
                                     let name = if ch.name_len > 0 {
-                                        let len = ch.name_len as usize;
+                                        // Clamped for the same reason as the
+                                        // contact display name above.
+                                        let len = (ch.name_len as usize).min(ch.name.len());
                                         String::from_utf8_lossy(&ch.name[..len]).into_owned()
                                     } else {
                                         format!("ch {:02x}", ch_hash)
@@ -1556,15 +1837,20 @@ fn run() -> anyhow::Result<()> {
     //     single-threaded. `spi_device` (this task's exclusively-owned
     //     radio SPI handle) is still in scope from there; only the actual
     //     chip bring-up below is new at this point in `run()`.
-    let rst  = PinDriver::output(peripherals.pins.gpio17)?;
-    let busy = PinDriver::input(peripherals.pins.gpio13, Pull::Floating)?;
-    let dio1 = PinDriver::input(peripherals.pins.gpio45, Pull::Floating)?;
+    let rst  = board_pins::output(Role::RadioRst)?;
+    let busy = board_pins::input(Role::RadioBusy, Pull::Floating)?;
+    let dio1 = board_pins::input(Role::RadioDio1, Pull::Floating)?;
 
-    // D9/D11 SPI2 bus-hold probe (`radio::PIN_SPI_PROBE`, GPIO39/BOARD_SDCARD_CS
-    // — see that constant's doc for the pin choice). `--features diagnostics`
-    // only, so a production build claims no extra GPIO.
-    #[cfg(feature = "diagnostics")]
-    let probe = PinDriver::output(peripherals.pins.gpio39)?;
+    // D9/D11 SPI2 bus-hold probe (`board_pins::spi_probe` — BOARD_SDCARD_CS; see
+    // that function's doc for the pin choice and for why it is the one pin the
+    // board table reserves instead of naming by `Role`). `--features
+    // diagnostics` only, so a production build claims no extra GPIO.
+    //
+    // Not compiled on the Heltec build: the probe pin (T-Deck GPIO39/SD CS) is
+    // the R2 TFT-kit table's GnssRx, so enabling the probe there would fight
+    // UART1. No Heltec diagnostics build exists in this slice.
+    #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
+    let probe = board_pins::spi_probe()?;
 
     // `ESP_PM_APB_FREQ_MAX` lock the radio brackets every SPI2 transaction
     // with (meshcadet-power-optimization Phase 7 — `pm.rs`'s module doc).
@@ -1575,18 +1861,78 @@ fn run() -> anyhow::Result<()> {
         rst,
         busy,
         dio1,
-        #[cfg(feature = "diagnostics")]
+        // Board-selected TX permission: T-Deck = Direct (unchanged); Heltec =
+        // FEM KCT8103L with FemMode::Pa22. The radio drive is the PA-safe
+        // 9 dBm; `Radio::transmit` validates it before any SPI and sequences
+        // CTX/PA path around each keyed TX.
+        board_pins::TX_PATH,
+        board_pins::TCXO,
+        #[cfg(feature = "board-heltec-v4")]
+        heltec_fem_tx,
+        #[cfg(all(feature = "diagnostics", not(feature = "board-heltec-v4")))]
         probe,
         radio_apb_lock,
     )?;
     log::info!("radio initialised");
+    // Bench-critical summary: the antenna target is NOT the radio drive. The
+    // KCT8103L PA path is mandatory on this board (no bypass), so a build that
+    // ever printed 22 here would be overdriving it.
+    #[cfg(feature = "board-heltec-v4")]
+    log::info!(
+        "radio: TX enabled — board antenna target {} dBm via {:?} {:?}, SetTxParams={} dBm (PA clamp); \
+         an antenna must be fitted before transmitting",
+        board_pins::BOARD.profile().antenna_power_dbm,
+        board_pins::FEM,
+        firmware_core::board::FemMode::Pa22,
+        radio::TX_POWER_DBM,
+    );
 
-    // 6. Initialise GPS UART1 (GPIO43 TX, GPIO44 RX; baud auto-probed —
-    //    see below).
+    // Arm continuous RX before the dispatcher exists so a frame that arrives
+    // during the remaining bring-up is demodulated rather than missed. The
+    // dispatcher's `try_receive` keeps this armed; `ensure_continuous_rx` only
+    // re-issues SetRx after a TX/CAD pass clears it. Heltec only: the T-Deck
+    // path already reaches the same state on its first `try_receive`.
+    #[cfg(feature = "board-heltec-v4")]
+    {
+        radio.start_continuous_rx()?;
+        log::info!("radio: continuous RX armed (SetRx 0xFFFFFF) — listening for frames");
+    }
+
+    // 5.9. GNSS module power/reset bring-up — BEFORE the UART is opened.
+    //
+    // Ordering is the contract (`firmware_core::gnss_power::bring_up_plan`):
+    // reset held → enable asserted → settle → standby released (awake) → reset
+    // pulse → settle. Only after that is UART1 constructed, so no command and
+    // no parse can precede a powered, out-of-reset, awake module.
+    //
+    // Heltec V4: drives `Role::GnssEn` (34), `Role::GnssRst` (42) and
+    // `Role::GnssStandby` (40) with the active levels sourced in
+    // `firmware_core::board::GnssPowerLines`. Without this the module's power
+    // gate is never asserted, the receiver never runs, the UART sees silence
+    // forever and the GPS screen shows "never" — the field symptom this
+    // closes.
+    //
+    // T-Deck Plus: `firmware_core::board::gnss_power(TDeckPlus)` is
+    // `GnssPower::AlwaysPowered`, the plan is empty and `bring_up` constructs
+    // no `PinDriver` at all — that board gains no GPIO write, by construction
+    // rather than by care. Same for a board whose control-line polarity is not
+    // sourced (`GnssPower::Unsourced`, fail closed, loud log).
+    let gnss_power = crate::gnss_power::GnssPowerControl::bring_up(
+        firmware_core::board::gnss_power(board_pins::BOARD),
+    )?;
+
+    // 6. Initialise GPS UART1 (`Role::GnssTx` / `Role::GnssRx`; baud
+    //    auto-probed — see below).
+    //
+    // ORDERING CONTRACT (interrupt budget): UART1's `esp_intr_alloc` is the
+    // board's last free core-0 `LOWMED` line, so nothing may take one ahead of
+    // this step — in particular the radio's DIO1 GPIO ISR service is armed
+    // lazily on the first `wait_high`, not in `Radio::init` (see
+    // `docs/interrupt-budget.md` and `radio::GpioDio1Wait`).
     //
     // The console has been redirected to USB-Serial-JTAG via
-    // `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in sdkconfig.defaults, so
-    // GPIO43/44 are free for UART1.
+    // `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in sdkconfig.defaults, so the
+    // GNSS UART pins are exclusively available for UART1.
     //
     // The UART is opened at `GPS_BAUD` (= `GPS_BAUD_CANDIDATES[0]`, 9600) but
     // GpsDriver::new() immediately determines the actual rate the module on
@@ -1603,12 +1949,15 @@ fn run() -> anyhow::Result<()> {
     // detected rate is the L76K's, or the u-blox `$PUBX,40` sequence
     // otherwise — see `gps::L76K_INIT_COMMANDS`'s doc for why an init
     // sequence is required at all (this fixed a real-world "receiver emits
-    // zero NMEA sentences" defect).
+    // zero NMEA sentences" defect). The Heltec V4 differs on purpose: it
+    // listens first and only escalates through those families while the
+    // receiver is silent, so a module that already emits GGA/RMC is never
+    // sent a family-specific command — see `gps::heltec_identify_and_init`.
     let uart_config = UartConfig::new().baudrate(gps::GPS_BAUD.Hz());
     let gps_uart = UartDriver::new(
         peripherals.uart1,
-        peripherals.pins.gpio43,          // TX: ESP → GPS RX
-        peripherals.pins.gpio44,          // RX: GPS TX → ESP
+        board_pins::pin(Role::GnssTx),    // TX: ESP → GPS RX
+        board_pins::pin(Role::GnssRx),    // RX: GPS TX → ESP
         Option::<AnyIOPin>::None,         // CTS unused (no flow control on either module variant)
         Option::<AnyIOPin>::None,         // RTS unused
         &uart_config,
@@ -1618,15 +1967,23 @@ fn run() -> anyhow::Result<()> {
     // ACTIVE window (meshcadet-power-optimization Phase 7 — `pm.rs`'s
     // module doc; constraint P1, the UART baud divisor is APB-derived).
     let gps_apb_lock = pm::ApbFreqMaxLock::create(b"gps_apb\0")?;
-    let mut gps = GpsDriver::new(gps_uart, now0, nvs_partition.clone(), gps_apb_lock);
+    let mut gps = GpsDriver::new(
+        gps_uart,
+        now0,
+        nvs_partition.clone(),
+        gps_apb_lock,
+        gnss_power,
+    );
     log::info!(
-        "GPS UART1 initialised — GPIO43 TX / GPIO44 RX / baud auto-detected (cached in NVS; \
+        "GPS UART1 initialised — GPIO{} TX / GPIO{} RX / baud auto-detected (cached in NVS; \
          see \"GPS: baud\" log lines above) (active window: {}s every {}s duty cycle)",
+        board_pins::gpio(Role::GnssTx),
+        board_pins::gpio(Role::GnssRx),
         gps::GPS_ACTIVE_WINDOW_MS / 1000,
         (gps::GPS_ACTIVE_WINDOW_MS + gps::GPS_QUIET_INTERVAL_MS) / 1000,
     );
 
-    // 6.5. Initialise the battery ADC (GPIO4 / BOARD_BAT_ADC — see `battery.rs`
+    // 6.5. Initialise the battery ADC (`Role::BatteryAdc` — see `battery.rs`
     // module docs for the hardware-feasibility rationale: plain ADC voltage
     // divider, no PMU/fuel-gauge IC, no pin collision). Propagates on failure,
     // matching this boot sequence's existing convention for peripheral
@@ -1634,9 +1991,23 @@ fn run() -> anyhow::Result<()> {
     // `nvs_partition` so `settled_mv` can be restored/persisted under the
     // `mc_cfg` provisioning namespace (see `battery.rs`'s "NVS layout"
     // section) — same `.clone()` convention as `GpsDriver::new` above.
+    #[cfg(not(feature = "board-heltec-v4"))]
     let mut battery = BatteryDriver::new(
         peripherals.adc1,
-        peripherals.pins.gpio4,
+        board_pins::battery_adc(),
+        now0,
+        nvs_partition.clone(),
+    )?;
+    // Heltec V4: ADC1_CH0 on GPIO1 through the switched 390k/100k divider
+    // (schematic HTIT-WB32LAF_V4.3, block "LiPo electtricity&Vext Ctrl"),
+    // enabled by ADC_Ctrl GPIO37 only while sampling. See
+    // `firmware_core::battery_heltec` for the ratio derivation and the
+    // optional NVS calibration factor.
+    #[cfg(feature = "board-heltec-v4")]
+    let mut battery = battery::HeltecBatteryDriver::new(
+        peripherals.adc1,
+        board_pins::battery_adc(),
+        board_pins::output(Role::AdcCtrl)?,
         now0,
         nvs_partition.clone(),
     )?;
@@ -2716,7 +3087,35 @@ fn run() -> anyhow::Result<()> {
         // a blocking `FreeRtos::delay_ms(backoff_ms)` here. The loop still
         // falls through to RX poll and `ui.step()` every iteration during the
         // gate instead of stalling the whole thread.
-        if txq.has_pending() && now >= cad_backoff_until_ms {
+        //
+        // Heltec only: a conservative blocking low-voltage guard. The divider
+        // ratio comes from Heltec's published schematic, so unlike the old
+        // stub this is a real measurement basis; the guard still fails open
+        // while the meter is boot-settling or external power is present. The
+        // T-Deck path is deliberately left unguarded (`battery_tx_allowed` is
+        // always true) so its behaviour is byte-for-byte unchanged.
+        #[cfg(feature = "board-heltec-v4")]
+        let battery_tx_allowed = battery::tx_voltage_allows(&battery.status());
+        #[cfg(not(feature = "board-heltec-v4"))]
+        let battery_tx_allowed = true;
+
+        #[cfg(feature = "board-heltec-v4")]
+        if !battery_tx_allowed && txq.has_pending() && now >= cad_backoff_until_ms {
+            let status = battery.status();
+            let backoff_ms = 10_000u64;
+            log::warn!(
+                "TX blocked: pack {} mV is below the {} mV low-voltage guard \
+                 (raw {} mV, {}%; frame retained, retry in {}ms)",
+                status.held_raw_mv,
+                battery::TX_LOW_VOLTAGE_BLOCK_MV,
+                status.raw_mv,
+                status.percent,
+                backoff_ms,
+            );
+            cad_backoff_until_ms = now + backoff_ms;
+        }
+
+        if txq.has_pending() && now >= cad_backoff_until_ms && battery_tx_allowed {
             // Timed narrowly around the CAD call itself (not the whole
             // `if txq.has_pending() ...` block, which also does bookkeeping
             // that isn't "CAD" and only sometimes runs at all) — see
@@ -2773,10 +3172,11 @@ fn run() -> anyhow::Result<()> {
                     if n > 0 {
                         let payload_type = (tx_frame[0] >> 2) & 0x0F;
                         // RELEASE-LIVE policy enforcement (not a `debug_assert!`,
-                        // which `[profile.release]` — root `Cargo.toml` — compiles
-                        // to a no-op, since `debug-assertions` is not enabled
-                        // there): "MeshCadet never emits an ADVERT" must hold in
-                        // shipped firmware, not just debug builds.
+                        // which fires in no firmware profile: `firmware/Cargo.toml`
+                        // sets `debug-assertions = false` in `[profile.dev]` and
+                        // release does not enable them): "MeshCadet never emits an
+                        // ADVERT" must hold in shipped firmware, not just in
+                        // host tests that happen to run with assertions on.
                         // `PolicyFilter::is_advert_type` itself is unmodified; only
                         // this guard around it is new. A frame that ever reaches
                         // here with an ADVERT payload_type is a policy violation in

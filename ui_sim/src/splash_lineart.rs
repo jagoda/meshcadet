@@ -32,9 +32,10 @@ slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
     import { MascotBob, SpaceBackdrop, PlanetHorizon } from "../../firmware/src/ui/motifs.slint";
 
-    export component SplashLineartUi inherits Window {
-        width: 320px;
-        height: 240px;
+    export component SplashScreenUi inherits Window {
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // `SpaceBackdrop` no longer carries a default `source` (production
@@ -56,6 +57,11 @@ slint::slint! {
         in-out property <float> ring1_opacity: 0.85;
         in-out property <float> ring2_size_px: 20;
         in-out property <float> ring2_opacity: 0.85;
+
+        animate ring1_size_px { duration: 850ms; easing: ease-out-quad; iteration-count: -1; }
+        animate ring1_opacity { duration: 850ms; easing: ease-out-quad; iteration-count: -1; }
+        animate ring2_size_px { duration: 850ms; delay: 300ms; easing: ease-out-quad; iteration-count: -1; }
+        animate ring2_opacity { duration: 850ms; delay: 300ms; easing: ease-out-quad; iteration-count: -1; }
 
         VerticalLayout {
             alignment: center;
@@ -112,7 +118,7 @@ slint::slint! {
                 }
             }
 
-            title_row := Text {
+            Text {
                 text: "MeshCadet";
                 opacity: title_opacity;
                 font-size: Theme.size-display;
@@ -121,7 +127,7 @@ slint::slint! {
                 horizontal-alignment: center;
             }
 
-            version_row := Text {
+            Text {
                 text: version_str;
                 opacity: version_opacity;
                 font-size: Theme.size-preview;
@@ -160,7 +166,7 @@ impl Platform for SplashLineartPlatform {
 pub struct SplashLineartFrame {
     window: Rc<MinimalSoftwareWindow>,
     #[allow(dead_code)] // kept alive for the duration of the frame's window
-    ui: SplashLineartUi,
+    ui: SplashScreenUi,
 }
 
 impl SplashLineartFrame {
@@ -174,8 +180,8 @@ impl SplashLineartFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = SplashLineartUi::new().expect("SplashLineartUi::new");
-        ui.show().expect("SplashLineartUi::show");
+        let ui = SplashScreenUi::new().expect("SplashScreenUi::new");
+        ui.show().expect("SplashScreenUi::show");
 
         SplashLineartFrame { window, ui }
     }

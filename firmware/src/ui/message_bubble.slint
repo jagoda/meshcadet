@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// message_bubble.slint — one message row (bubble + ack + timestamp), shared by
+// every device frame's message-view composition.
+//
+// # Why this is its own file
+//
+// Same rationale as `contact_row.slint`'s module doc: the incoming device is a
+// PORTRAIT 240x320 touch-only board, the T-Deck Plus is landscape 320x240, and
+// the two frames are TRANSPOSES rather than scales. The bubble's structure
+// lives here once; each orientation's screen picks the numbers. Every
+// dimension/gutter/type size below defaults to today's verified T-Deck
+// landscape value, so `message_view.rs` renders byte-for-byte as before when it
+// overrides nothing.
+//
+// # Variant + optional name line
+//
+// `is_ours` selects the outgoing variant: the bubble hugs the right edge, the
+// ack checkmark appears, and the fill is the `nebula-violet` own-message tint.
+// Anything else is the incoming variant, flush left, `surface-raised`.
+// `from_name` is the OPTIONAL boundary/name line — empty for DMs, sent
+// messages, and channel messages with no parseable `"<name>: "` prefix. When
+// non-empty the name renders bold, inline, ahead of the body, in a
+// horizontally-flowing pair so it reads as one line of text.
+//
+// # Bubble max width is the gutters
+//
+// There is deliberately no separate `max-width` property: the row's
+// `padding-left`/`padding-right` ARE the width constraint, because the bubble
+// is a layout child that grows to fill whatever the paddings leave. A portrait
+// frame narrows the bubble by raising `gutter-wide`; it never needs a second
+// knob, and a redundant `max-width` binding would have to be kept consistent
+// with the gutters by hand.
+//
+// # Status indicator: one glyph, colour is the signal
+//
+// `delivery_state` is tri-state — 0 = Pending (grey), 1 = Acked (accent blue),
+// 2 = Undelivered (`Theme.alert` red) — and the glyph is ALWAYS a single "✓".
+// There is no double-check glyph and no separate in-flight indicator; the
+// colour animation (`animate color`) is the only live-state transition. Do not
+// reintroduce a ✓✓ variant: `firmware-core::ui::message_view::
+// MessageItem::delivery_state`'s doc and the message-view module doc both pin
+// colour-as-sole-signal as the contract.
+//
+// # Mention tint
+//
+// `mention_tier` (highest `protocol::mention::MentionTier` found in `text`):
+// 0 = no mention, 1 = another node's `@name`, 2 = a mention of THIS node's own
+// name. Tier 2 fills the bubble with a brighter, mention-specific accent
+// (`self-mention-fill`, a documented off-`Theme` literal — see below) and a
+// matching 2px border; tier 1 keeps the normal fill plus a 1px accent border;
+// tier 0 is pixel-identical to pre-mention rendering (no border, unchanged
+// fill). This is the documented fallback for Slint 1.16's lack of inline
+// rich-text runs.
+import { Theme } from "theme.slint";
+
+export component MessageBubble {
+    // ── Content ────────────────────────────────────────────────────────────
+    in property <string> text;
+    // See this file's module doc: empty == no boundary/name line.
+    in property <string> from_name;
+    in property <string> time_str;
+    // Outgoing/incoming variant selector.
+    in property <bool>   is_ours;
+    // Tri-state delivery status — see this file's module doc.
+    in property <int>    delivery_state;
+    in property <int>    mention_tier;
+
+    // ── Geometry — T-Deck landscape (320x240) defaults ─────────────────────
+    // The wide gutter is the bubble's max-width constraint (see this file's
+    // module doc); the narrow gutter is the inset on the bubble's own edge.
+    in property <length> gutter-wide: 48px;
+    in property <length> gutter-narrow: 8px;
+    in property <length> bubble-radius: 10px;
+    in property <length> bubble-padding-left: 20px;
+    in property <length> bubble-padding-right: 20px;
+    in property <length> bubble-padding-top: 6px;
+    in property <length> bubble-padding-bottom: 6px;
+    // Gap between the bubble and the ack checkmark (they are layout siblings,
+    // so the ack sits outside the coloured box instead of inside its padding).
+    in property <length> ack-gap: 6px;
+    // Gap between the bubble+ack row and the timestamp caption below it.
+    in property <length> line-gap: 2px;
+    // Gap between the bold `from_name` run and the body run.
+    in property <length> name-gap: 4px;
+    in property <length> mention-border-width: 1px;
+    in property <length> self-mention-border-width: 2px;
+
+    // ── Type scale — T-Deck defaults, all `Theme` tokens (see `theme.slint`'s
+    // PIXEL_SIZES sync invariant: a portrait frame must pick another
+    // *registered* size, never an unregistered literal) ────────────────────
+    in property <length> body-font-size: Theme.size-body;
+    in property <int>    name-font-weight: 700;
+    in property <length> caption-font-size: Theme.size-caption;
+    in property <length> ack-font-size: Theme.size-caption;
+
+    // ── Palette roles ──────────────────────────────────────────────────────
+    // `own-fill` is `nebula-violet` — `theme.slint`'s own doc names that token
+    // for exactly this role ("own-message bubble tint").
+    in property <color> own-fill: Theme.nebula-violet;
+    in property <color> other-fill: Theme.surface-raised;
+    // The one literal this markup leaves un-tokenized: the frozen `Theme`
+    // palette was named off the app's pre-mention colour inventory and has no
+    // slot for this newer, mention-specific accent — it isn't a
+    // near-duplicate of any of the twelve tokens (unlike `#1a4a6b`, which the
+    // theme pass's own fold table names as a `select` duplicate). Kept literal
+    // and named here instead of inventing a same-value token, flagged as a
+    // contract-amendment candidate for a later acceptance sweep.
+    in property <color> self-mention-fill: #0d3a52;
+    in property <color> mention-border-color: Theme.brand-signal;
+    in property <color> body-color: Theme.text-primary;
+    in property <color> time-color: Theme.text-secondary;
+    in property <color> ack-pending-color: Theme.text-secondary;
+    in property <color> ack-acked-color: Theme.brand-signal;
+    in property <color> ack-undelivered-color: Theme.alert;
+
+    height: content.preferred-height;
+
+    content := HorizontalLayout {
+        alignment: is_ours ? end : start;
+        padding-left:  is_ours ? gutter-wide : gutter-narrow;
+        padding-right: is_ours ? gutter-narrow : gutter-wide;
+
+        VerticalLayout {
+            spacing: line-gap;
+
+            // Bubble + ack sit side by side in this row (not stacked), so the
+            // ack glyph renders beside the message but as a *sibling* of the
+            // coloured Rectangle — outside its bounds — instead of inside its
+            // padding box.
+            //
+            // `alignment: center` is what keeps short/single-glyph messages
+            // from skewing left: with the default (Stretch) box alignment, a
+            // row whose children all have a stretch factor of 0 still gets
+            // force-grown to fill any slack space (Slint's box-layout solver
+            // treats an all-zero-stretch set as equal-weighted rather than
+            // fixed-size — see i-slint-core's `adjust_items` fallback), so a
+            // single character was being stretched into a wide box and
+            // rendered flush left inside it. Centering the row keeps the
+            // bubble (and the ack glyph beside it) at natural size, centred as
+            // a group, whenever there's slack to redistribute. Long/wrapped
+            // messages that already consume all available width have no slack,
+            // so they're unaffected. This centring lived one level deeper (on
+            // the row *inside* the Rectangle) before the ack moved out; it's
+            // needed here now because this row — not the Rectangle's inner row
+            // — is the one that inherits the slack from VerticalLayout.
+            HorizontalLayout {
+                alignment: center;
+                spacing: ack-gap;
+
+                Rectangle {
+                    background: mention_tier == 2
+                        ? self-mention-fill
+                        : (is_ours ? own-fill : other-fill);
+                    border-radius: bubble-radius;
+                    border-width: mention_tier == 0
+                        ? 0px
+                        : (mention_tier == 2 ? self-mention-border-width : mention-border-width);
+                    border-color: mention-border-color;
+
+                    // Padding properties only take effect on layout elements
+                    // (HorizontalLayout/VerticalLayout/GridLayout) — Slint
+                    // silently ignores them (the compiler emits a warning, not
+                    // an error) when set directly on a Rectangle, which is why
+                    // an earlier padding bump never showed up on-device. This
+                    // inner layout is what actually constrains/insets the text
+                    // width.
+                    HorizontalLayout {
+                        padding-left: bubble-padding-left;
+                        padding-right: bubble-padding-right;
+                        padding-top: bubble-padding-top;
+                        padding-bottom: bubble-padding-bottom;
+
+                        // See this file's module doc: `from_name` empty == no
+                        // boundary/name line.
+                        if from_name == "" : Text {
+                            text: text;
+                            font-size: body-font-size;
+                            color: body-color;
+                            wrap: word-wrap;
+                        }
+                        if from_name != "" : HorizontalLayout {
+                            spacing: name-gap;
+
+                            Text {
+                                text: from_name + ":";
+                                font-size: body-font-size;
+                                font-weight: name-font-weight;
+                                color: body-color;
+                            }
+
+                            Text {
+                                text: text;
+                                font-size: body-font-size;
+                                color: body-color;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
+
+                // Same red the low-battery indicator uses
+                // (`battery_indicator.slint`'s `level == 2 ? Theme.alert` arm),
+                // so "something is wrong" reads as one colour across screens.
+                if is_ours : Text {
+                    text: "✓";
+                    font-size: ack-font-size;
+                    color: delivery_state == 1 ? ack-acked-color : (
+                        delivery_state == 2 ? ack-undelivered-color : ack-pending-color
+                    );
+                    // Smooth colour transition when a live inbound ACK or an
+                    // undelivered timeout/eviction flips this state (see
+                    // `notification.rs`), instead of an instant colour snap —
+                    // the theme's "animate an existing state-driven binding"
+                    // language (`compose.rs`'s send-button precedent), not a
+                    // screen-entry animation.
+                    animate color { duration: 150ms; easing: ease-out; }
+                }
+            }
+
+            // Timestamp caption lives OUTSIDE the bubble's padding box — it
+            // doesn't inflate the coloured Rectangle's height. It sits tight
+            // below the bubble+ack row (`line-gap` above, matching the stack's
+            // own spacing). The ack indicator doesn't live here (see above);
+            // this row is just the time.
+            Text {
+                text: time_str;
+                font-size: caption-font-size;
+                color: time-color;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}

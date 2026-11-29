@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MeshCadet — mesh-radio messaging firmware for the LilyGo T-Deck Plus</title>
-  <meta name="description" content="MeshCadet is a polished, deliberately-limited MeshCore-interop firmware for the LilyGo T-Deck Plus: allowlist-only contacts and channels, guest-only MeshCore Room Server support, no advertising, pull-only telemetry, on a byte-exact MeshCore protocol port." />
+  <title>MeshCadet — mesh-radio messaging firmware for the LilyGo T-Deck Plus and Heltec WiFi LoRa 32 V4</title>
+  <meta name="description" content="MeshCadet is a polished, deliberately-limited MeshCore-interop firmware for two boards — the landscape LilyGo T-Deck Plus and the portrait Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit: allowlist-only contacts and channels, guest-only MeshCore Room Server support, no advertising, pull-only telemetry, on a byte-exact MeshCore protocol port." />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -44,13 +44,19 @@
       <img class="hero-starfield" src="assets/starfield.png" alt="" aria-hidden="true" />
       <div class="wrap hero-inner">
         <div class="hero-copy">
-          <p class="eyebrow">Mission Control // LilyGo T-Deck Plus</p>
+          <p class="eyebrow">Mission Control // LilyGo T-Deck Plus + Heltec WiFi LoRa 32 V4</p>
           <h1>Mesh<span>Cadet</span></h1>
           <p class="tagline">
             A polished, deliberately-limited <strong>MeshCore-interop</strong> firmware —
             a fully compliant citizen on the mesh, with a constrained policy layer
             on top: allowlist-only contacts, no advertising or discovery, pull-only
             telemetry, and a curated emoji set.
+          </p>
+          <p class="boards-note">
+            Two boards, one protocol and policy layer: the landscape
+            <strong>LilyGo T-Deck Plus</strong> (touch, physical keyboard, trackball)
+            and the portrait <strong>Heltec WiFi LoRa 32 V4 R2</strong> with its
+            TFT/touch kit (touch only, with an on-screen keyboard).
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" href="flash.html">Flash firmware</a>
@@ -87,11 +93,13 @@
           <div class="card">
             <img src="assets/planet-corner.png" alt="" aria-hidden="true" />
             <h3>Contacts &amp; Groups touch UI</h3>
-            <p>A Slint touch-screen interface with two tabs: <strong>Contacts</strong>
+            <p>A Slint touch interface with two tabs: <strong>Contacts</strong>
               (direct-message peers) and <strong>Groups</strong> — provisioned
               channels and room-server connections in one unified, visually
               distinguished list — plus a conversation view and a composer
-              with a curated <code>:shortcode:</code> emoji set.</p>
+              with a curated <code>:shortcode:</code> emoji set. Text comes
+              from the T-Deck Plus's physical keyboard or the Heltec's
+              on-screen one.</p>
           </div>
           <div class="card">
             <img src="assets/comet.png" alt="" aria-hidden="true" />
@@ -115,6 +123,13 @@
     <section id="screenshots" class="section section-alt">
       <div class="wrap">
         <h2>See it in action</h2>
+        <p class="section-intro">
+          Both galleries below are host-rendered from the real screen markup,
+          at each device's real frame — the same Slint components the firmware
+          ships, not mock-ups.
+        </p>
+
+        <h3 class="gallery-heading">LilyGo T-Deck Plus — landscape 320&times;240</h3>
         <div class="screenshot-grid">
           <figure class="screenshot-card">
             <img src="assets/screenshot-splash.png" alt="MeshCadet boot splash screen: the radio-logo wordmark, Cadet mascot, and firmware version over a starfield backdrop." width="320" height="240" loading="lazy" />
@@ -137,6 +152,52 @@
             <figcaption>Compose</figcaption>
           </figure>
         </div>
+
+        <h3 class="gallery-heading">Heltec WiFi LoRa 32 V4 R2 + TFT kit — portrait 240&times;320</h3>
+        <p class="gallery-note">
+          Composed for a portrait 240&times;320 frame with a 44&nbsp;px touch
+          floor: with no physical keyboard, Compose is the one landscape screen
+          and it carries the on-screen one.
+        </p>
+        <div class="screenshot-grid screenshot-grid-portrait">
+          <figure class="screenshot-card">
+            <img src="assets/heltec-splash.png" alt="Heltec boot splash, portrait: the radio-logo wordmark and Cadet mascot above the horizon band, with the version line at the bottom of the frame." width="240" height="320" loading="lazy" />
+            <figcaption>Boot splash</figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/heltec-unprovisioned.png" alt="Heltec unprovisioned screen, portrait: the MeshCadet wordmark, an instruction to ask an admin to connect over USB, and the device's full public key wrapped over two lines." width="240" height="320" loading="lazy" />
+            <figcaption>Unprovisioned</figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/heltec-message-view.png" alt="Heltec conversation screen, portrait: a two-person message thread with delivery checkmarks and a full-width Write pill at the bottom." width="240" height="320" loading="lazy" />
+            <figcaption>Conversation</figcaption>
+          </figure>
+          <figure class="screenshot-card screenshot-card-landscape">
+            <img src="assets/heltec-compose-osk.png" alt="Heltec compose screen in landscape, with an on-screen QWERTY keyboard filling the lower half and a draft message above it." width="320" height="240" loading="lazy" />
+            <figcaption>Compose (landscape, on-screen keyboard)</figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/heltec-pin-entry.png" alt="Heltec admin-PIN entry, portrait: a four-dot progress row over a 44-pixel numeric keypad." width="240" height="320" loading="lazy" />
+            <figcaption>Admin PIN entry</figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/heltec-lock.png" alt="Heltec lock screen, portrait: a Locked header with a notification-count badge over the same numeric keypad." width="240" height="320" loading="lazy" />
+            <figcaption>Screen lock</figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/heltec-admin-menu.png" alt="Heltec admin menu, portrait: stacked settings rows, each a label above its control or stepper." width="240" height="320" loading="lazy" />
+            <figcaption>Admin menu</figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/heltec-gps-status.png" alt="Heltec GPS status, portrait: fix state, satellite count, coordinates with their age, and the time-sync row." width="240" height="320" loading="lazy" />
+            <figcaption>GPS status</figcaption>
+          </figure>
+        </div>
+        <p class="muted gallery-footnote">
+          Sample data in every render above. On this board the battery row has
+          no real reading behind it — the voltage divider was never measured —
+          and GPS runs on the shared driver but is unverified here.
+        </p>
       </div>
     </section>
 
@@ -152,9 +213,11 @@
           <li class="step">
             <span class="step-number">1</span>
             <div class="step-body">
-              <h3>Flash your T-Deck Plus</h3>
-              <p>One-click firmware install, straight from this page — no
-                cables to configure, no build to run.</p>
+              <h3>Flash your board</h3>
+              <p>One-click firmware install, straight from this page —
+                <a href="flash.html#which-board">pick your board</a> first
+                (the two images are not interchangeable), then connect over
+                USB.</p>
               <a class="btn btn-primary" href="flash.html">Flash firmware</a>
             </div>
           </li>
@@ -172,13 +235,21 @@
             <span class="step-number">3</span>
             <div class="step-body">
               <h3>Add a contact and start messaging</h3>
-              <p>Scan the on-device QR from a MeshCore companion app, or add
-                a contact straight from the provisioner — then send your
-                first message.</p>
+              <p>Scan the provisioner's contact QR from a MeshCore companion
+                app, or add a contact straight from the provisioner — then
+                send your first message.</p>
               <a class="learn-more" href="https://github.com/jagoda/meshcadet#what-it-does">Learn more in the project docs&nbsp;→</a>
             </div>
           </li>
         </ol>
+        <p class="muted browser-note">
+          No published release carries a Heltec image yet. The release tooling
+          builds one image per board now, and every release so far predates
+          that change — its manifest has no per-board <code>board</code>
+          field, so the flasher refuses it for either board. Build the
+          Heltec image with <code>firmware/scripts/build-heltec-v4.sh</code>
+          until a release includes it.
+        </p>
         <p class="muted browser-note">
           Flashing and provisioning run in the browser over
           <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Serial_API" target="_blank" rel="noopener">Web Serial</a>,
@@ -234,8 +305,8 @@
     <div class="wrap footer-inner">
       <p>
         Licensed <a href="https://github.com/jagoda/meshcadet/blob/main/LICENSE" target="_blank" rel="noopener">GPLv3</a>.
-        MeshCore, MeshCadet, T-Deck, LILYGO, ESP32, Espressif, LoRa, and
-        Semtech are trademarks of their respective owners; use here is
+        MeshCore, MeshCadet, T-Deck, LILYGO, Heltec, ESP32, Espressif, LoRa,
+        and Semtech are trademarks of their respective owners; use here is
         nominative and implies no affiliation or endorsement.
       </p>
       <p class="footer-links">

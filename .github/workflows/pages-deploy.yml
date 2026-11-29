@@ -10,14 +10,17 @@ name: Deploy Pages
 # The `release: published` trigger exists so a newly tagged firmware release
 # (.github/workflows/release.yml) shows up on flash.html's version selector
 # promptly: the build job's "Mirror recent release firmware assets" step
-# below downloads each recent release's manifest.json + merged image into
-# site/firmware/<tag>/ (git-ignored, not committed — see site/README.md)
-# before site/ is uploaded as the Pages artifact, because GitHub Release
-# assets are NOT fetchable cross-origin from Pages (verified live: no
-# Access-Control-Allow-Origin on the release-asset redirect chain — see
-# docs/adr/0006-web-flasher.md). Every ordinary site/**-triggered deploy also
-# re-runs this mirror step, so it self-heals if a release-triggered deploy
-# ever fails partway.
+# below downloads each recent release's manifest.json + PER-BOARD merged
+# images into site/firmware/<tag>/ (git-ignored, not committed — see
+# site/README.md) before site/ is uploaded as the Pages artifact, because
+# GitHub Release assets are NOT fetchable cross-origin from Pages (verified
+# live: no Access-Control-Allow-Origin on the release-asset redirect chain —
+# see docs/adr/0006-web-flasher.md). The `meshcadet-*-merged.bin` /
+# `meshcadet-*-app.bin` globs deliberately cover both the historical
+# unsuffixed T-Deck names and every new `meshcadet-<tag>-<board>-*` asset, so
+# adding a board needs no mirror-pattern change. Every ordinary
+# site/**-triggered deploy also re-runs this mirror step, so it self-heals if
+# a release-triggered deploy ever fails partway.
 #
 # BUT `release: published` never actually fires in practice for THIS repo's
 # releases (confirmed live: zero `event == "release"` runs of this workflow
@@ -120,10 +123,14 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Mirror recent release firmware assets
-        # Populates site/firmware/<tag>/{manifest.json,meshcadet-<tag>-merged.bin,SHA256SUMS}
-        # for flash.html/flash.js — see the workflow header comment above.
+        # Populates site/firmware/<tag>/{manifest.json,meshcadet-*-merged.bin,
+        # SHA256SUMS} for flash.html/flash.js — see the workflow header
+        # comment above. `meshcadet-*-merged.bin` / `meshcadet-*-app.bin` are
+        # globs, so every per-board image a release publishes
+        # (`meshcadet-<tag>-<board>-…`) is mirrored alongside the T-Deck
+        # Plus's historical unsuffixed names without touching these patterns.
         # Also mirrors the app-only Upgrade artifacts (manifest-update.json,
-        # meshcadet-<tag>-app.bin, update-meta.json) added by
+        # meshcadet-<tag>-<board>-app.bin, update-meta.json) added by
         # docs/adr/0008-nondestructive-update-artifacts.md and consumed by
         # docs/adr/0009-two-path-flasher.md's Upgrade path — see the
         # best-effort second `gh release download` call below.
@@ -204,6 +211,30 @@ jobs:
               --pattern 'meshcadet-*-app.bin' \
               --pattern 'update-meta.json' \
               --clobber || true
+
+            # Per-board integrity gate: every asset the mirrored manifest
+            # (Fresh install) and update-meta.json (Upgrade) points at must
+            # actually be present in this same-origin directory — a manifest
+            # with a T-Deck entry but no Heltec image would otherwise ship a
+            # 404 to the flasher. Old board-less manifests still work: this
+            # only checks their declared parts. A legacy release with no
+            # update-meta.json is skipped by the os.path.isfile guard.
+            if ! missing_assets="$(python3 scripts/check-mirrored-release-assets.py "$dest")"; then
+              echo "::warning::${tag} references assets that were not mirrored: ${missing_assets//$'\n'/, } — skipping (not mirrored onto Pages this deploy)"
+              rm -rf "$dest"
+              continue
+            fi
+
+            # Same-origin mirror integrity: verify every mirrored file that
+            # SHA256SUMS lists (--ignore-missing skips the attribution/
+            # licence files this step deliberately doesn't download). A
+            # corrupted or truncated per-board image is a mirror failure, not
+            # something the flasher should discover after the user connects.
+            if ! (cd "$dest" && sha256sum --ignore-missing -c SHA256SUMS >/dev/null); then
+              echo "::warning::${tag}'s mirrored assets do not match SHA256SUMS — skipping (not mirrored onto Pages this deploy)"
+              rm -rf "$dest"
+              continue
+            fi
           done
 
       - name: Configure Pages

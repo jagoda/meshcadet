@@ -51,11 +51,16 @@
 //! | [`ui::compose`]   | `ui::screens::compose::ComposeScreen` (the `slint!{}` view)     |
 //! | [`ui::touch`]     | `ui::touch::TouchDriver` (GT911 I2C driver)                     |
 //! | [`ui::keyboard`]  | `ui::keyboard::KeyboardDriver` + `key_text` (Slint `Key`-coupled; see that module's doc) |
+//! | [`ui::flush_window`] | `firmware/src/ui/display.rs` (the `Display::set_pixels` SPI write + a `debug_assert!` that names, but does not enforce, the in-frame window invariant) |
 //! | [`ui::theme`]     | *(none — this module is already 100% pure)*                    |
 //! | [`gps`]           | `gps::GpsDriver` (UART1, baud probing, NVS baud cache)          |
+//! | [`gnss_power`]   | `firmware::gnss_power` (the three control-line `PinDriver`s + the `FreeRtos` settle waits; the level/order/init decisions are all here) |
 //! | [`inbound_dm`]    | *(none — this module is already 100% pure)*                    |
 //! | [`inbound_replay`] | `firmware/src/main.rs`'s `handle_dm` gate + `inbound_replay_store.rs` (a small dedicated per-contact NVS store) |
 //! | [`battery`]       | `battery::BatteryDriver` (ADC1 sampling)                        |
+//! | [`board`]         | *(none yet — pure pin/profile data; firmware still owns all GPIO setup)* |
+//! | [`interrupt_budget`] | *(none — pure boot-order ledger; the allocations themselves are in `firmware/src/main.rs` + ESP-IDF)* |
+//! | [`heltec_probe`]  | `firmware/src/heltec_probe.rs` (`--features heltec-probe` only): the GPIO/I2C/SPI2 hardware half of the one-flash board-identify probe |
 //! | [`runtime_settings_store`] | `runtime_settings_store::{load, save}` (`EspNvs`)     |
 //! | [`lock_store`]    | `lock_store::{load, save}` (`EspNvs`, `mc_lock` namespace)      |
 //! | [`ui::lock`]      | *(none yet — the Slint lock screen + `UiRuntime` wiring is a later campaign phase)* |
@@ -73,16 +78,29 @@
 
 pub mod advert;
 pub mod battery;
+pub mod battery_heltec;
+pub mod board;
+/// Boot-time board/pin-map diagnostic formatting — `diagnostics` only.
+#[cfg(feature = "diagnostics")]
+pub mod board_diag;
 pub mod config_store;
 pub mod dispatcher;
+pub mod gnss_power;
 pub mod gps;
+/// `heltec-probe` hardware-identify build: output formatting + verdicts.
+#[cfg(feature = "heltec-probe")]
+pub mod heltec_probe;
 pub mod inbound_dm;
 pub mod inbound_replay;
+/// Board interrupt-budget ledger (boot-order `esp_intr_alloc` inventory +
+/// headroom) — see the module doc.
+pub mod interrupt_budget;
 pub mod lock_store;
 pub mod notification;
 pub mod perf;
 pub mod pin_menu;
 pub mod prov_diag;
+pub mod psram_seam;
 pub mod radio_wait;
 pub mod region_admin;
 pub mod region_scope;

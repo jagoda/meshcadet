@@ -4,8 +4,9 @@
 //! checks over `firmware/`, a crate whose own `#[cfg(test)]` blocks are
 //! type-checked but never executed (`harness = false`):
 //!
-//! - **verify-glyphs** — every (codepoint, font-size) pair used in a screen's
-//!   Slint literal is registered and rasterised (see `xtask::check`'s doc).
+//! - **verify-glyphs** — every (codepoint, font-size) pair used in a screen's or
+//!   shared Slint component's literal is registered and rasterised (see
+//!   `xtask::check`'s doc).
 //! - **verify-ui-event-parity** — the room-post notification-surface contract
 //!   in `UiRuntime::handle_event` (see `xtask::ui_event_parity`'s doc).
 //! - **verify-font-table-counts** — each `gen_emoji_font.c` `#define N_*`
@@ -107,6 +108,33 @@
 //!   baseline, failing loudly past a drift threshold (see
 //!   `xtask::partition_budget`'s doc). Run with:
 //!   `cargo run -p xtask --bin xtask -- verify-partition-budget`.
+//!
+//! One command reads a BUILT artifact rather than checked-in source, so it
+//! also has to be named explicitly (there is no binary to scan during a plain
+//! `cargo test`):
+//!
+//! - **verify-app-desc** — reads the `esp_app_desc_t` embedded in a built app
+//!   or merged `.bin` and fails unless its static `version` field is the
+//!   expected per-board slug (see `xtask::app_desc`'s doc; wired into CI's
+//!   firmware job, the per-board build scripts, and
+//!   `firmware/release-container/build.sh`). Name the board rather than the
+//!   bare slug so the expectation comes from one matrix —
+//!   `xtask::board_slug::BOARD_BUILDS` — instead of a literal per call site.
+//!   Run with:
+//!   `cargo run -p xtask --bin xtask -- verify-app-desc --bin <path> --board <name>`,
+//!   or `--expect <slug>` to state the slug explicitly.
+//!
+//! One check guards the sdkconfig files that produce those slugs, so an
+//! omission fails before a build starts rather than at the descriptor gate
+//! afterwards:
+//!
+//! - **verify-board-slugs** — the per-board matrix (`xtask::board_slug`): every
+//!   board's sdkconfig stack (base file, then its overlay, later files winning)
+//!   must resolve to that board's slug, every overlay must state its own
+//!   `CONFIG_APP_PROJECT_VER` rather than inherit the base file's, and every
+//!   checked-in overlay must be claimed by the matrix. Runs in the default
+//!   battery below and standalone — `firmware/release-container/build.sh` calls
+//!   it before building — as well as as a `cargo test`.
 
 use std::process::ExitCode;
 
@@ -157,6 +185,94 @@ fn main() -> ExitCode {
         };
     }
 
+    // `verify-app-desc` cannot join the static battery below: it needs a
+    // built app/merged image, which no `cargo test` produces. Dispatch it
+    // alone so the required `--bin` argument and the board selector get a
+    // usage error instead of a page of source-scan output. The expected slug
+    // is looked up in `xtask::board_slug::BOARD_BUILDS` by `--board <name>`,
+    // so a call site cannot drift from the matrix; `--expect <slug>` states it
+    // explicitly (same field, no matrix lookup).
+    if let Some(pos) = args.iter().position(|a| a == "verify-app-desc") {
+        let mut bin = None;
+        let mut expect = None;
+        let mut board = None;
+        let mut rest = args[pos + 1..].iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--bin" => bin = rest.next().cloned(),
+                "--expect" => expect = rest.next().cloned(),
+                "--board" => board = rest.next().cloned(),
+                other => {
+                    eprintln!("xtask verify-app-desc: unexpected argument {other:?}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let (Some(bin), true) = (bin, expect.is_some() ^ board.is_some()) else {
+            eprintln!(
+                "usage: cargo run -p xtask --bin xtask -- verify-app-desc \
+                 --bin <app-or-merged.bin> --board <{}>\n\
+                 (or --expect <board-slug> to state the expected slug explicitly)",
+                xtask::board_slug::BOARD_BUILDS
+                    .iter()
+                    .map(|b| b.name)
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            );
+            return ExitCode::FAILURE;
+        };
+        let (expected, source) = match (expect, board) {
+            (Some(slug), None) => (slug, "--expect".to_string()),
+            (None, Some(name)) => match xtask::board_slug::build_named(&name) {
+                Some(build) => (
+                    build.slug.to_string(),
+                    format!("xtask::board_slug matrix, board {:?}", build.name),
+                ),
+                None => {
+                    eprintln!(
+                        "xtask verify-app-desc: unknown board {name:?} — known boards: {}",
+                        xtask::board_slug::BOARD_BUILDS
+                            .iter()
+                            .map(|b| b.name)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            // Excluded by the `^` above.
+            _ => unreachable!("exactly one of --expect/--board is present"),
+        };
+        let bytes = match std::fs::read(&bin) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("xtask verify-app-desc: FAILED — could not read {bin}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match xtask::app_desc::verify(&bytes, &expected) {
+            Ok((offset, desc)) => {
+                println!(
+                    "xtask verify-app-desc: OK — {bin}: esp_app_desc.version = {:?} \
+                     (project {:?}, descriptor at {offset:#x}; expected {expected:?} from {source})",
+                    desc.version, desc.project_name
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xtask verify-app-desc: FAILED — {bin}: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // `verify-board-slugs` is host-only and static, but dispatched alone so the
+    // release container can run it as its own fast preflight (and so a human
+    // can print the whole board→slug matrix without the rest of the battery).
+    if args.iter().any(|a| a == "verify-board-slugs") {
+        return verify_board_slugs(&repo_root);
+    }
+
     // `verify-partition-budget` requires the `esp` cross-toolchain and a
     // multi-minute release build (see xtask::partition_budget's module doc
     // for why it can't just join the battery below) — dispatch it alone,
@@ -188,7 +304,7 @@ fn main() -> ExitCode {
 
     let glyph = xtask::check(&repo_root);
     if glyph.is_empty() {
-        println!("xtask verify-glyphs: OK — every (codepoint, size) used in firmware/src/ui/screens/*.rs is covered.");
+        println!("xtask verify-glyphs: OK — every (codepoint, size) used in firmware/src/ui/screens/*.rs and firmware/src/ui/*.slint is covered.");
     } else {
         ok = false;
         eprintln!(
@@ -401,7 +517,8 @@ fn main() -> ExitCode {
     if lock_gate.is_empty() {
         println!(
             "xtask verify-lock-gate: OK — {}'s keyboard/trackball input blocks gate on \
-             `self.locked` before any active-screen-dependent branch.",
+             `self.locked` before any active-screen-dependent branch, and its splash/pending-nav/\
+             deferred-nav dispatches cannot construct a screen over the lock overlay.",
             xtask::lock_gate::UI_MOD_REL_PATH
         );
     } else {
@@ -418,8 +535,9 @@ fn main() -> ExitCode {
     let lock_integrity_fixes = xtask::lock_integrity_fixes::check(&repo_root);
     if lock_integrity_fixes.is_empty() {
         println!(
-            "xtask verify-lock-integrity-fixes: OK — trip_lock fails closed (F2) and \
-             FRAME_SET_LOCK_PIN live-forwards to the UI thread (F1)."
+            "xtask verify-lock-integrity-fixes: OK — trip_lock fails closed (F2), \
+             FRAME_SET_LOCK_PIN live-forwards to the UI thread (F1), and unlock rebuilds the \
+             retained screen before restoring its frame (F4)."
         );
     } else {
         ok = false;
@@ -523,9 +641,88 @@ fn main() -> ExitCode {
         }
     }
 
+    let screen_markup_drift = xtask::screen_markup_drift::check(&repo_root);
+    if screen_markup_drift.is_empty() {
+        println!(
+            "xtask verify-screen-markup-drift: OK — every ui_sim full-markup rig matches its \
+             firmware screen under the documented substitutions."
+        );
+    } else {
+        ok = false;
+        eprintln!(
+            "xtask verify-screen-markup-drift: FAILED — {} violation(s):",
+            screen_markup_drift.len()
+        );
+        for v in &screen_markup_drift {
+            eprintln!("  - {v}");
+        }
+    }
+
+    let board_slugs = xtask::board_slug::check(&repo_root);
+    if board_slugs.is_empty() {
+        println!(
+            "xtask verify-board-slugs: OK — every board build's sdkconfig stack embeds its own \
+             board slug, and every checked-in overlay states CONFIG_APP_PROJECT_VER itself ({}).",
+            xtask::board_slug::BOARD_BUILDS
+                .iter()
+                .map(|b| format!("{}={}", b.name, b.slug))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    } else {
+        ok = false;
+        eprintln!(
+            "xtask verify-board-slugs: FAILED — {} violation(s):",
+            board_slugs.len()
+        );
+        for v in &board_slugs {
+            eprintln!("  - {v}");
+        }
+    }
+
     if ok {
         ExitCode::SUCCESS
     } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// `verify-board-slugs`, dispatched alone: print the board→slug matrix and the
+/// sdkconfig stack each board is built with, then the guard's verdict.
+fn verify_board_slugs(repo_root: &std::path::Path) -> ExitCode {
+    println!("xtask verify-board-slugs: board → slug matrix (xtask::board_slug::BOARD_BUILDS)");
+    for build in xtask::board_slug::BOARD_BUILDS {
+        let stack = match build.overlay {
+            Some(overlay) => format!(
+                "{} + {}/{overlay}",
+                xtask::board_slug::BASE_DEFAULTS_REL,
+                xtask::board_slug::OVERLAY_DIR_REL,
+            ),
+            None => xtask::board_slug::BASE_DEFAULTS_REL.to_string(),
+        };
+        println!(
+            "  {:<13} feature={:<16} slug={:<11} sdkconfig={stack}",
+            build.name,
+            build.cargo_feature.unwrap_or("(default)"),
+            build.slug,
+        );
+    }
+
+    let violations = xtask::board_slug::check(repo_root);
+    if violations.is_empty() {
+        println!(
+            "xtask verify-board-slugs: OK — every overlay states its own CONFIG_APP_PROJECT_VER \
+             and every board's resolved sdkconfig stack embeds its own slug."
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "xtask verify-board-slugs: FAILED — {} violation(s):",
+            violations.len()
+        );
+        for v in &violations {
+            eprintln!("  - {v}");
+        }
         ExitCode::FAILURE
     }
 }

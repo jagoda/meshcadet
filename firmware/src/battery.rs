@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Battery status driver for the LilyGo T-Deck Plus — ADC voltage-divider read.
+//! Battery status drivers — LilyGo T-Deck Plus (plain 2:1 divider) and
+//! Heltec WiFi LoRa 32 V4 (switched 390k/100k divider, ADC_CTRL GPIO37).
 //!
 //! The pure percent/charging-inference model (`BatteryStatus`,
 //! `percent_from_millivolts`, `battery_poll_step`, and the calibration
-//! constants) now lives in [`firmware_core::battery`] so its tests execute
+//! constants) lives in [`firmware_core::battery`] so its tests execute
 //! under `cargo test --workspace` (this crate is a detached, cross-compiled
 //! workspace — see `Cargo.toml`'s doc comment — so a `#[cfg(test)]` block
 //! written here would type-check but never run); see that module's doc for
 //! the full hardware-feasibility writeup, the charge-inflation bug/fix
-//! history, and the ADC-calibration notes. This file keeps only the real
-//! ADC1 read path (`BatteryDriver`) and the NVS `settled_mv` persistence,
-//! both of which need actual hardware. `pub use firmware_core::battery::*;`
+//! history, and the ADC-calibration notes. The Heltec-only arithmetic
+//! (schematic divider, calibration factor, plausibility clamp, blocking TX
+//! floor) lives in [`firmware_core::battery_heltec`] for the same reason.
+//! This file keeps only the real ADC read paths (`BatteryDriver` for the
+//! T-Deck, `HeltecBatteryDriver` for the Heltec) and NVS persistence, both
+//! of which need actual hardware. `pub use firmware_core::battery::*;`
 //! below re-exports the pure half so every existing call site
 //! (`battery::BatteryStatus`, `crate::battery::clamp_raw_mv_for_wire`, …)
 //! resolves unchanged. See `docs/adr/0005-firmware-core-extraction.md`.
@@ -21,23 +25,40 @@
 //! | Namespace | Key        | Type | Contents                              |
 //! |-----------|------------|------|-----------------------------------------|
 //! | `mc_cfg`  | `batt_mv`  | u32  | Last CONFIRMED `settled_mv` (mV)       |
+//! | `mc_cfg`  | `batt_cal` | u32  | Optional calibration factor (permille) |
+//!
+//! `batt_cal` is **optional**: absent means unity (1000). The Heltec meter is
+//! derived from Heltec's published 390k/100k schematic divider, so no
+//! calibration step is required; the key exists only as a field convenience
+//! for a future override. It is read once at boot and clamped to
+//! [`BATTERY_CAL_MIN_PERMILLE`]..[`BATTERY_CAL_MAX_PERMILLE`].
 //!
 //! Deliberately reuses `config_store`'s `mc_cfg` provisioning namespace (this
 //! mission's acceptance line: "reuse the provisioning namespace") rather than
-//! opening a new one — a plain typed scalar under its own key, same shape as
+//! opening a new one — plain typed scalars under their own keys, same shape as
 //! `advert_ts_store.rs`'s `mc_adv`/`ts` u32 counter, just filed under the
 //! existing namespace instead of a fresh one.
 
+use core::borrow::Borrow;
 use std::rc::Rc;
 
 use esp_idf_hal::adc::attenuation::DB_12;
 use esp_idf_hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
 use esp_idf_hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
-use esp_idf_hal::adc::{ADCCH3, ADCU1, ADC1};
-use esp_idf_hal::gpio::Gpio4;
+use esp_idf_hal::adc::{AdcChannel, ADCCH3, ADCU1, ADC1};
+use esp_idf_hal::gpio::ADCPin;
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::adc::attenuation::DB_2_5;
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::adc::ADCCH0;
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::delay::FreeRtos;
+#[cfg(feature = "board-heltec-v4")]
+use esp_idf_hal::gpio::{Output, PinDriver};
 use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
 
 pub use firmware_core::battery::*;
+pub use firmware_core::battery_heltec::*;
 
 // ── Tunables ──────────────────────────────────────────────────────────────────
 
@@ -184,7 +205,13 @@ pub struct BatteryDriver<'d> {
 }
 
 impl<'d> BatteryDriver<'d> {
-    /// Construct the battery driver from the ADC1 peripheral and GPIO4.
+    /// Construct the battery driver from the ADC1 peripheral and the board's
+    /// battery-divider pin (`Role::BatteryAdc`, bound by `crate::board_pins`).
+    ///
+    /// The pin is taken as `impl ADCPin<AdcChannel = ADCCH3<ADCU1>>` rather
+    /// than as the concrete `GpioNN` type, so the divider's GPIO number stays a
+    /// board-table fact instead of a second copy here. `ADC1_CH3` remains this
+    /// module's statement of which ADC channel that divider is wired to.
     ///
     /// Takes one initial sample immediately so `status()` returns real data
     /// from the first call rather than [`BatteryStatus::unknown`]. A failed
@@ -212,7 +239,7 @@ impl<'d> BatteryDriver<'d> {
     /// a second attempt with the pin type available at this call site.
     pub fn new(
         adc1: ADC1<'d>,
-        pin: Gpio4<'d>,
+        pin: impl ADCPin<AdcChannel = ADCCH3<ADCU1>> + 'd,
         now_ms: u64,
         nvs_partition: EspNvsPartition<NvsDefault>,
     ) -> anyhow::Result<Self> {
@@ -407,17 +434,377 @@ impl<'d> BatteryDriver<'d> {
     }
 }
 
-/// Sample the battery ADC channel [`BATTERY_SAMPLES`] times and return the
-/// averaged pack voltage in millivolts (post divider-scaling).
-fn read_battery_mv<'d>(
-    chan: &mut AdcChannelDriver<'d, ADCCH3<ADCU1>, Rc<AdcDriver<'d, ADCU1>>>,
-) -> anyhow::Result<u32> {
+/// Sample an ADC channel `samples` times and return the rounded average in
+/// millivolts. Shared by both board drivers; the caller applies its own
+/// divider scaling.
+fn read_averaged_adc_mv<'d, C, M>(
+    chan: &mut AdcChannelDriver<'d, C, M>,
+    samples: u32,
+) -> anyhow::Result<u32>
+where
+    C: AdcChannel<AdcUnit = ADCU1>,
+    M: Borrow<AdcDriver<'d, ADCU1>>,
+{
     let mut acc: u32 = 0;
-    for _ in 0..BATTERY_SAMPLES {
+    for _ in 0..samples {
         let adc_mv = chan
             .read()
             .map_err(|e| anyhow::anyhow!("battery ADC sample: {:?}", e))? as u32;
         acc += adc_mv;
     }
-    Ok((acc / BATTERY_SAMPLES) * DIVIDER_RATIO)
+    Ok(acc / samples)
+}
+
+/// Sample the T-Deck battery ADC channel [`BATTERY_SAMPLES`] times and return
+/// the averaged pack voltage in millivolts (post divider-scaling).
+fn read_battery_mv<'d>(
+    chan: &mut AdcChannelDriver<'d, ADCCH3<ADCU1>, Rc<AdcDriver<'d, ADCU1>>>,
+) -> anyhow::Result<u32> {
+    Ok(read_averaged_adc_mv(chan, BATTERY_SAMPLES)? * DIVIDER_RATIO)
+}
+
+// ── Heltec WiFi LoRa 32 V4 driver ────────────────────────────────────────────
+
+/// ADC samples averaged per Heltec read. More than the T-Deck's 8 because the
+/// Heltec divider is high-impedance (390k/100k) and is sampled at 2.5 dB
+/// attenuation, where one 12-bit count is ~0.27 mV at the pin (~1.3 mV of
+/// pack voltage).
+#[cfg(feature = "board-heltec-v4")]
+const HELTEC_BATTERY_SAMPLES: u32 = 16;
+
+/// Delay after driving `ADC_Ctrl` (GPIO37) HIGH before sampling. Matches the
+/// settle time in Heltec's own reference flow (and Meshtastic/MeshCore): the
+/// 10 MΩ gate pull-up plus the S9013/AO3401A network needs a few
+/// milliseconds to turn the divider's P-channel MOSFET fully on.
+#[cfg(feature = "board-heltec-v4")]
+const HELTEC_DIVIDER_SETTLE_MS: u32 = 10;
+
+/// Optional NVS calibration-factor key (`mc_cfg`) — see module doc's NVS
+/// layout. Absent = unity; not required for a working meter.
+#[cfg(feature = "board-heltec-v4")]
+const NVS_KEY_BATTERY_CAL_PERMILLE: &str = "batt_cal";
+
+/// Load the optional calibration factor, defaulting to
+/// [`BATTERY_CAL_DEFAULT_PERMILLE`] on a missing key/read error and clamping
+/// an out-of-range stored value.
+#[cfg(feature = "board-heltec-v4")]
+fn load_battery_cal_permille(nvs_partition: &EspNvsPartition<NvsDefault>) -> u32 {
+    let nvs = match EspNvs::new(nvs_partition.clone(), NVS_NAMESPACE, true) {
+        Ok(nvs) => nvs,
+        Err(e) => {
+            log::warn!(
+                "battery(heltec): failed to open NVS namespace for calibration read ({:?}) — using unity factor",
+                e
+            );
+            return BATTERY_CAL_DEFAULT_PERMILLE;
+        }
+    };
+    match nvs.get_u32(NVS_KEY_BATTERY_CAL_PERMILLE) {
+        Ok(Some(stored)) => {
+            let clamped = stored.clamp(BATTERY_CAL_MIN_PERMILLE, BATTERY_CAL_MAX_PERMILLE);
+            if clamped != stored {
+                log::warn!(
+                    "battery(heltec): NVS calibration factor {} permille out of range — clamped to {}",
+                    stored,
+                    clamped,
+                );
+            }
+            clamped
+        }
+        Ok(None) => BATTERY_CAL_DEFAULT_PERMILLE,
+        Err(e) => {
+            log::warn!(
+                "battery(heltec): NVS calibration read failed ({:?}) — using unity factor",
+                e
+            );
+            BATTERY_CAL_DEFAULT_PERMILLE
+        }
+    }
+}
+
+/// One Heltec reading: the averaged ADC-pin millivolts and the pack millivolts
+/// after the schematic divider, optional calibration factor, and plausibility
+/// clamp.
+#[cfg(feature = "board-heltec-v4")]
+struct HeltecSample {
+    adc_mv: u32,
+    pack_mv: u32,
+}
+
+/// Read the Heltec divider: drive `ADC_Ctrl` HIGH, settle, average
+/// [`HELTEC_BATTERY_SAMPLES`] ADC samples, then drive it LOW again.
+///
+/// The LOW is attempted even when the read fails, so a transient ADC error
+/// cannot leave the divider (and its ~4 µA of battery drain) enabled.
+#[cfg(feature = "board-heltec-v4")]
+fn read_heltec_sample<'d>(
+    chan: &mut AdcChannelDriver<'d, ADCCH0<ADCU1>, Rc<AdcDriver<'d, ADCU1>>>,
+    divider_enable: &mut PinDriver<'static, Output>,
+    cal_permille: u32,
+) -> anyhow::Result<HeltecSample> {
+    divider_enable
+        .set_high()
+        .map_err(|e| anyhow::anyhow!("battery(heltec): ADC_Ctrl high failed: {:?}", e))?;
+    FreeRtos::delay_ms(HELTEC_DIVIDER_SETTLE_MS);
+
+    let measured = read_averaged_adc_mv(chan, HELTEC_BATTERY_SAMPLES);
+    if let Err(e) = divider_enable.set_low() {
+        log::warn!("battery(heltec): ADC_Ctrl low failed: {:?}", e);
+    }
+
+    let adc_mv = measured?;
+    Ok(HeltecSample {
+        adc_mv,
+        pack_mv: heltec_pack_mv_from_adc(adc_mv, cal_permille),
+    })
+}
+
+/// Real battery driver for the Heltec WiFi LoRa 32 V4.
+///
+/// Hardware path (Heltec V4.3 schematic, block "LiPo electtricity&Vext
+/// Ctrl"): ADC1_CH0 on GPIO1 reads the junction of R27 (390 kΩ) and R28
+/// (100 kΩ); GPIO37 (`ADC_Ctrl`) turns that divider on through Q6/Q5. The
+/// divider is switched OFF between samples, exactly as the schematic
+/// intends.
+///
+/// The pure voltage math is [`firmware_core::battery_heltec`]; the
+/// percent/charging/peak-window pipeline is the SAME
+/// [`battery_window_close_step`]/[`PeakWindowSampler`] machinery the T-Deck
+/// uses, so the two boards cannot drift in how they turn a live reading into
+/// a displayed status.
+#[cfg(feature = "board-heltec-v4")]
+pub struct HeltecBatteryDriver<'d> {
+    _adc: Rc<AdcDriver<'d, ADCU1>>,
+    chan: AdcChannelDriver<'d, ADCCH0<ADCU1>, Rc<AdcDriver<'d, ADCU1>>>,
+    /// GPIO37 output — HIGH only while a sample is being taken.
+    divider_enable: PinDriver<'static, Output>,
+    /// Optional NVS calibration factor (permille); 1000 = unity.
+    cal_permille: u32,
+
+    settled_mv: u32,
+    cached_charging: bool,
+    confirmed: bool,
+    level: BatteryLevel,
+    peak_sampler: PeakWindowSampler,
+    boot_settled: bool,
+    /// Last live pack millivolts (post divider + factor), diagnostic.
+    live_mv: u32,
+    /// This boot's first pack-millivolt sample.
+    boot_mv: u32,
+    /// Set while the advisory/blocking low-voltage warning has been logged, so
+    /// it is emitted once per crossing rather than every poll.
+    low_voltage_warned: bool,
+    last_poll_ms: u64,
+
+    nvs_partition: EspNvsPartition<NvsDefault>,
+    last_persisted_mv: Option<u32>,
+    last_persist_ms: u64,
+}
+
+#[cfg(feature = "board-heltec-v4")]
+impl<'d> HeltecBatteryDriver<'d> {
+    /// Construct the driver, take one initial sample, and restore the last
+    /// confirmed `settled_mv` from NVS.
+    ///
+    /// `pin` is `board_pins::battery_adc()` (ADC1_CH0/GPIO1) and
+    /// `divider_enable` is `board_pins::output(Role::AdcCtrl)` (GPIO37).
+    /// Channel construction uses 2.5 dB attenuation and the ESP32-S3 factory
+    /// curve-fitting calibration — the same `Calibration::Curve` scheme the
+    /// T-Deck path uses, chosen here because the divider is high-impedance
+    /// and the 2.5 dB range keeps the divided full-charge voltage well below
+    /// the ADC's ~1.1 V full scale.
+    pub fn new(
+        adc1: ADC1<'d>,
+        pin: impl ADCPin<AdcChannel = ADCCH0<ADCU1>> + 'd,
+        mut divider_enable: PinDriver<'static, Output>,
+        now_ms: u64,
+        nvs_partition: EspNvsPartition<NvsDefault>,
+    ) -> anyhow::Result<Self> {
+        let adc = Rc::new(
+            AdcDriver::new(adc1).map_err(|e| anyhow::anyhow!("battery(heltec) ADC unit init: {:?}", e))?,
+        );
+        let config = AdcChannelConfig {
+            attenuation: DB_2_5,
+            calibration: Calibration::Curve,
+            ..Default::default()
+        };
+        let mut chan = AdcChannelDriver::new(adc.clone(), pin, &config)
+            .map_err(|e| anyhow::anyhow!("battery(heltec) ADC channel init: {:?}", e))?;
+
+        // Ensure the switched divider starts OFF.
+        let _ = divider_enable.set_low();
+        let cal_permille = load_battery_cal_permille(&nvs_partition);
+
+        let (initial_mv, initial_adc_mv) = match read_heltec_sample(
+            &mut chan,
+            &mut divider_enable,
+            cal_permille,
+        ) {
+            Ok(sample) => (sample.pack_mv, sample.adc_mv),
+            Err(e) => {
+                log::warn!(
+                    "battery(heltec): initial read failed ({:?}) — seeding empty-pack floor",
+                    e
+                );
+                (BATTERY_EMPTY_MV, 0)
+            }
+        };
+
+        let persisted_mv = load_persisted_settled_mv(&nvs_partition);
+        let (settled_mv, cached_charging, confirmed) = seed_boot_state(persisted_mv, initial_mv);
+        let level = battery_level_bucket(BatteryLevel::Unknown, settled_mv, cached_charging);
+
+        log::info!(
+            "battery(heltec): ADC1_CH0/GPIO1 initialised (2.5 dB, curve calibration) — \
+             adc={} mV, vbat={} mV (ratio=4.900, 390k/100k schematic), cal={} permille{}, \
+             restored settled_mv {:?}, basis {} mV ({}%, {})",
+            initial_adc_mv,
+            initial_mv,
+            cal_permille,
+            if cal_permille == BATTERY_CAL_DEFAULT_PERMILLE {
+                " (default unity)"
+            } else {
+                " (NVS override)"
+            },
+            persisted_mv,
+            settled_mv,
+            percent_from_millivolts(settled_mv),
+            if cached_charging { "charging" } else { "not charging" },
+        );
+
+        Ok(HeltecBatteryDriver {
+            _adc: adc,
+            chan,
+            divider_enable,
+            cal_permille,
+            settled_mv,
+            cached_charging,
+            confirmed,
+            level,
+            peak_sampler: PeakWindowSampler::new(now_ms, initial_mv),
+            boot_settled: false,
+            live_mv: initial_mv,
+            boot_mv: initial_mv,
+            low_voltage_warned: false,
+            last_poll_ms: now_ms,
+            nvs_partition,
+            last_persisted_mv: persisted_mv,
+            last_persist_ms: now_ms,
+        })
+    }
+
+    /// Poll the Heltec ADC — a throttled no-op between samples. Same
+    /// peak-window/persistence pipeline as [`BatteryDriver::poll`].
+    pub fn poll(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.last_poll_ms) < BATTERY_POLL_INTERVAL_MS {
+            return;
+        }
+        self.last_poll_ms = now_ms;
+
+        match read_heltec_sample(&mut self.chan, &mut self.divider_enable, self.cal_permille) {
+            Ok(sample) => {
+                self.live_mv = sample.pack_mv;
+                #[cfg(feature = "diagnostics")]
+                log::info!(
+                    "battery(heltec) raw read: adc={} mV, vbat={} mV (cal={} permille)",
+                    sample.adc_mv,
+                    sample.pack_mv,
+                    self.cal_permille,
+                );
+
+                let Some(window_peak_mv) = self.peak_sampler.sample(now_ms, sample.pack_mv) else {
+                    return;
+                };
+
+                let was_charging = self.cached_charging;
+                let (settled_mv, charging, confirmed, level) = battery_window_close_step(
+                    self.settled_mv,
+                    self.level,
+                    self.confirmed,
+                    window_peak_mv,
+                );
+                self.settled_mv = settled_mv;
+                self.cached_charging = charging;
+                self.confirmed = confirmed;
+                self.level = level;
+
+                if !self.boot_settled {
+                    log::info!(
+                        "battery(heltec): first peak window closed this boot — displayed level now live \
+                         ({}, {} mV / {}%), no longer Unknown",
+                        if level == BatteryLevel::Charging {
+                            "charging"
+                        } else {
+                            "not charging"
+                        },
+                        settled_mv,
+                        percent_from_millivolts(settled_mv),
+                    );
+                }
+                self.boot_settled = true;
+
+                if charging != was_charging {
+                    log::info!(
+                        "battery(heltec) charging state -> {} (window peak {} mV, percent basis now {} mV / {}%)",
+                        charging,
+                        window_peak_mv,
+                        settled_mv,
+                        percent_from_millivolts(settled_mv),
+                    );
+                }
+
+                let low = !charging && settled_mv < TX_LOW_VOLTAGE_BLOCK_MV;
+                if low && !self.low_voltage_warned {
+                    log::warn!(
+                        "battery(heltec): pack {} mV is below the {} mV TX guard — transmissions are \
+                         BLOCKED until the pack recovers or external power is applied (schematic divider, \
+                         cal={} permille)",
+                        settled_mv,
+                        TX_LOW_VOLTAGE_BLOCK_MV,
+                        self.cal_permille,
+                    );
+                    self.low_voltage_warned = true;
+                } else if !low && self.low_voltage_warned {
+                    log::info!(
+                        "battery(heltec): pack {} mV is back above the TX guard — transmissions resume",
+                        settled_mv,
+                    );
+                    self.low_voltage_warned = false;
+                }
+
+                let ms_since_last_persist = now_ms.saturating_sub(self.last_persist_ms);
+                if should_persist_settled_mv(
+                    self.last_persisted_mv,
+                    settled_mv,
+                    ms_since_last_persist,
+                    self.confirmed,
+                ) {
+                    persist_settled_mv(&self.nvs_partition, settled_mv);
+                    self.last_persisted_mv = Some(settled_mv);
+                    self.last_persist_ms = now_ms;
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "battery(heltec) ADC read failed: {:?} — keeping last known status",
+                    e
+                );
+            }
+        }
+    }
+
+    /// Return the current battery status snapshot. Same field semantics as
+    /// [`BatteryDriver::status`]; `raw_mv`/`held_raw_mv`/`boot_mv` are pack
+    /// millivolts (post divider and calibration factor).
+    pub fn status(&self) -> BatteryStatus {
+        BatteryStatus {
+            percent: percent_from_millivolts(self.settled_mv),
+            charging: self.cached_charging,
+            raw_mv: self.live_mv,
+            held_raw_mv: self.settled_mv,
+            boot_mv: self.boot_mv,
+            confirmed: self.confirmed,
+            level: displayed_battery_level(self.level, self.boot_settled),
+        }
+    }
 }

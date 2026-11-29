@@ -67,283 +67,30 @@
 
 slint::slint! {
     import { Theme } from "../theme.slint";
-    import { RingedPlanetCorner, SpaceBackdrop } from "../motifs.slint";
+    import { StatusBar } from "../status_bar.slint";
+    import { SettingsRow } from "../settings_row.slint";
+    import { SpaceBackdrop } from "../motifs.slint";
 
-    // Numeric "-"/"+" row for the screen-sleep inactivity timeout (0-120s,
-    // 0 = never). The displayed label is precomputed Rust-side (`"Never"` vs.
-    // `"<n>s"`) — see `ContactRow.unread_str` in `contact_list.rs` for the same
-    // "format on the Rust side, pass a plain string" convention used
-    // throughout this UI (Slint has no int->string formatting helper here).
-    component StepperRow {
-        in property <string> label;
-        // Raw seconds value, used only to enable/disable the +/- buttons at
-        // the min_value/max_value bounds. The visible text is `display_text`.
-        in property <int>    value;
-        in property <string> display_text;
-        // Bounds for the +/- enable/disable + muted-color gating below.
-        // Default 0..=120 matches this component's original sole caller
-        // (the screen-sleep row) exactly, so that instantiation's behavior
-        // is byte-for-byte unchanged; the screen-lock timeout row (plan D1:
-        // `LOCK_TIMEOUT_MIN_S..=LOCK_TIMEOUT_MAX_S`, 15..=3600) sets both
-        // explicitly. `apply_menu_action` re-clamps to the real bound
-        // regardless — these two properties only drive this ROW's own
-        // affordance styling, never the persisted value.
-        in property <int>    min_value: 0;
-        in property <int>    max_value: 120;
-        // Trackball highlight — see `AdminMenuScreenUi.selected_index`.
-        in property <bool>   selected;
-        callback decremented;
-        callback incremented;
-
-        height: 40px;
-
-        Rectangle {
-            background: selected ? Theme.surface-raised : transparent;
-
-            // Bottom separator
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: label;
-                    font-size: Theme.size-body-lg;
-                    color: Theme.text-primary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1.0;
-                }
-
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 14px;
-                    background: dec_touch.has-hover ? Theme.surface-alt : Theme.surface-raised;
-                    Text {
-                        text: "−";
-                        font-size: Theme.icon-sm; // 18px
-                        font-weight: 600;
-                        color: value <= min_value ? Theme.text-muted : Theme.brand-signal;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    dec_touch := TouchArea {
-                        enabled: value > min_value;
-                        clicked => { root.decremented(); }
-                    }
-                }
-
-                Text {
-                    text: display_text;
-                    font-size: Theme.size-body-lg;
-                    color: Theme.text-primary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: 54px;
-                }
-
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 14px;
-                    background: inc_touch.has-hover ? Theme.surface-alt : Theme.surface-raised;
-                    Text {
-                        text: "+";
-                        font-size: Theme.icon-sm; // 18px
-                        font-weight: 600;
-                        color: value >= max_value ? Theme.text-muted : Theme.brand-signal;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    inc_touch := TouchArea {
-                        enabled: value < max_value;
-                        clicked => { root.incremented(); }
-                    }
-                }
-            }
-        }
-    }
-
-    // Read-only info row — a label + right-aligned value, no touch/toggle at
-    // all. Used ONLY for "🔋 Battery" (a single instantiation below), which
-    // is pure display (no control surface, same "status/display only"
-    // contract as the GPS status screen).
-    component InfoRow {
-        in property <string> label;
-        in property <string> value;
-
-        height: 40px;
-
-        Rectangle {
-            // Bottom separator
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: label;
-                    font-size: Theme.size-body-lg;
-                    color: Theme.text-primary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1.0;
-                }
-
-                // `meshcadet-battery-three-state-pipeline` (2026-08-22) grew
-                // this row's `value` from a short "~63% (3900mV)" summary to
-                // the full HIL-capture state vector
-                // (`firmware_core::ui::admin_menu::format_battery_display`'s
-                // doc) — up to ~35 characters. The screen is 320px wide with
-                // a fixed 40px row height and no vertical layout slack to
-                // grow it (`AdminMenuScreenUi`'s row budget is already
-                // 236/240px committed), so this instance is sized DOWN to
-                // `Theme.size-meta` (not the row's default `size-body-lg`)
-                // for width headroom, with `overflow: elide` as a defensive
-                // fallback so a still-too-long capture (e.g. an unexpectedly
-                // large millivolt reading) truncates visibly with an
-                // ellipsis rather than silently clipping mid-character or
-                // painting outside the row.
-                Text {
-                    text: value;
-                    font-size: Theme.size-meta;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
-                    overflow: elide;
-                }
-            }
-        }
-    }
-
-    // Plain navigation row — a label + chevron, no toggle/stepper. Used for
-    // "📍 GPS status", which opens a read-only sub-screen (no on/off state to
-    // show here).
-    component NavRow {
-        in property <string> label;
-        // Trackball highlight — see `AdminMenuScreenUi.selected_index`.
-        in property <bool>   selected;
-        callback tapped;
-
-        height: 40px;
-
-        Rectangle {
-            background: (selected || row_touch.has-hover) ? Theme.surface-raised : transparent;
-
-            // Bottom separator
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: label;
-                    font-size: Theme.size-body-lg;
-                    color: Theme.text-primary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1.0;
-                }
-
-                Text {
-                    text: "›";
-                    font-size: Theme.icon-sm; // 18px
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                }
-            }
-
-            row_touch := TouchArea {
-                width: parent.width;
-                height: parent.height;
-                clicked => { root.tapped(); }
-            }
-        }
-    }
-
-    component ToggleRow {
-        in property <string> label;
-        in property <bool>   value;
-        // Trackball highlight — see `AdminMenuScreenUi.selected_index`.
-        in property <bool>   selected;
-        callback toggled;
-
-        height: 40px;
-
-        Rectangle {
-            background: (selected || row_touch.has-hover) ? Theme.surface-raised : transparent;
-
-            // Bottom separator
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: label;
-                    font-size: Theme.size-body-lg;
-                    color: Theme.text-primary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1.0;
-                }
-
-                // Pill-shaped switch.
-                Rectangle {
-                    width: 44px;
-                    height: 24px;
-                    border-radius: 12px;
-                    background: value ? Theme.brand-signal : Theme.surface-alt;
-                    y: (parent.height - self.height) / 2;
-
-                    Rectangle {
-                        width: 18px;
-                        height: 18px;
-                        border-radius: 9px;
-                        background: Theme.text-primary;
-                        y: 3px;
-                        x: value ? parent.width - self.width - 3px : 3px;
-                        animate x { duration: 120ms; }
-                    }
-                }
-            }
-
-            row_touch := TouchArea {
-                width: parent.width;
-                height: parent.height;
-                clicked => { root.toggled(); }
-            }
-        }
-    }
+    // A single row of this settings list is `SettingsRow` from
+    // `ui/settings_row.slint` — the `StepperRow`/`InfoRow`/`NavRow`/
+    // `ToggleRow` components that used to be declared here were one row
+    // shape with four trailing affordances, so they now live in the shared
+    // component layer as one `SettingsRow` with a `kind` selector (and, for
+    // the portrait frame, a `stacked` arrangement switch). Every dimension
+    // defaults to the value hard-coded here before the extraction, so this
+    // screen still renders byte-identically: the golden gate does not cover
+    // this screen, so the proof for THIS file was a one-shot host
+    // framebuffer A/B of the old and new markup (identical, see the commit
+    // message).
+    //
+    // The one thing that did NOT move into the component: `scroll_selected_into_view`
+    // below still multiplies by this screen's uniform 40px row stride, which
+    // is `SettingsRow.row-height`'s default.
 
     export component AdminMenuScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         in property <bool>   notif_visual: true;
@@ -362,6 +109,12 @@ slint::slint! {
         // above, wired through `MenuAction::SetLockEnabled`/
         // `SetLockTimeout` (see `ui::mod::UiRuntime::navigate_to_admin_menu`).
         in property <bool>   lock_enabled: false;
+        // Lockout fix (layer 2's UI signal): `false` = no screen-lock PIN is
+        // configured, so this row cannot enable the lock (the lock screen
+        // accepts only that PIN). The label then says "set PIN" and the
+        // toggle refuses/snaps back — see `on_toggle_lock_enabled`. Defaults
+        // to `true` so the common (PIN configured) rendering is unchanged.
+        in property <bool>   lock_pin_set: true;
         in property <int>    lock_timeout_s: 300;
         in property <string> lock_timeout_display: "300s";
         // Backlight-brightness stepper (meshcadet-power-optimization Phase
@@ -395,11 +148,11 @@ slint::slint! {
         // Scroll `main_flick` so `selected_index`'s row is in view — same
         // "Rust drives a public function after a property update" pattern
         // `contact_list.rs`'s `scroll_selected_into_view` uses, here at this
-        // screen's own uniform 40px row height (every `StepperRow`/
-        // `ToggleRow`/`NavRow`/`InfoRow` instance is `height: 40px`) instead
-        // of `ContactRow`'s 54px. `selected_index` is 0-based against the
-        // SELECTABLE rows only (battery's `InfoRow` has no `selected`
-        // property and is never highlighted), so row `i`'s y-offset within
+        // screen's own uniform 40px row height (every `SettingsRow` instance
+        // keeps `SettingsRow.row-height`'s 40px default) instead of
+        // `ContactRow`'s 54px. `selected_index` is 0-based against the
+        // SELECTABLE rows only (the battery row is a `kind: "info"`
+        // `SettingsRow` and is never highlighted), so row `i`'s y-offset within
         // the Flickable is `(i + 1) * 40px` — `+1` skips over the
         // non-selectable battery row that always sits above every
         // selectable one.
@@ -434,60 +187,28 @@ slint::slint! {
             opacity: reveal_opacity;
 
             // ── Header bar ──────────────────────────────────────────────────
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-
-                // Ringed-planet corner accent — see module doc. Declared
-                // before the HorizontalLayout below so it paints behind the
-                // back button / title / balance spacer; it sits entirely
-                // under the (unfilled) balance spacer's 44px column at the
-                // far right, so it shows through without touching either the
-                // back button or the centered title.
-                RingedPlanetCorner {
-                    x: parent.width - 28px - 4px;
-                    y: (parent.height - self.height) / 2;
-                    width: 28px;
-                    height: 28px;
-                }
-
-                HorizontalLayout {
-                    // Equalized 4px/8px -> 6px/6px (header-icon-edge-
-                    // alignment mission) — see `message_view.rs`'s header
-                    // for the shared-inset convention this mirrors.
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-
-                    Rectangle {
-                        width: 44px; height: 36px;
-                        Text {
-                            text: "‹";
-                            font-size: Theme.size-display; // 22px
-                            color: Theme.brand-signal;
-                            // Flush left (was `center`) so the glyph sits at
-                            // the slab's own left edge, the header's true
-                            // outer edge once `padding-left` above is
-                            // applied.
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                        }
-                        TouchArea { clicked => { root.back_pressed(); } }
-                    }
-
-                    Text {
-                        text: "⚙ Admin Menu";
-                        font-size: Theme.size-subtitle; // 15px
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        horizontal-stretch: 1.0;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    // Balance the back button's width so the title stays centered.
-                    Rectangle { width: 44px; height: 36px; }
-                }
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment rationale that used
+            // to live in comments here now lives in that component's module
+            // doc.
+            //
+            // This screen's own three choices: the 15px
+            // `Theme.size-subtitle` title size (the other bands use 14px),
+            // NO indicators at all (the trailing 44px slab is a pure
+            // balance spacer), and the `RingedPlanetCorner` accent in that
+            // otherwise-empty corner.
+            StatusBar {
+                title: "⚙ Admin Menu";
+                title-font-size: Theme.size-subtitle;
+                back-width: 44px;
+                trailing-width: 44px;
+                show-signal: false;
+                show-battery: false;
+                corner-motif: "planet";
+                back_pressed => { root.back_pressed(); }
             }
 
             // ── Rows (scrollable — see `scroll_selected_into_view`'s doc) ────
@@ -504,50 +225,75 @@ slint::slint! {
                 vertical-stretch: 1.0;
                 VerticalLayout {
                     // ── Battery (read-only info row) ─────────────────────────
-                    InfoRow {
+                    // `kind: "info"` + `hoverable: false` is the old
+                    // `InfoRow`: label + value, no touch affordance at all
+                    // (pure display, same "status/display only" contract as
+                    // the GPS status screen). The value is pushed down to
+                    // `Theme.size-meta` for the long HIL-capture state vector
+                    // — see `firmware_core::ui::admin_menu::format_battery_display`'s
+                    // doc; `SettingsRow`'s value text keeps `overflow: elide`
+                    // as the defensive fallback so a still-too-long capture
+                    // truncates visibly instead of clipping.
+                    SettingsRow {
+                        kind: "info";
                         label: "🔋  Battery";
                         value: battery_display;
+                        hoverable: false;
                     }
 
                     // ── Toggle rows ───────────────────────────────────────────
-                    ToggleRow {
+                    // A tappable kind: the whole row is the hit target
+                    // (`SettingsRow`'s own unterminated `TouchArea` reports
+                    // `tapped`), so the screen — not the row — decides what a
+                    // tap means.
+                    SettingsRow {
+                        kind: "toggle";
                         label: "🔔  Visual notifications";
-                        value: notif_visual;
+                        toggle-value: notif_visual;
                         selected: selected_index == 0;
-                        toggled => { root.toggle_notif_visual(); }
+                        tapped => { root.toggle_notif_visual(); }
                     }
-                    ToggleRow {
+                    SettingsRow {
+                        kind: "toggle";
                         label: "🔊  Audible notifications";
-                        value: notif_audible;
+                        toggle-value: notif_audible;
                         selected: selected_index == 1;
-                        toggled => { root.toggle_notif_audible(); }
+                        tapped => { root.toggle_notif_audible(); }
                     }
-                    StepperRow {
+                    SettingsRow {
+                        kind: "stepper";
                         label: "💤  Screen sleep";
-                        value: screen_sleep_timeout_s;
-                        display_text: screen_sleep_display;
+                        int-value: screen_sleep_timeout_s;
+                        value: screen_sleep_display;
                         selected: selected_index == 2;
+                        hoverable: false;
                         decremented => { root.decrement_screen_sleep_timeout(); }
                         incremented => { root.increment_screen_sleep_timeout(); }
                     }
                     // ── Screen lock (plan D1/D6) ─────────────────────────────
-                    ToggleRow {
-                        label: "🔒  Screen lock";
-                        value: lock_enabled;
+                    SettingsRow {
+                        kind: "toggle";
+                        // Lockout fix: with no lock PIN stored the row states
+                        // the fix up front; the toggle itself is refused too.
+                        label: lock_pin_set ? "🔒  Screen lock" : "🔒  Screen lock — set PIN";
+                        toggle-value: lock_enabled;
                         selected: selected_index == 3;
-                        toggled => { root.toggle_lock_enabled(); }
+                        tapped => { root.toggle_lock_enabled(); }
                     }
-                    StepperRow {
+                    SettingsRow {
+                        kind: "stepper";
                         label: "⏱  Lock timeout";
-                        value: lock_timeout_s;
-                        display_text: lock_timeout_display;
-                        min_value: 15; // LOCK_TIMEOUT_MIN_S
-                        max_value: 3600; // LOCK_TIMEOUT_MAX_S
+                        int-value: lock_timeout_s;
+                        value: lock_timeout_display;
+                        // LOCK_TIMEOUT_MIN_S..=LOCK_TIMEOUT_MAX_S
+                        min-value: 15;
+                        max-value: 3600;
                         selected: selected_index == 4;
+                        hoverable: false;
                         decremented => { root.decrement_lock_timeout(); }
                         incremented => { root.increment_lock_timeout(); }
                     }
-                    StepperRow {
+                    SettingsRow {
                         // ☀ (U+2600) — already a curated EMOJI_CPS entry
                         // (compose.rs picker's "Nature" set), rasterised at
                         // every EMOJI_SIZES size including this row's 14px
@@ -556,16 +302,20 @@ slint::slint! {
                         // "high brightness symbol"): not in that inventory,
                         // which `xtask`'s glyph-coverage harness
                         // (`glyph_coverage_is_complete`) statically enforces.
+                        kind: "stepper";
                         label: "☀  Brightness";
-                        value: backlight_brightness;
-                        display_text: backlight_brightness_display;
-                        min_value: 10; // BACKLIGHT_BRIGHTNESS_MIN_PCT
-                        max_value: 100; // BACKLIGHT_BRIGHTNESS_MAX_PCT
+                        int-value: backlight_brightness;
+                        value: backlight_brightness_display;
+                        // BACKLIGHT_BRIGHTNESS_MIN_PCT..=BACKLIGHT_BRIGHTNESS_MAX_PCT
+                        min-value: 10;
+                        max-value: 100;
                         selected: selected_index == 5;
+                        hoverable: false;
                         decremented => { root.decrement_backlight_brightness(); }
                         incremented => { root.increment_backlight_brightness(); }
                     }
-                    NavRow {
+                    SettingsRow {
+                        kind: "nav";
                         label: "📍  GPS status";
                         selected: selected_index == 6;
                         tapped => { root.open_gps_status(); }
@@ -656,6 +406,13 @@ impl AdminMenuScreen {
     /// (plan D6 `LOCK_SCREEN_ENABLE`, `lock_flags` bit 0).
     pub fn set_lock_enabled(&self, v: bool) {
         self.component.set_lock_enabled(v);
+    }
+
+    /// Seed the lock row's "no PIN configured" state. `false` labels the row
+    /// "set PIN" and backs the refusal in [`Self::on_toggle_lock_enabled`];
+    /// defaults to `true` (PIN configured) in the markup.
+    pub fn set_lock_pin_set(&self, v: bool) {
+        self.component.set_lock_pin_set(v);
     }
 
     /// Set the initial displayed lock idle-timeout
@@ -815,12 +572,20 @@ impl AdminMenuScreen {
 
     /// Fires `cb(new_value)` when the user taps the screen-lock enable row.
     /// See [`Self::on_toggle_notif_visual`] for the displayed-state contract.
-    pub fn on_toggle_lock_enabled(&self, cb: impl Fn(bool) + 'static) {
+    ///
+    /// `cb` returns whether the caller ACCEPTED the new value. With no
+    /// lock PIN configured the caller refuses (the lock screen could never be
+    /// unlocked), and the switch is snapped back here so the row can never
+    /// display an enable the device did not accept — the lockout fix's UI
+    /// half, paired with the row's "set PIN" label.
+    pub fn on_toggle_lock_enabled(&self, cb: impl Fn(bool) -> bool + 'static) {
         let comp = self.component.clone_strong();
         self.component.on_toggle_lock_enabled(move || {
             let new_val = !comp.get_lock_enabled();
             comp.set_lock_enabled(new_val);
-            cb(new_val);
+            if !cb(new_val) {
+                comp.set_lock_enabled(!new_val);
+            }
         });
     }
 

@@ -33,10 +33,41 @@
 //      mirrored yet", not "doesn't exist" or "not offered by design".
 //
 //   3. update-meta.json (mirrored alongside the rest) carries the
-//      layout-compatibility gate (ADR-0008 D2/D4): `upgrade_safe` decides
-//      whether the Upgrade path is even offered for a given version, and
-//      `app_asset`/`app_offset` tell this page which file to write and
-//      where, without hardcoding either.
+//      layout-compatibility gate (ADR-0008 D2/D4): the shared `upgrade_safe`
+//      decides whether the Upgrade path is offered for a given version, and
+//      each `builds[]` entry's `app_asset`/`app_offset` tell this page which
+//      board's file to write and where, without hardcoding either. Legacy
+//      releases (no `builds[]`) use the top-level T-Deck app fields.
+//
+// BOARD SELECTION IS MANUAL, AND EVERY IMAGE IS CHECKED AGAINST IT. Two
+// devices are supported — the T-Deck Plus (landscape, physical keyboard) and
+// the Heltec V4 R2 + TFT kit (portrait, touch) — and they are not
+// interchangeable: both are ESP32-S3 with the same native USB VID/PID
+// (303A:1001), so nothing observable over WebSerial says which one is
+// plugged in, and a T-Deck image written to a Heltec drives SPI/I2C onto
+// that board's power-rail and FEM-control pins. The user therefore picks the
+// board explicitly (there is deliberately no default), and before a byte is
+// written BOTH paths:
+//
+//   - read the downloaded image's `esp_app_desc_t.version` (site/
+//     esp-app-descriptor.js) and require it to equal the selected board's
+//     static slug (`tdeck-plus` / `heltec-v4`) — the same slug
+//     xtask/src/app_desc.rs's `verify-app-desc` checks at build and release
+//     time. Missing magic and mismatch both fail closed. The one exception is
+//     a board-less (pre-per-board) release for the T-Deck Plus: its images
+//     predate the slug and carry ESP-IDF's `"1"` fallback, so a non-board-slug
+//     version is accepted only on that path — and a known board slug still has
+//     to match (see esp-app-descriptor.js);
+//   - require the app image to fit the `factory` partition it targets
+//     (site/partition-layout.js): `espflash` once compared against the
+//     chip's 16 MB flash instead, wrote a 6.8 MB app into the 6 MiB
+//     partition, and the bootloader then refused to boot — the flasher had
+//     the same unchecked gap.
+//
+// Neither check replaces the existing chip-family check — they are additions
+// to it, and both run before it (on the downloaded bytes, before connect).
+// Release-side, per-board asset names keep SHA256SUMS and SLSA provenance
+// covering every published image; the T-Deck Plus's asset names are unchanged.
 //
 // No build step (site/README.md convention) — plain ES module JS loaded
 // directly by the browser, no bundler.
@@ -58,8 +89,14 @@
 // finding closes off). Exports `ESPLoader`/`Transport`, the same two
 // classes esp-web-tools' own src/flash.ts drives internally.
 import { ESPLoader, Transport } from "./vendor/esptool-js.js";
-import { isValidUpdateMeta } from "./upgrade-gate.js";
-import { resolveFreshInstallParts } from "./flash-manifest.js";
+import { isValidUpdateMeta, resolveUpdateMetaApp } from "./upgrade-gate.js";
+import { boardBySlug, resolveFreshInstall } from "./flash-manifest.js";
+import {
+  verifyBoardSlug,
+  APP_IMAGE_DESC_OFFSET,
+  MERGED_IMAGE_DESC_OFFSET,
+} from "./esp-app-descriptor.js";
+import { verifyMergedImageAppFits, verifyAppOnlyImageFits } from "./partition-layout.js";
 import { ui8ToBstr } from "./flash-image-encoding.js";
 
 const REPO = "jagoda/meshcadet";
@@ -85,6 +122,9 @@ const EXPECTED_CHIP_FAMILY = "ESP32-S3";
 
 const select = document.getElementById("version-select");
 const status = document.getElementById("version-status");
+
+const boardRadios = [...document.querySelectorAll('input[name="board"]')];
+const boardRequiredNote = document.getElementById("board-required-note");
 
 const pathFreshRadio = document.getElementById("path-fresh");
 const pathUpgradeRadio = document.getElementById("path-upgrade");
@@ -115,6 +155,14 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// A thrown gate message, without its trailing sentence period: both flash
+// paths compose `<reason>. <what happened to the device>` into one status
+// line, and the gates' own messages are complete sentences ending in `.`, so
+// appending another would print "…must not be driven.. Nothing was flashed".
+function failureReason(err) {
+  return String(err && err.message ? err.message : err).replace(/[.\s]+$/, "");
+}
+
 function manifestUrlFor(tag) {
   // Relative, no leading slash — this is a project Pages site
   // (/meshcadet/...), see site/README.md "Conventions".
@@ -127,6 +175,32 @@ function updateMetaUrlFor(tag) {
 
 function setStatus(message) {
   status.textContent = message;
+}
+
+// ── Board selection ─────────────────────────────────────────────────────────
+//
+// No default on purpose: a preselected board would be a silent way to flash
+// the wrong one, and the two images are not interchangeable (see the
+// module-level comment). Every connect button stays disabled until the user
+// answers, and the answer is compared against the image's own descriptor
+// before anything is written — so even a wrong-but-conscious selection is
+// refused rather than flashed.
+
+function getSelectedBoard() {
+  return document.querySelector('input[name="board"]:checked')?.value ?? null;
+}
+
+function updateBoardNote() {
+  boardRequiredNote.hidden = getSelectedBoard() !== null;
+}
+
+for (const radio of boardRadios) {
+  radio.addEventListener("change", () => {
+    updateBoardNote();
+    updateFreshConnectEnabled();
+    updateUpgradeConnectEnabled();
+    updateUpgradeSafetyNote();
+  });
 }
 
 // ── Shared flash status bar + expandable console ────────────────────────────
@@ -205,15 +279,17 @@ function applyPathChoice() {
 }
 
 function updateFreshConnectEnabled() {
-  freshConnectButton.disabled = flashBusy || !WEB_SERIAL_SUPPORTED || !releasesAvailable;
+  freshConnectButton.disabled =
+    flashBusy || !WEB_SERIAL_SUPPORTED || !releasesAvailable || getSelectedBoard() === null;
 }
 
 function updateUpgradeConnectEnabled() {
   upgradeConnectButton.disabled =
     flashBusy ||
     !WEB_SERIAL_SUPPORTED ||
+    getSelectedBoard() === null ||
     !upgradeBackupAck.checked ||
-    !isValidUpdateMeta(currentUpdateMeta);
+    resolveUpdateMetaApp(currentUpdateMeta, getSelectedBoard()) === null;
 }
 
 // Locks the version selector and path choice while a flash write is in
@@ -230,6 +306,9 @@ function setFlashControlsLocked(locked) {
   select.disabled = locked || !releasesAvailable;
   pathFreshRadio.disabled = locked;
   pathUpgradeRadio.disabled = locked || !isValidUpdateMeta(currentUpdateMeta);
+  for (const radio of boardRadios) {
+    radio.disabled = locked;
+  }
 }
 
 pathFreshRadio.addEventListener("change", applyPathChoice);
@@ -238,20 +317,32 @@ upgradeBackupAck.addEventListener("change", updateUpgradeConnectEnabled);
 
 // ── update-meta.json: the Upgrade-availability gate (ADR-0008 D2/D4) ───────
 
+function updateUpgradeSafetyNote() {
+  const board = getSelectedBoard();
+  const boardLabel = boardBySlug(board)?.label ?? board;
+
+  if (currentUpdateMeta === null) {
+    upgradeSafetyNote.hidden = false;
+    upgradeSafetyNote.textContent =
+      "Upgrade metadata isn't available for this version (an older release published before Upgrade support, or the site mirror hasn't caught up yet) — Fresh install only.";
+  } else if (!isValidUpdateMeta(currentUpdateMeta)) {
+    upgradeSafetyNote.hidden = false;
+    upgradeSafetyNote.textContent =
+      "This version isn't offered for Upgrade (a layout-changing release, or its update metadata doesn't match what this page expects) — use Fresh install.";
+  } else if (board !== null && resolveUpdateMetaApp(currentUpdateMeta, board) === null) {
+    upgradeSafetyNote.hidden = false;
+    upgradeSafetyNote.textContent = `This version doesn't publish an app-only Upgrade image for the ${boardLabel} — use Fresh install, or pick a different version.`;
+  } else {
+    upgradeSafetyNote.hidden = true;
+  }
+}
+
 function applyUpdateMeta(meta) {
   currentUpdateMeta = meta;
   const safe = isValidUpdateMeta(meta);
 
   pathUpgradeRadio.disabled = !safe;
-  if (safe) {
-    upgradeSafetyNote.hidden = true;
-  } else {
-    upgradeSafetyNote.hidden = false;
-    upgradeSafetyNote.textContent =
-      meta === null
-        ? "Upgrade metadata isn't available for this version (an older release published before Upgrade support, or the site mirror hasn't caught up yet) — Fresh install only."
-        : "This version isn't offered for Upgrade (a layout-changing release, or its update metadata doesn't match what this page expects) — use Fresh install.";
-  }
+  updateUpgradeSafetyNote();
 
   // A version switch can invalidate a previously-safe Upgrade selection —
   // fall back to Fresh rather than leaving a disabled-but-still-selected
@@ -416,6 +507,14 @@ async function runFreshFlash() {
     setFlashError("No release selected.");
     return;
   }
+  const board = getSelectedBoard();
+  if (board === null) {
+    // Defense in depth — updateFreshConnectEnabled disables the button until
+    // a board is chosen. Never fall through with an unknown board: the whole
+    // point of the selection is that it is compared with the image.
+    setFlashError("No board selected — choose which board you're flashing above before connecting.");
+    return;
+  }
   const tag = select.value;
 
   flashBusy = true;
@@ -447,28 +546,89 @@ async function runFreshFlash() {
       throw new Error(`Downloading manifest.json failed: ${manifestResponse.status}`);
     }
     const manifest = await manifestResponse.json();
-    const parts = resolveFreshInstallParts(manifest, EXPECTED_CHIP_FAMILY);
-    if (!parts) {
-      throw new Error(
-        `This version's manifest.json doesn't have the expected shape for a ${EXPECTED_CHIP_FAMILY} Fresh install — refusing to guess a flash address.`
-      );
+    // Picks the build for the selected board AND the connected device's chip
+    // family, failing closed (with a user-facing reason) if the manifest is
+    // board-mismatched or malformed — a board-less build is the pre-per-board
+    // shape and resolves for the T-Deck Plus only; see flash-manifest.js.
+    const resolved = resolveFreshInstall(manifest, EXPECTED_CHIP_FAMILY, board);
+    if (!resolved.ok) {
+      throw new Error(resolved.message);
     }
 
-    const fileArray = [];
-    for (const part of parts) {
+    // Keep the raw bytes as well as building the binary strings below: the
+    // board-identity and partition-fit gates read them directly.
+    const images = [];
+    for (const part of resolved.parts) {
       setFlashPhase(`Downloading ${part.path}…`);
       const assetResponse = await fetch(`firmware/${tag}/${part.path}`);
       if (!assetResponse.ok) {
         throw new Error(`Downloading ${part.path} failed: ${assetResponse.status}`);
       }
-      // esptool-js's writeFlash wants each part's `data` as a Latin-1
-      // binary string, not a Uint8Array — see flash-image-encoding.js's
-      // header for why (and for the crash this conversion fixes).
-      fileArray.push({
-        data: ui8ToBstr(new Uint8Array(await assetResponse.arrayBuffer())),
-        address: part.offset,
+      images.push({
+        path: part.path,
+        offset: part.offset,
+        bytes: new Uint8Array(await assetResponse.arrayBuffer()),
       });
     }
+
+    // ── Board identity + partition fit, before ANY device I/O ─────────────
+    // Both run on the downloaded bytes, so a wrong-board or oversized release
+    // is refused before the port is opened and before a single byte is
+    // written (the picker above is the only serial interaction so far — it
+    // stays first because requestPort() needs the click's user activation,
+    // which network time would outlast). The merged image is the part at
+    // flash offset 0; its esp_app_desc_t sits at 0x10020 (the `factory` app
+    // partition starts at 0x10000) and its partition table at 0x8000.
+    const merged = images.find((image) => image.offset === 0);
+    if (!merged) {
+      throw new Error(
+        "This version's manifest.json publishes no merged image at flash offset 0, so this page can't verify which board the firmware was built for — refusing to write it."
+      );
+    }
+
+    const descriptor = verifyBoardSlug(
+      merged.bytes,
+      board,
+      [MERGED_IMAGE_DESC_OFFSET, APP_IMAGE_DESC_OFFSET],
+      // Board-less manifest → pre-per-board T-Deck Plus release; its image
+      // predates the board slug, so its descriptor cannot equal one. See
+      // esp-app-descriptor.js's `allowPreSlugLegacy` rule.
+      { allowPreSlugLegacy: resolved.legacyBoardLess }
+    );
+    if (!descriptor.ok) {
+      throw new Error(descriptor.message);
+    }
+    if (descriptor.preSlugLegacy) {
+      logToConsole(
+        `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+          16
+        )} is a pre-slug value, not a board slug. This version's manifest has no per-board entry, which can only mean the T-Deck Plus (those releases predate the Heltec V4) — accepting it for the T-Deck Plus.`
+      );
+    } else {
+      logToConsole(
+        `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+          16
+        )} matches the selected ${board}.`
+      );
+    }
+
+    const fit = verifyMergedImageAppFits(merged.bytes);
+    if (!fit.ok) {
+      throw new Error(fit.message);
+    }
+    logToConsole(
+      `Partition fit: ${fit.appSize} bytes of app in the ${fit.partitionSize}-byte factory partition at 0x${fit.partitionOffset.toString(
+        16
+      )}.`
+    );
+
+    // esptool-js's writeFlash wants each part's `data` as a Latin-1 binary
+    // string, not a Uint8Array — see flash-image-encoding.js's header for why
+    // (and for the crash this conversion fixes).
+    const fileArray = images.map((image) => ({
+      data: ui8ToBstr(image.bytes),
+      address: image.offset,
+    }));
 
     setFlashPhase("Connecting to device…");
     transport = new Transport(port);
@@ -516,8 +676,8 @@ async function runFreshFlash() {
     // implying the same blanket "safe to retry" Upgrade's message does.
     setFlashError(
       writeStarted
-        ? `Install failed mid-write: ${err.message || err}. The device's bootloader/partition table may now be incomplete — try Fresh install again before disconnecting. If the device no longer enumerates over USB afterward, it likely needs manual bootloader/download-mode recovery (consult LilyGo's T-Deck Plus documentation).`
-        : `Install failed before any bytes were written: ${err.message || err}. Nothing was flashed — safe to retry.`
+        ? `Install failed mid-write: ${failureReason(err)}. The device's bootloader/partition table may now be incomplete — try Fresh install again before disconnecting. If the device no longer enumerates over USB afterward, it likely needs manual bootloader/download-mode recovery (consult LilyGo's T-Deck Plus documentation).`
+        : `Install failed before any bytes were written: ${failureReason(err)}. Nothing was flashed — safe to retry.`
     );
     if (transport) {
       try {
@@ -570,9 +730,23 @@ async function runUpgradeFlash() {
     setFlashError("Upgrade isn't available for the selected version.");
     return;
   }
+  const board = getSelectedBoard();
+  if (board === null) {
+    // Defense in depth — updateUpgradeConnectEnabled disables the button until
+    // a board is chosen. Never fall through with an unknown board: the app
+    // image's descriptor is checked against it below.
+    setFlashError("No board selected — choose which board you're flashing above before connecting.");
+    return;
+  }
+  const app = resolveUpdateMetaApp(currentUpdateMeta, board);
+  if (app === null) {
+    // Defense in depth — updateUpgradeConnectEnabled also resolves this
+    // board's app asset before enabling the button.
+    setFlashError(`This version doesn't publish an app-only Upgrade image for the ${boardBySlug(board)?.label ?? board}.`);
+    return;
+  }
 
   const tag = select.value;
-  const meta = currentUpdateMeta;
 
   flashBusy = true;
   updateFreshConnectEnabled();
@@ -581,6 +755,11 @@ async function runUpgradeFlash() {
   resetFlashConsole();
 
   let transport;
+  // Same role as the Fresh path's flag: a failure before writeFlash never
+  // wrote a byte, so the refusal wording can say so plainly. Both new
+  // pre-write gates (board descriptor, partition fit) sit above the first
+  // write and therefore land in the "nothing was written" branch.
+  let writeStarted = false;
   try {
     let port;
     try {
@@ -593,17 +772,44 @@ async function runUpgradeFlash() {
       return;
     }
 
-    setFlashPhase(`Downloading ${meta.app_asset}…`);
-    const appUrl = `firmware/${tag}/${meta.app_asset}`;
+    setFlashPhase(`Downloading ${app.app_asset}…`);
+    const appUrl = `firmware/${tag}/${app.app_asset}`;
     const appResponse = await fetch(appUrl);
     if (!appResponse.ok) {
-      throw new Error(`Downloading ${meta.app_asset} failed: ${appResponse.status}`);
+      throw new Error(`Downloading ${app.app_asset} failed: ${appResponse.status}`);
     }
+    const appBytes = new Uint8Array(await appResponse.arrayBuffer());
+
+    // ── Board identity + partition fit, before ANY device I/O ─────────────
+    // Same two gates as the Fresh path, and the same ordering constraint
+    // (requestPort() first, for its user activation; nothing is opened or
+    // written until these pass). An app-only image carries its
+    // esp_app_desc_t at 0x20 and no partition table at all, so its fit is
+    // checked against the `factory` bounds mirrored in partition-layout.js
+    // (from firmware/partitions.csv, drift-guarded by its test).
+    const descriptor = verifyBoardSlug(appBytes, board, [APP_IMAGE_DESC_OFFSET]);
+    if (!descriptor.ok) {
+      throw new Error(descriptor.message);
+    }
+    logToConsole(
+      `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+        16
+      )} matches the selected ${board}.`
+    );
+
+    const fit = verifyAppOnlyImageFits(appBytes);
+    if (!fit.ok) {
+      throw new Error(fit.message);
+    }
+    logToConsole(
+      `Partition fit: ${fit.appSize} bytes of app in the ${fit.partitionSize}-byte factory partition.`
+    );
+
     // esptool-js's writeFlash wants `data` as a Latin-1 binary string, not
     // a Uint8Array — see flash-image-encoding.js's header. (The name keeps
     // "app" — it's still the app image — but holds a binary string now,
     // not raw bytes.)
-    const appImageData = ui8ToBstr(new Uint8Array(await appResponse.arrayBuffer()));
+    const appImageData = ui8ToBstr(appBytes);
 
     setFlashPhase("Connecting to device…");
     transport = new Transport(port);
@@ -619,8 +825,9 @@ async function runUpgradeFlash() {
     }
 
     setFlashPhase("Writing app image — do not disconnect…");
+    writeStarted = true;
     await esploader.writeFlash({
-      fileArray: [{ data: appImageData, address: meta.app_offset }],
+      fileArray: [{ data: appImageData, address: app.app_offset }],
       flashSize: "keep",
       flashMode: "keep",
       flashFreq: "keep",
@@ -644,9 +851,12 @@ async function runUpgradeFlash() {
   } catch (err) {
     console.error("MeshCadet flasher: upgrade flash failed", err);
     setFlashError(
-      `Upgrade failed: ${err.message || err}. Only the app region is ever written by this ` +
-        "path, so your device's identity, config, and history were not touched — safe to " +
-        "retry, or use Fresh install instead."
+      writeStarted
+        ? `Upgrade failed: ${failureReason(err)}. Only the app region is ever written by this ` +
+            "path, so your device's identity, config, and history were not touched — safe to " +
+            "retry, or use Fresh install instead."
+        : `Upgrade failed before any bytes were written: ${failureReason(err)}. Nothing was ` +
+            "flashed — safe to retry, or use Fresh install instead."
     );
     if (transport) {
       try {
@@ -669,5 +879,9 @@ upgradeConnectButton.addEventListener("click", runUpgradeFlash);
 // so this is set once rather than recomputed on every path-choice change.
 freshUnsupported.hidden = WEB_SERIAL_SUPPORTED;
 upgradeUnsupported.hidden = WEB_SERIAL_SUPPORTED;
+// Neither path is available until the user says which board is connected.
+updateBoardNote();
+updateFreshConnectEnabled();
+updateUpgradeConnectEnabled();
 
 loadReleases();

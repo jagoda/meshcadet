@@ -129,6 +129,7 @@ impl MotifLibraryFrame {
             start: Instant::now(),
         }))
         .expect("Slint platform already set in this process");
+        crate::register_device_font(&window);
 
         let ui = MotifLibraryUi::new().expect("MotifLibraryUi::new");
         ui.show().expect("MotifLibraryUi::show");
@@ -294,6 +295,7 @@ impl SpaceBackdropFrame {
             start: Instant::now(),
         }))
         .expect("Slint platform already set in this process");
+        crate::register_device_font(&window);
 
         let ui = SpaceBackdropDemoUi::new().expect("SpaceBackdropDemoUi::new");
         ui.show().expect("SpaceBackdropDemoUi::show");

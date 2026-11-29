@@ -199,6 +199,24 @@ clause below rather than inherit an implicit one from here.
    structural exclusion tied to this board's pin assignment, not an
    implementation gap a future campaign could close — see D5.
 
+   **Scoped by ADR-0017 (2026-11-27).** This clause's premise is the *board*:
+   GPIO45 is outside the RTC-GPIO range on *this* board, which is why the
+   exclusion is "tied to this board's pin assignment". ADR-0017 records a
+   second board — the Heltec WiFi LoRa 32 V4, whose radio DIO1 is GPIO14 and
+   therefore *is* RTC-capable — where that premise does not hold, so the
+   clause's first sentence does not apply there and deep sleep would be that
+   board's software "off" state (ADR-0017 D1/D2), retained as a recorded
+   option and not implemented (ADR-0017's status update). The clause's second
+   half is
+   unaffected and stays true on every board, including that one: deep sleep
+   still destroys volatile SPI2/UART state and is still incompatible with
+   P4's continuous-RX invariant, which ADR-0017 treats as a constraint on
+   *how* the state may be used (user-invoked only, never by a timer), not as a
+   prohibition. Read this clause, D5 row 2 and the "Implementing deep sleep in
+   any form" bullet in §Out of scope as scoped to a board whose DIO1 cannot be
+   an `EXT0`/`EXT1` wake source. The T-Deck's own deep-sleep question is left
+   open, not answered, by that scoping (ADR-0017, open question 1).
+
 **Expected incremental win over DFS alone: order 5–15 mA `[ESTIMATE —
 datasheet-order, not measured: light sleep additionally stops core
 execution and gates peripheral clocks entirely, dropping the SoC's own idle
@@ -346,7 +364,10 @@ figure from ~270.7ms to ~200.7ms in turn.
 
 **Constraint P3 (notifications) — a correctness bound, not a nicety.** The
 incoming-message blink is RENDERED, not merely fired, at the tick period
-(`sync_keyboard_backlight`'s `notif.poll_blink` call). The asleep tick only
+(`sync_keyboard_backlight`'s `notif.poll_blink` call — the same arbiter, now
+named `sync_blink_backlights` because it applies that identical call to
+whichever backlight the board actually has: `firmware_core::ui::idle_tick::
+blink_outputs`). The asleep tick only
 slows to `ASLEEP_IDLE_TICK_MS` while no blink burst is live; a live burst
 forces the tick back to `ASLEEP_BLINK_TICK_MS` (50 ms), inside the Nyquist
 bound against `BLINK_PHASE_MS` (150 ms, `firmware_core::notification`) —
@@ -407,13 +428,15 @@ individual `self.spi.write`/`transfer_in_place` call — the same bracket span a
 diagnostics probe. `GpsDriver` acquires the lock at construction (the driver starts ACTIVE) and at
 every QUIET→ACTIVE reopen, releasing at every ACTIVE→QUIET close
 (`firmware_core::gps::active_window_pm_lock_action`, a pure, host-tested decision function whose
-host tests pin the bracket's symmetry; in a **release** firmware build the `debug_assert_eq!` call
-sites in `GpsDriver::poll` that cross-check the live acquire/release calls against this function
-compile out entirely — `firmware/Cargo.toml`'s `[profile.release]` does not set
-`debug-assertions = true` — so in the shipped binary the bracket's correctness is pinned
+host tests pin the bracket's symmetry; the `debug_assert_eq!` call sites in `GpsDriver::poll` that
+cross-check the live acquire/release calls against this function fire in **no firmware profile** —
+`firmware/Cargo.toml` sets `debug-assertions = false` in `[profile.dev]` (for the image-size
+reason documented there) as well as leaving them off in `[profile.release]` — so the shipped and dev
+binaries do not run that cross-check at all. The bracket's correctness is therefore pinned
 structurally only by `xtask::pm_apb_lock_gate`'s static source guard plus this function's own host
-tests, not by anything the release binary itself runs; the earlier framing ("decided by the pure,
-host-tested function," this leg's own PR body) overstated the release-build mechanism). **Worth
+tests (which do run with debug assertions on, under the root workspace profile), not by anything
+the firmware binary itself evaluates; the earlier framing ("decided by the pure, host-tested
+function," this leg's own PR body) overstated the firmware-build mechanism). **Worth
 recording plainly: with `min_freq_mhz = 80` specifically, these locks are not currently
 load-bearing for P1/P4 by themselves** — `esp_pm`'s own mode derivation
 (`pm_impl.c`, non-ESP32 branch) computes `apb_max_freq = MIN(max_freq_mhz, esp_clk_apb_freq())`,

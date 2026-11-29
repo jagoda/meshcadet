@@ -40,56 +40,14 @@
 
 slint::slint! {
     import { Theme } from "../theme.slint";
-    import { CrescentMoon, CadetPeeking, SpaceBackdrop } from "../motifs.slint";
-
-    component PinDot {
-        in property <bool> filled;
-        // Transient wrong-PIN reject cue (see module doc) — recolors ALL
-        // four dots together for one pulse, distinct from `filled` (which
-        // dots are filled is irrelevant to a reject cue; the whole row
-        // pulses as one signal).
-        in property <bool> reject;
-        width: 18px;
-        height: 18px;
-        Rectangle {
-            border-radius: 9px;
-            background: reject ? Theme.alert : (filled ? Theme.brand-signal : Theme.surface-raised);
-            animate background { duration: 120ms; easing: ease-out; }
-            width: 18px;
-            height: 18px;
-        }
-    }
-
-    component NumPadButton {
-        in property <string> label;
-        in property <bool>   enabled: true;
-        callback clicked;
-
-        // Same 36px key height as pin_entry.rs's NumPadButton — see that
-        // component's own doc for the height-budget rationale.
-        height: 36px;
-        Rectangle {
-            background: btn_touch.has-hover ? Theme.select : Theme.surface;
-            animate background { duration: 100ms; easing: ease-out; }
-            border-radius: 8px;
-            Text {
-                text: label;
-                font-size: Theme.icon-lg; // 20px
-                font-weight: 600;
-                color: enabled ? Theme.text-primary : Theme.text-muted;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            btn_touch := TouchArea {
-                enabled: enabled;
-                clicked => { root.clicked(); }
-            }
-        }
-    }
+    import { Keypad } from "../keypad.slint";
+    import { PinDots } from "../pin_dots.slint";
+    import { CrescentMoon, SpaceBackdrop } from "../motifs.slint";
 
     export component LockScreenUi inherits Window {
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // ── Height budget (mirrors pin_entry.rs's own — see that file) ──
@@ -189,50 +147,30 @@ slint::slint! {
             }
 
             // ── Dot row ─────────────────────────────────────────────────────
-            Rectangle {
-                height: 28px;
-                background: Theme.bg-space;
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 16px;
-                    padding-top: 5px;
-                    PinDot { filled: digits_entered >= 1; reject: reject_trigger; }
-                    PinDot { filled: digits_entered >= 2; reject: reject_trigger; }
-                    PinDot { filled: digits_entered >= 3; reject: reject_trigger; }
-                    PinDot { filled: digits_entered >= 4; reject: reject_trigger; }
-                }
-                CadetPeeking {
-                    width: 24px;
-                    height: 24px;
-                    x: parent.width - self.width - 6px;
-                    y: parent.height - self.height;
-                }
+            // Shared `PinDots` (`ui/pin_dots.slint`) — the same four-dot
+            // progress row `pin_entry.rs` renders, plus this screen's
+            // transient wrong-PIN `reject` pulse (see that component's own
+            // doc for why the cue recolors all four dots together).
+            PinDots {
+                count: digits_entered;
+                reject: reject_trigger;
             }
 
             // ── Numpad (hidden while backing off) ──────────────────────────
-            if !backing_off : GridLayout {
-                spacing: 4px;
-                padding: 5px;
-
-                NumPadButton { col: 0; row: 0; label: "1"; clicked => { root.digit_pressed(1); } }
-                NumPadButton { col: 1; row: 0; label: "2"; clicked => { root.digit_pressed(2); } }
-                NumPadButton { col: 2; row: 0; label: "3"; clicked => { root.digit_pressed(3); } }
-
-                NumPadButton { col: 0; row: 1; label: "4"; clicked => { root.digit_pressed(4); } }
-                NumPadButton { col: 1; row: 1; label: "5"; clicked => { root.digit_pressed(5); } }
-                NumPadButton { col: 2; row: 1; label: "6"; clicked => { root.digit_pressed(6); } }
-
-                NumPadButton { col: 0; row: 2; label: "7"; clicked => { root.digit_pressed(7); } }
-                NumPadButton { col: 1; row: 2; label: "8"; clicked => { root.digit_pressed(8); } }
-                NumPadButton { col: 2; row: 2; label: "9"; clicked => { root.digit_pressed(9); } }
-
-                NumPadButton { col: 0; row: 3; label: "⌫"; clicked => { root.backspace_pressed(); } }
-                NumPadButton { col: 1; row: 3; label: "0"; clicked => { root.digit_pressed(0); } }
-                NumPadButton {
-                    col: 2; row: 3; label: "✓";
-                    enabled: digits_entered == 4;
-                    clicked => { root.confirm_pressed(); }
-                }
+            // Shared `Keypad` (`ui/keypad.slint`) — the SAME 3x4 numeric pad
+            // `pin_entry.rs` renders, extracted so a portrait frame can
+            // compose it with different key geometry instead of forking this
+            // markup. Every value it needs defaults to what was hard-coded
+            // here, so this screen renders byte-identically; the height-budget
+            // rationale that used to live on the `NumPadButton` component
+            // above now lives in that file's module doc. The D4 backoff
+            // REPLACEMENT below stays here: hiding the pad is this screen's
+            // lockout state, not pad structure.
+            if !backing_off : Keypad {
+                confirm-enabled: digits_entered == 4;
+                digit_pressed(d) => { root.digit_pressed(d); }
+                backspace_pressed => { root.backspace_pressed(); }
+                confirm_pressed => { root.confirm_pressed(); }
             }
 
             // ── Backoff countdown (replaces the numpad entirely — D4) ──────

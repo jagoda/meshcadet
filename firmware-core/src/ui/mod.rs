@@ -13,6 +13,24 @@
 //! `slint` into this crate's dependency graph — see that module's doc for
 //! the full reclassification note.
 //!
+//! [`touch`] and [`chsc6x`] are a different, second class of module here:
+//! the pure halves of *device drivers* — the GT911 debounce/wake predicates
+//! and the CHSC6x wire decode/debounce/coordinate transform — not of a
+//! screen. Their I2C/GPIO halves (`TouchDriver`, the burst read and INT pin)
+//! stay in `firmware/src/ui/touch.rs`, and these modules live in this crate
+//! only because it is the host-testable one, under the same re-export shim
+//! and rationale as everything else (see
+//! `docs/adr/0005-firmware-core-extraction.md`).
+//!
+//! [`flush_window`] is the third of that driver class: the pure geometry of
+//! one `mipidsi::Display::set_pixels` address window (ADR-0018 D5). The SPI
+//! write itself stays in `firmware/src/ui/display.rs`, along with the
+//! `debug_assert!` that *names* the frame invariant. That assertion fires in
+//! no firmware profile (`debug-assertions = false` in `[profile.dev]`, and
+//! release does not enable them), which is exactly why the property "every
+//! dirty span maps to an in-frame window" lives here as an exhaustive host
+//! test rather than as a claim about a cross-compiled binary.
+//!
 //! # `UiRuntime`'s own pure helpers
 //!
 //! [`MessageRecord`] (the plain conversation-history record `UiRuntime`
@@ -31,13 +49,18 @@
 pub mod admin_menu;
 pub mod battery_indicator;
 pub mod buzzer;
+pub mod chsc6x;
 pub mod compose;
 pub mod contact_list;
+pub mod flush_window;
 pub mod gps_status;
 pub mod idle_tick;
 pub mod keyboard;
 pub mod lock;
 pub mod message_view;
+pub mod orientation;
+pub mod piezo;
+pub mod repaint;
 pub mod signal_meter;
 pub mod splash;
 pub mod theme;

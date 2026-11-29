@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// keypad.slint — the numeric keypad shared by PIN entry and the lock screen.
+//
+// # Why this is its own file
+//
+// Same second-device argument `contact_row.slint` / `message_bubble.slint` /
+// `status_bar.slint` / `settings_row.slint` make in full: a PORTRAIT 240x320
+// touch-only frame is being added beside the landscape 320x240 T-Deck Plus,
+// and the two frames are TRANSPOSES rather than scales, so a keypad that fills
+// a 320x140 strip has to change its key box rather than be scaled. The keypad's
+// STRUCTURE lives here once and each frame picks the NUMBERS. Every dimension
+// below defaults to today's verified T-Deck value, so a screen that overrides
+// nothing renders byte-for-byte as before.
+//
+// # What was actually duplicated
+//
+// `pin_entry.rs` and `lock.rs` each declared their own `NumPadButton`
+// component — identical markup, down to the comment explaining the 36px key
+// height — followed by two byte-identical 12-key `GridLayout` bodies
+// (1..9, then `⌫ 0 ✓`). The only differences anywhere in that block: the lock
+// screen hides the whole pad while backing off (and swaps in a countdown
+// panel), and both screens gate the confirm key on "all four digits entered".
+// Both of those are SCREEN state, not pad structure, so they stay in the
+// screens: the pad is hidden by the screen's own `if !backing_off :` wrapper
+// and the confirm key's enabled state arrives as `confirm-enabled`.
+//
+// # Height budget (why the defaults are these numbers)
+//
+// The 36px key height is load-bearing, not cosmetic: with a 44px key the
+// pad's laid-out height exceeded the 240px panel and the bottom row
+// (`⌫ 0 ✓`) was clipped off-screen. The pad's OWN minimum is
+// `pad-padding*2 + 4*key-height + 3*key-gap` = 5 + 144 + 12 + 5 = 166px, which
+// is what `pin_entry.rs`'s and `lock.rs`'s own "height budget" comments both
+// account for. As a stretched child of the screen's `VerticalLayout` the pad
+// receives whatever is left over (176px on the 320x240 panel), so `key-height`
+// is the ROW MINIMUM — the layout still divides the surplus evenly, exactly as
+// it did before this extraction.
+//
+// # No text-glyph risk
+//
+// The digits are ASCII and `⌫`/`✓` are curated `gen_emoji_font.c` entries at
+// `Theme.icon-lg`; the glyph-coverage harness (`xtask`'s `verify-glyphs`) now
+// scans this file too (see `xtask/src/lib.rs`'s `UI_COMPONENT_DIR`), so a
+// future glyph or size change here cannot silently blank on hardware.
+import { Theme } from "theme.slint";
+
+// One key. The hover recolor is a 100ms transition on an existing state
+// binding — this UI's animation language, never an infinite loop.
+component KeypadKey {
+    in property <string> label;
+    in property <bool>   enabled: true;
+    in property <length> key-height: 36px;
+    in property <length> key-radius: 8px;
+    in property <length> key-font-size: Theme.icon-lg;
+    in property <int>    key-font-weight: 600;
+    in property <color>  key-fill: Theme.surface;
+    in property <color>  key-hover-fill: Theme.select;
+    in property <color>  key-text-color: Theme.text-primary;
+    in property <color>  key-disabled-text-color: Theme.text-muted;
+    callback clicked;
+
+    height: key-height;
+
+    Rectangle {
+        background: btn_touch.has-hover ? key-hover-fill : key-fill;
+        animate background { duration: 100ms; easing: ease-out; }
+        border-radius: key-radius;
+        Text {
+            text: label;
+            font-size: key-font-size;
+            font-weight: key-font-weight;
+            color: enabled ? key-text-color : key-disabled-text-color;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        btn_touch := TouchArea {
+            enabled: enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// The 3x4 pad. Callers own the digits-entered state machine; this component
+// only reports which key was pressed (see this file's module doc for why the
+// confirm key's `enabled` gating is a property rather than internal state).
+export component Keypad {
+    // The confirm (`✓`) key is live only when the caller's PIN buffer is
+    // complete — both screens today gate it on `digits_entered == 4`.
+    in property <bool> confirm-enabled: false;
+
+    // ── Geometry — T-Deck landscape (320x240) defaults ─────────────────────
+    // `key-height` is a row MINIMUM: the pad is a stretched layout child, so
+    // the surplus height is still divided evenly between the four rows. See
+    // this file's module doc's height-budget note.
+    in property <length> key-height: 36px;
+    in property <length> key-radius: 8px;
+    in property <length> pad-padding: 5px;
+    in property <length> key-gap: 4px;
+
+    // ── Type scale — T-Deck defaults, a registered `Theme` token (see
+    // `theme.slint`'s PIXEL_SIZES sync invariant: a portrait frame must pick
+    // another *registered* size, never an unregistered literal) ───────────
+    in property <length> key-font-size: Theme.icon-lg;
+    in property <int>    key-font-weight: 600;
+
+    // ── Palette roles ──────────────────────────────────────────────────────
+    in property <color>  key-fill: Theme.surface;
+    in property <color>  key-hover-fill: Theme.select;
+    in property <color>  key-text-color: Theme.text-primary;
+    in property <color>  key-disabled-text-color: Theme.text-muted;
+
+    // ── Affordance glyphs (both curated `EMOJI_CPS`/BMP entries) ───────────
+    in property <string> backspace-glyph: "⌫";
+    in property <string> confirm-glyph: "✓";
+
+    callback digit_pressed(int);   // 0-9
+    callback backspace_pressed;
+    callback confirm_pressed;
+
+    GridLayout {
+        spacing: key-gap;
+        padding: pad-padding;
+
+        KeypadKey { col: 0; row: 0; label: "1"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(1); } }
+        KeypadKey { col: 1; row: 0; label: "2"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(2); } }
+        KeypadKey { col: 2; row: 0; label: "3"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(3); } }
+
+        KeypadKey { col: 0; row: 1; label: "4"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(4); } }
+        KeypadKey { col: 1; row: 1; label: "5"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(5); } }
+        KeypadKey { col: 2; row: 1; label: "6"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(6); } }
+
+        KeypadKey { col: 0; row: 2; label: "7"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(7); } }
+        KeypadKey { col: 1; row: 2; label: "8"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(8); } }
+        KeypadKey { col: 2; row: 2; label: "9"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(9); } }
+
+        KeypadKey { col: 0; row: 3; label: backspace-glyph; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.backspace_pressed(); } }
+        KeypadKey { col: 1; row: 3; label: "0"; key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.digit_pressed(0); } }
+        KeypadKey { col: 2; row: 3; label: confirm-glyph; enabled: confirm-enabled;
+                    key-height: root.key-height; key-radius: root.key-radius;
+                    key-font-size: root.key-font-size; key-font-weight: root.key-font-weight;
+                    key-fill: root.key-fill; key-hover-fill: root.key-hover-fill;
+                    key-text-color: root.key-text-color; key-disabled-text-color: root.key-disabled-text-color;
+                    clicked => { root.confirm_pressed(); } }
+    }
+}

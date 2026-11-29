@@ -39,11 +39,39 @@
 //! runnable test, not left as an argument nobody can check.
 //! `firmware/src/radio.rs`'s `GpioDio1Wait` is NOT refactored to call this
 //! function — it is a proven-equivalent reference model, in the same spirit
-//! as `quantize_spin_poll_ms` above, not a live dependency; wiring the two
-//! together is out of scope for a host-validation mission that does not
-//! touch already-landed, already-reviewed `firmware/` behaviour under the
-//! no-HIL constraint (nothing here could be confirmed against real hardware
-//! this session regardless).
+//! as `quantize_spin_poll_ms` above, not a live dependency.
+//!
+//! **Arm-once policy (post-incident).** The production wait originally called
+//! `PinDriver::enable_interrupt` on EVERY `wait_high`, i.e. on the
+//! continuous-RX hot path. That re-enters ESP-IDF's GPIO ISR service /
+//! handler-registration path, which can log, and ESP-IDF's logger shares the
+//! newlib stdout mutex with the application logger. On the Heltec V4 that
+//! deadlocked both cores inside `xPortEnterCriticalTimeout` shortly after UI
+//! start — interrupt WDT on both cores. The fix arms the pin interrupt once
+//! and afterwards only re-enables the pin's interrupt-enable bit after an
+//! actual fire (`esp-idf-hal`'s ISR entry point disables it on every fire).
+//! [`ArmOnceState`] is that decision logic, extracted here so it is
+//! host-testable, and `GpioDio1Wait` holds one at runtime — this one is a live
+//! dependency, not just a reference. [`level_triggered_wait`] below remains the
+//! reference model for the notification/stale-wake/level-recheck half of the
+//! wait (unchanged by the fix); its per-call `arm()` and timeout-`disarm()`
+//! ordering is the PRE-fix sequencing, retained for those tests and not what
+//! production does any more.
+//!
+//! **When the one arm happens (post-regression).** The arm is *lazy*: the first
+//! blocking `wait_high` performs it, not construction. That is not a style
+//! choice — it is an interrupt-budget requirement. Installing the GPIO ISR
+//! service is a non-shared, level-triggered `esp_intr_alloc` at levels 1–3,
+//! and this board's core 0 has exactly 11 such CPU interrupt lines
+//! (`components/esp_hw_support/cpu.c`'s `intr_desc_table`, ESP-IDF v5.2.2).
+//! By the time the radio is constructed, 10 of them are already taken (five by
+//! IDF startup, five by drivers this firmware installs), so arming *in*
+//! `Radio::init` took the last line and starved the UART1 driver installed a
+//! few steps later in `main::run` — `No free interrupt inputs for UART1
+//! interrupt (flags 0xE)`, then a fatal `ESP_ERR_NOT_FOUND`. Deferring the arm
+//! puts it back after UART1 (which is where this wait always allocated before
+//! the arm-once work) while still arming exactly once. See
+//! [`crate::interrupt_budget`] for the full ledger and the headroom.
 
 /// How a [`Dio1Wait`] implementation waits, and its quantization parameters
 /// if any. Used by a host model to charge the correct simulated cost for
@@ -93,6 +121,153 @@ pub trait Dio1Wait {
     fn wait_high(&mut self, timeout_ms: u32) -> Dio1WaitOutcome;
 }
 
+// ── Arm-once interrupt bookkeeping (host-testable, live in firmware) ──────
+
+/// What an arm-once [`Dio1Wait`] implementation must do with the pin
+/// interrupt before it blocks — see [`ArmOnceState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptAction {
+    /// No arm has been attempted yet. Perform THE one arm now: install the
+    /// GPIO ISR service (first call only, inside ESP-IDF), set the pin's
+    /// interrupt type and enable it. Happens on the first *blocking* wait —
+    /// never on the fast path, and never again after this.
+    Arm,
+    /// The one-time arm failed (or a later re-enable did): use the bounded
+    /// spin-poll for this and every subsequent wait, and never touch the
+    /// interrupt again.
+    SpinPoll,
+    /// The pin interrupt is currently disabled because ESP-IDF HAL's ISR
+    /// entry point disables it on every fire (`esp-idf-hal`'s `handle_isr`
+    /// calls `gpio_intr_disable` before invoking the subscribed callback).
+    /// Re-enable it — a register-level `gpio_intr_enable`, NOT
+    /// `PinDriver::enable_interrupt` — before blocking.
+    ReEnable,
+    /// The pin interrupt is enabled; block on the notification directly.
+    Block,
+}
+
+/// Arm-once bookkeeping for the DIO1 level interrupt.
+///
+/// # Why arm-once
+///
+/// `esp-idf-hal`'s `PinDriver::enable_interrupt` re-enters ESP-IDF's GPIO ISR
+/// service and handler-registration path on every call. That path can log
+/// (the service-install path logs on failure; its `GPIO_CHECK` macros log on
+/// invalid state), and ESP-IDF's logger shares the newlib stdout mutex with
+/// the application logger. Driving `enable_interrupt` from every `wait_high`
+/// — i.e. from every continuous-RX poll — made a driver hot path contend for
+/// that mutex with an ordinary UI `log::info!`. On the Heltec V4 both cores
+/// ended up spinning in `xPortEnterCriticalTimeout` and the interrupt WDT
+/// fired on both. The production `GpioDio1Wait` therefore arms exactly ONCE
+/// at construction and afterwards only re-enables the pin's
+/// interrupt-enable bit after an actual fire, via
+/// [`InterruptAction::ReEnable`]. Every ordinary wait — including every
+/// timeout in steady-state RX — takes [`InterruptAction::Block`] and makes no
+/// GPIO/ISR call at all.
+///
+/// # State transitions
+///
+/// - [`ArmOnceState::unarmed`] ⇒ [`InterruptAction::Arm`]. This is the state a
+///   freshly constructed `GpioDio1Wait` is in: nothing has been installed or
+///   registered yet, so radio construction costs no interrupt line (see the
+///   module doc's "When the one arm happens").
+/// - [`Self::note_armed`] with `ok == false` ⇒ permanent
+///   [`InterruptAction::SpinPoll`] (the bounded spin-poll fallback, unchanged
+///   from the pre-interrupt driver). With `ok == true` ⇒ `Block`.
+/// - A fire sets `needs_reenable` ([`Self::note_fired`]) ⇒ one
+///   [`InterruptAction::ReEnable`]; [`Self::note_reenable`] clears it on
+///   success or degrades permanently to `SpinPoll` on failure. One re-enable
+///   per fire, never per wait, and no logging on the per-wait path.
+///
+/// This type lives here rather than in `firmware/` so the decision logic is
+/// host-testable: `firmware/` is xtensa-only and its `#[cfg(test)]` blocks are
+/// type-checked but never executed on the host. `GpioDio1Wait` holds one of
+/// these and consults it at runtime, so the tests below exercise the decisions
+/// the firmware actually ships.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArmOnceState {
+    phase: Phase,
+    needs_reenable: bool,
+}
+
+/// Which of the three mutually exclusive interrupt states the wait is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Construction-time state: no ISR service install, no handler, no arm.
+    Unarmed,
+    /// The one arm succeeded; the pin interrupt exists and is (re-)enabled
+    /// per fire.
+    Armed,
+    /// The interrupt path is unusable; every wait is a bounded spin-poll.
+    Fallback,
+}
+
+impl ArmOnceState {
+    /// A freshly constructed wait: the one arm has NOT happened yet. The first
+    /// blocking `wait_high` performs it (see the module doc for why the arm is
+    /// deferred past `Radio::init`).
+    pub const fn unarmed() -> Self {
+        Self {
+            phase: Phase::Unarmed,
+            needs_reenable: false,
+        }
+    }
+
+    /// Record the result of the one arm [`InterruptAction::Arm`] asked for. A
+    /// failed arm does not fail driver init; it selects the bounded spin-poll
+    /// for every wait, from then on, with no further attempts — the caller
+    /// logs that transition exactly once.
+    pub fn note_armed(&mut self, ok: bool) {
+        self.phase = if ok { Phase::Armed } else { Phase::Fallback };
+        self.needs_reenable = false;
+    }
+
+    /// The HAL ISR entry point disables the pin interrupt on every fire;
+    /// record that a re-enable is required before the next block.
+    pub fn note_fired(&mut self) {
+        self.needs_reenable = true;
+    }
+
+    /// Decide what the wait must do before blocking.
+    pub const fn next_action(&self) -> InterruptAction {
+        match self.phase {
+            Phase::Unarmed => InterruptAction::Arm,
+            Phase::Fallback => InterruptAction::SpinPoll,
+            Phase::Armed if self.needs_reenable => InterruptAction::ReEnable,
+            Phase::Armed => InterruptAction::Block,
+        }
+    }
+
+    /// Record the result of the `gpio_intr_enable` call that
+    /// [`InterruptAction::ReEnable`] asked for. A failure degrades
+    /// permanently to the bounded spin-poll; the caller logs that transition
+    /// exactly once (the state change makes it unreachable afterwards).
+    pub fn note_reenable(&mut self, ok: bool) {
+        if ok {
+            self.needs_reenable = false;
+        } else {
+            self.phase = Phase::Fallback;
+            self.needs_reenable = false;
+        }
+    }
+
+    /// True once the interrupt path is unusable and every wait spin-polls.
+    pub const fn is_fallback(&self) -> bool {
+        matches!(self.phase, Phase::Fallback)
+    }
+
+    /// True before the one arm has been attempted (still costing no interrupt
+    /// line) — the state a wait leaves only via [`Self::note_armed`].
+    pub const fn is_unarmed(&self) -> bool {
+        matches!(self.phase, Phase::Unarmed)
+    }
+
+    /// True once the one arm succeeded (normal operating state).
+    pub const fn is_armed(&self) -> bool {
+        matches!(self.phase, Phase::Armed)
+    }
+}
+
 /// Given that DIO1 would actually assert `edge_at_ms` milliseconds after a
 /// spin-poll of `tick_ms`-spaced `is_high()` checks starts, return the
 /// wall-clock delay (in ms) until the FIRST post-edge check observes it —
@@ -114,10 +289,11 @@ pub fn quantize_spin_poll_ms(edge_at_ms: u32, tick_ms: u32) -> u32 {
 // ── Level-triggered wait state machine (host-testable reference) ──────────
 
 /// The two hardware-adjacent primitives [`level_triggered_wait`] composes,
-/// abstracted so the exact sequencing `firmware/src/radio.rs`'s
-/// `GpioDio1Wait::wait_high` follows (fast-path level check, arm, block on
-/// notify-or-timeout, disarm-on-timeout) can be driven — and every ordering
-/// of edges/timeouts/arm-failures/stale-notifications exercised — by a
+/// abstracted so the sequencing `firmware/src/radio.rs`'s
+/// `GpioDio1Wait::wait_high` follows for notification consumption (fast-path
+/// level check, arm, block on notify-or-timeout, disarm-on-timeout) can be
+/// driven — and every ordering of edges/timeouts/arm-failures/stale-
+/// notifications exercised — by a
 /// scriptable mock on host, without linking `esp-idf-hal` at all. Mirrors
 /// `PinDriver`'s `is_high`/`set_interrupt_type`+`enable_interrupt`/
 /// `disable_interrupt` exactly (`esp-idf-hal` 0.46.2 `src/gpio.rs`).
@@ -186,22 +362,30 @@ pub enum LevelTriggeredOutcome {
     ArmFailed,
 }
 
-/// The exact sequencing `firmware/src/radio.rs`'s `GpioDio1Wait::wait_high`
-/// follows, extracted into a hardware-agnostic reference so it can be
-/// exercised on host against a scriptable [`LevelTriggeredLine`] +
-/// [`OneShotNotify`] mock — this is what lets
+/// The notification-consumption sequencing `firmware/src/radio.rs`'s
+/// `GpioDio1Wait::wait_high` follows, extracted into a hardware-agnostic
+/// reference so it can be exercised on host against a scriptable
+/// [`LevelTriggeredLine`] + [`OneShotNotify`] mock — this is what lets
 /// `meshcadet-perf-radio-host-validation` host-test the armed / fired /
-/// timed-out / spurious-wake / re-arm-ordering state machine `cargo test
-/// --workspace` runs, without linking `esp-idf-hal` (`firmware/` is
-/// xtensa-only and cannot be host-compiled at all — same constraint this
-/// module's own top doc states).
+/// timed-out / spurious-wake state machine `cargo test --workspace` runs,
+/// without linking `esp-idf-hal` (`firmware/` is xtensa-only and cannot be
+/// host-compiled at all — same constraint this module's own top doc states).
+///
+/// This model deliberately retains the **pre-arm-once** per-call `arm()` and
+/// timeout `disarm()` ordering it was written with: those are NOT what
+/// production does any more (production arms once at construction and only
+/// re-enables the pin interrupt per fire — see [`ArmOnceState`]). What this
+/// function still pins is the half the arm-once fix did not change: sticky
+/// notifications are hints, every wake is followed by a fresh level check,
+/// a stale wake loops back, and `Asserted` never comes from a notification
+/// alone.
 ///
 /// 1. **Fast path**: if the line already reads high, return `Asserted`
 ///    immediately — no arm, no wait. This is the self-correcting half of
 ///    the re-arm-race argument: an edge that already landed before this
 ///    call began is still observed.
-/// 2. **Arm**: if arming fails, return `ArmFailed` (caller's fallback
-///    responsibility — see [`LevelTriggeredLine::arm`]'s doc).
+/// 2. **Arm** (pre-arm-once): if arming fails, return `ArmFailed` (caller's
+///    fallback responsibility — see [`LevelTriggeredLine::arm`]'s doc).
 /// 3. **Wait, then re-check**: block on the notification. A notification is
 ///    a HINT that something happened, not a snapshot of the line right now
 ///    — [`OneShotNotify`]'s sticky, exactly-once-consumed state can wake
@@ -547,6 +731,266 @@ mod level_triggered_wait_tests {
             "a notification already consumed by the first call must not also \
              satisfy a second, later call with no new edge"
         );
+    }
+}
+
+/// Tests for the arm-once decision logic `GpioDio1Wait::wait_high` drives at
+/// runtime: exactly one arm, performed by the first *blocking* wait, at most
+/// one cheap re-enable per actual fire, and the bounded spin-poll (with no
+/// further GPIO/ISR calls) after either fails. The harness below is the exact
+/// sequence of `GpioDio1Wait::wait_high`, with the hardware replaced by
+/// counters; it is what turns "the steady-state path no longer calls
+/// `enable_interrupt`" and "construction allocates no interrupt line" from
+/// code-reading claims into assertions.
+#[cfg(test)]
+mod arm_once_state_tests {
+    use super::*;
+
+    /// One simulated `GpioDio1Wait`: the pin level, the arm-once state, and
+    /// the two driver-call counters the fix is about.
+    struct WaitHarness {
+        line_high: bool,
+        state: ArmOnceState,
+        /// The one-time arm's result when the first blocking wait asks for it.
+        arm_will_succeed: bool,
+        /// `set_interrupt_type` + `enable_interrupt` calls. Exactly one, on the
+        /// first blocking wait — never at construction, never per poll.
+        enable_interrupt_calls: u32,
+        /// `gpio_intr_enable` calls: one per fire, never per wait.
+        re_enable_calls: u32,
+    }
+
+    impl WaitHarness {
+        /// `GpioDio1Wait::new`:
+        /// `state = ArmOnceState::unarmed()`, no driver call at all.
+        fn new(arm_ok: bool) -> Self {
+            Self {
+                line_high: false,
+                state: ArmOnceState::unarmed(),
+                arm_will_succeed: arm_ok,
+                enable_interrupt_calls: 0,
+                re_enable_calls: 0,
+            }
+        }
+
+        /// `wait_high`'s fast path: a high line returns `Asserted` without any
+        /// driver call at all (deliberately before `prepare_to_block`).
+        fn fast_path_asserted(&self) -> bool {
+            self.line_high
+        }
+
+        /// `wait_high`'s pre-block step. `false` means "use the bounded
+        /// spin-poll" — the harness does not model the poll itself because
+        /// its cost is not under test here.
+        fn prepare_to_block(&mut self) -> bool {
+            match self.state.next_action() {
+                InterruptAction::Arm => {
+                    self.enable_interrupt_calls += 1;
+                    self.state.note_armed(self.arm_will_succeed);
+                    self.arm_will_succeed
+                }
+                InterruptAction::SpinPoll => false,
+                InterruptAction::Block => true,
+                InterruptAction::ReEnable => {
+                    self.re_enable_calls += 1;
+                    self.state.note_reenable(true);
+                    true
+                }
+            }
+        }
+
+        /// One `wait_high` call that times out with no packet (the
+        /// continuous-RX steady state) or asserts on the fast path.
+        fn wait_high_idle(&mut self) {
+            if self.fast_path_asserted() {
+                return;
+            }
+            // `false` means the bounded spin-poll would run; the poll itself is
+            // not modelled. The notification wait timing out here leaves the
+            // interrupt armed (there is no disarm on the timeout path).
+            let _ = self.prepare_to_block();
+        }
+
+        /// The HAL ISR ran: it disabled the pin interrupt, then signalled.
+        fn isr_fired(&mut self) {
+            self.line_high = true;
+            self.state.note_fired();
+        }
+
+        /// The application issued ClearIrqStatus: DIO1 latches low again.
+        fn clear_line(&mut self) {
+            self.line_high = false;
+        }
+    }
+
+    #[test]
+    fn construction_does_not_arm_and_the_first_blocking_wait_arms_exactly_once() {
+        // The regression this pins: `Radio::init` must cost no interrupt line,
+        // because the GPIO ISR service install is a non-shared level-1..3
+        // `esp_intr_alloc` and the Heltec's core 0 has none left by then.
+        let mut h = WaitHarness::new(true);
+        assert_eq!(
+            h.enable_interrupt_calls, 0,
+            "construction (Radio::init) must not arm — no interrupt line yet"
+        );
+        assert!(h.state.is_unarmed());
+
+        h.wait_high_idle();
+        assert_eq!(h.enable_interrupt_calls, 1, "the first block arms once");
+        assert!(h.state.is_armed());
+
+        for _ in 0..100_000 {
+            h.wait_high_idle();
+        }
+        assert_eq!(
+            h.enable_interrupt_calls, 1,
+            "later waits must never re-arm, however many there are"
+        );
+    }
+
+    #[test]
+    fn a_fast_path_assertion_does_not_arm() {
+        // A line that is already high needs no interrupt to be observed, so the
+        // arm stays deferred (and the interrupt line stays unclaimed) until a
+        // wait that actually has to block.
+        let mut h = WaitHarness::new(true);
+        h.line_high = true;
+        for _ in 0..1_000 {
+            h.wait_high_idle();
+        }
+        assert_eq!(h.enable_interrupt_calls, 0);
+        assert!(h.state.is_unarmed());
+
+        h.clear_line();
+        h.wait_high_idle();
+        assert_eq!(h.enable_interrupt_calls, 1);
+        assert!(h.state.is_armed());
+    }
+
+    #[test]
+    fn steady_state_waits_never_call_enable_interrupt_more_than_once() {
+        // 100 000 RX polls with nothing arriving is the scenario that killed
+        // the Heltec: the old code called `enable_interrupt` on every one.
+        // Under arm-once, all of them take `Block`.
+        let mut h = WaitHarness::new(true);
+        for _ in 0..100_000 {
+            h.wait_high_idle();
+        }
+        assert_eq!(
+            h.enable_interrupt_calls, 1,
+            "the pin interrupt must be armed exactly once"
+        );
+        assert_eq!(
+            h.re_enable_calls, 0,
+            "a timed-out wait must not touch the interrupt at all"
+        );
+    }
+
+    #[test]
+    fn one_fire_costs_exactly_one_re_enable_not_one_per_wait() {
+        let mut h = WaitHarness::new(true);
+        h.wait_high_idle();
+        h.isr_fired();
+        h.clear_line();
+        h.wait_high_idle();
+        assert_eq!(h.re_enable_calls, 1, "the fire needs one re-enable");
+
+        for _ in 0..100_000 {
+            h.wait_high_idle();
+        }
+        assert_eq!(
+            h.re_enable_calls, 1,
+            "subsequent idle waits must not re-enable again"
+        );
+        assert_eq!(h.enable_interrupt_calls, 1);
+    }
+
+    #[test]
+    fn fast_path_assertions_defer_the_re_enable_to_the_next_blocking_wait() {
+        // A fire while the line stays high is observed by the fast path, which
+        // must not call into the driver at all. The pending re-enable is then
+        // performed exactly once, by the next wait that actually blocks.
+        let mut h = WaitHarness::new(true);
+        h.wait_high_idle();
+        h.isr_fired();
+        h.wait_high_idle();
+        assert_eq!(
+            h.re_enable_calls, 0,
+            "the fast path must not re-enable the interrupt"
+        );
+
+        h.clear_line();
+        h.wait_high_idle();
+        assert_eq!(h.re_enable_calls, 1);
+    }
+
+    #[test]
+    fn failed_initial_arm_selects_the_bounded_spin_poll_for_every_wait() {
+        let mut h = WaitHarness::new(false);
+        for _ in 0..1_000 {
+            h.wait_high_idle();
+        }
+        assert!(h.state.is_fallback());
+        assert_eq!(h.enable_interrupt_calls, 1, "one attempt, not one per wait");
+        assert_eq!(h.re_enable_calls, 0);
+    }
+
+    #[test]
+    fn the_arm_state_machine_has_an_explicit_not_yet_armed_state() {
+        let mut state = ArmOnceState::unarmed();
+        assert!(state.is_unarmed());
+        assert!(!state.is_armed());
+        assert!(!state.is_fallback());
+        assert_eq!(state.next_action(), InterruptAction::Arm);
+        // Asking again before the arm result is recorded must not invent a
+        // second action: the caller owns "arm now, then `note_armed`".
+        assert_eq!(state.next_action(), InterruptAction::Arm);
+
+        state.note_armed(true);
+        assert!(!state.is_unarmed());
+        assert!(state.is_armed());
+        assert_eq!(state.next_action(), InterruptAction::Block);
+
+        let mut failed = ArmOnceState::unarmed();
+        failed.note_armed(false);
+        assert!(failed.is_fallback());
+        assert!(!failed.is_unarmed());
+        assert_eq!(failed.next_action(), InterruptAction::SpinPoll);
+    }
+
+    #[test]
+    fn failed_re_enable_degrades_permanently_instead_of_retrying_per_wait() {
+        let mut state = ArmOnceState::unarmed();
+        state.note_armed(true);
+        assert_eq!(state.next_action(), InterruptAction::Block);
+
+        state.note_fired();
+        assert_eq!(state.next_action(), InterruptAction::ReEnable);
+
+        state.note_reenable(false);
+        assert!(state.is_fallback());
+        for _ in 0..1_000 {
+            assert_eq!(
+                state.next_action(),
+                InterruptAction::SpinPoll,
+                "after a failed re-enable the wait must never ask for another one"
+            );
+        }
+    }
+
+    #[test]
+    fn a_successful_re_enable_returns_to_the_blocking_state() {
+        let mut state = ArmOnceState::unarmed();
+        state.note_armed(true);
+        state.note_fired();
+        state.note_reenable(true);
+        assert_eq!(state.next_action(), InterruptAction::Block);
+        // A second fire asks for exactly one more re-enable.
+        state.note_fired();
+        assert_eq!(state.next_action(), InterruptAction::ReEnable);
+        state.note_reenable(true);
+        assert_eq!(state.next_action(), InterruptAction::Block);
+        assert!(!state.is_fallback());
     }
 }
 

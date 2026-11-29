@@ -12,9 +12,10 @@ name: release
 #   1. verifies the tag's version matches the checked-out Cargo.toml version
 #      (the same drift-guard spirit as ci.yml's version-drift-guard job, just
 #      against the tag instead of firmware/Cargo.toml);
-#   2. builds PRODUCTION firmware (default features — NO diagnostics, NO
-#      hil) inside the pinned release container (firmware/release-container/),
-#      injecting the release version via the phase-2 seam
+#   2. builds PRODUCTION firmware for BOTH supported boards (default features
+#      plus that board's cargo feature — NO diagnostics, NO hil) inside the
+#      pinned release container (firmware/release-container/build.sh, once per
+#      board), injecting the release version via the phase-2 seam
 #      (MESHCADET_RELEASE_VERSION, firmware/build.rs::emit_build_version);
 #   3. merges bootloader + custom partition-table (mc_hist) + app into one
 #      flashable image via `esptool merge_bin`
@@ -28,19 +29,41 @@ name: release
 #      the committed `firmware/layout-baseline.txt`) — see
 #      docs/adr/0008-nondestructive-update-artifacts.md, the CONTRACT the
 #      site flasher child consumes;
-#   5. publishes onto the GitHub Release for this tag: the merged image, the
-#      app-only image, an esp-web-tools `manifest.json` (Fresh install) and
-#      `manifest-update.json` (app-only Upgrade, single part @ 0x10000),
-#      `update-meta.json` (layout_hash/upgrade_safe), `SHA256SUMS`, and the
+#   5. publishes onto the GitHub Release for this tag: one merged image and
+#      one app-only image PER BOARD, named
+#      `meshcadet-<tag>-<board>-{merged,app}.bin` (T-Deck Plus included; the
+#      T-Deck's already-published releases keep their historical unsuffixed
+#      names, which the site's asset regexes and version dropdown still
+#      accept), an esp-web-tools `manifest.json` (Fresh install) and
+#      `manifest-update.json` (app-only Upgrade, single part @ 0x10000), each
+#      with one `builds[]` entry per board carrying that board's static
+#      `esp_app_desc.version` slug in a `board` field (the manual
+#      board-selection contract site/flash.html consumes),
+#      `update-meta.json` (shared layout_hash/upgrade_safe plus a per-board
+#      `builds[]` app_asset/app_offset list), `SHA256SUMS`, and the
 #      `NOTICE` / `NotoEmoji-LICENSE.txt` / `NotoColorEmoji-LICENSE.txt` /
 #      `DejaVuSans-LICENSE.txt` attribution files that SIL OFL 1.1
 #      condition (2) requires travel with every redistributed copy of the
 #      rasterized Noto Emoji glyph data (mono font) and the palette-indexed
 #      color-emoji picker-cell rasters (`meshcadet-emoji-picker-color-cells`)
-#      baked into the two firmware images (docs/licensing/DEPENDENCY-AUDIT.md
+#      baked into the firmware images (docs/licensing/DEPENDENCY-AUDIT.md
 #      "Bundled font assets" — the git tree was already compliant; these
 #      binaries were not, until now);
-#   6. attests SLSA build provenance over those ten published assets.
+#   6. attests SLSA build provenance over every published asset.
+#
+# PER-BOARD STATUS: both boards are built and published. The release
+# container runs once per board (tdeck-plus, heltec-v4) with that board's
+# cargo feature + sdkconfig overlay, verifies the built app's
+# esp_app_desc.version against the board slug, and writes
+# meshcadet-<tag>-<board>-{merged,app}.bin plus a per-board
+# update-meta-<board>.json fragment. Those fragments carry the SAME
+# layout_hash/upgrade_safe (the partition table is shared) and differ only in
+# app_asset; the release job merges them into one update-meta.json with a
+# per-board builds[] array, so the site can offer an app-only Upgrade for
+# whichever board the user selected. The manifest/SHA256SUMS/attestation/
+# upload steps below are generic over the board matrix — adding a board means
+# adding its artifact to dist/ and its row to the two board_rows arrays, not
+# changing the publication mechanics.
 #
 # release-please (.github/workflows/release-please.yml) already created the
 # Release object for this tag — changelog notes only, no assets — in the
@@ -50,7 +73,7 @@ name: release
 # §2/§7 for why that flip is otherwise unreachable). This workflow does not
 # create a second, competing Release for the same tag — it finds the one
 # release-please made and edits/uploads onto it (title + real release notes,
-# then the six assets below).
+# then every published asset below).
 #
 # See docs/release-reproducibility.md for the full rebuild + third-party
 # verification recipe (this workflow and that doc must describe the exact
@@ -107,7 +130,7 @@ env:
 
 jobs:
   build:
-    name: build production firmware (merged image)
+    name: build production firmware (per-board images)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -173,32 +196,52 @@ jobs:
             -t meshcadet-release-builder:${{ github.sha }} \
             firmware
 
-      - name: Build production firmware + merged image
+      # One container invocation per board: build.sh takes the board as its
+      # third argument, applies that board's cargo feature + sdkconfig
+      # overlay, and names its outputs with the board. Running them in
+      # sequence in the same job keeps dist/ together for the artifact
+      # uploads below; each invocation gets a fresh container (ESP-IDF is
+      # bootstrapped inside the container on first use), so they do not share
+      # compiler state.
+      - name: Build production firmware + merged image (tdeck-plus)
         run: |
           mkdir -p dist
           docker run --rm \
             -v "${{ github.workspace }}:/build" \
             meshcadet-release-builder:${{ github.sha }} \
-            "${{ steps.version.outputs.tag }}" "${{ steps.sde.outputs.epoch }}"
+            "${{ steps.version.outputs.tag }}" "${{ steps.sde.outputs.epoch }}" \
+            tdeck-plus
+
+      - name: Build production firmware + merged image (heltec-v4)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/build" \
+            meshcadet-release-builder:${{ github.sha }} \
+            "${{ steps.version.outputs.tag }}" "${{ steps.sde.outputs.epoch }}" \
+            heltec-v4
 
       - name: Upload merged image artifact
         uses: actions/upload-artifact@v7
         with:
           name: merged-image
-          path: dist/meshcadet-${{ steps.version.outputs.tag }}-merged.bin
+          # Glob rather than one hardcoded name: one merged image per board
+          # (see this workflow's header), so a board added to the release
+          # container's output is published without touching this step.
+          path: dist/meshcadet-*-merged.bin
           if-no-files-found: error
 
-      # The app-only update artifact + its compatibility-gate metadata
+      # The app-only update artifacts + their compatibility-gate fragments
       # (docs/adr/0008-nondestructive-update-artifacts.md) — build.sh writes
       # both directly, since layout_hash needs the raw bootloader.bin/
       # partition-table.bin bytes only available inside the build container.
+      # One fragment per board; the release job merges them after download.
       - name: Upload update-artifact + metadata
         uses: actions/upload-artifact@v7
         with:
           name: update-artifacts
           path: |
-            dist/meshcadet-${{ steps.version.outputs.tag }}-app.bin
-            dist/update-meta.json
+            dist/meshcadet-*-app.bin
+            dist/update-meta-*.json
           if-no-files-found: error
 
   release:
@@ -217,6 +260,22 @@ jobs:
         with:
           name: update-artifacts
           path: dist
+
+      # build.sh writes one fragment per board (same layout gate, different
+      # app_asset). Fold them into the single update-meta.json the site
+      # fetches, keeping the T-Deck's app_asset/app_offset at top level for
+      # ADR-0008-era consumers and listing every board under builds[].
+      - name: Merge per-board update-meta fragments
+        run: |
+          set -euo pipefail
+          for board in tdeck-plus heltec-v4; do
+            if [ ! -f "dist/update-meta-${board}.json" ]; then
+              echo "::error::dist/update-meta-${board}.json is missing — the ${board} build did not produce its update metadata." >&2
+              exit 1
+            fi
+          done
+          firmware/release-container/generate-update-meta.sh --merge dist dist/update-meta.json
+          python3 -m json.tool dist/update-meta.json >/dev/null
 
       # SIL OFL 1.1 condition (2) requires the license text + copyright
       # notice travel with EVERY redistributed copy of a Modified Version —
@@ -246,20 +305,44 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cat > dist/manifest.json <<EOF
+
+          # Board matrix for the site flasher's MANUAL board selection
+          # (site/flash.html): `board` is the same static per-board slug the
+          # image carries in `esp_app_desc.version`
+          # (xtask/src/board_slug.rs::BOARD_BUILDS, verified against the built
+          # .bin by `xtask verify-app-desc`), and the flasher refuses an image
+          # whose descriptor doesn't match the board the user picked.
+          # Every board's asset name includes its board (the T-Deck Plus
+          # included) — releases published before per-board images existed
+          # keep their unsuffixed T-Deck names, which site/flash-manifest.js
+          # accepts as a legacy alternative. Both boards are expected to be
+          # present now that build.sh is board-aware; a missing image is an
+          # error (never an entry pointing at an asset that 404s), and the
+          # flasher would otherwise say "This version doesn't publish an
+          # image for <board>" instead of failing mid-download.
+          board_rows=(
+            "tdeck-plus|-tdeck-plus"
+            "heltec-v4|-heltec-v4"
+          )
+
           {
-            "name": "MeshCadet",
-            "version": "${TAG}",
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "meshcadet-${TAG}-merged.bin", "offset": 0 }
-                ]
-              }
-            ]
-          }
-          EOF
+            printf '{\n  "name": "MeshCadet",\n  "version": "%s",\n  "builds": [\n' "$TAG"
+            first=1
+            for row in "${board_rows[@]}"; do
+              board="${row%%|*}"
+              suffix="${row#*|}"
+              image="meshcadet-${TAG}${suffix}-merged.bin"
+              if [ ! -f "dist/${image}" ]; then
+                echo "::error::dist/${image} is missing — the release build did not produce the ${board} merged image." >&2
+                exit 1
+              fi
+              [ "$first" -eq 1 ] || printf ',\n'
+              first=0
+              printf '    {\n      "chipFamily": "ESP32-S3",\n      "board": "%s",\n      "parts": [\n        { "path": "%s", "offset": 0 }\n      ]\n    }' "$board" "$image"
+            done
+            printf '\n  ]\n}\n'
+          } > dist/manifest.json
+          python3 -m json.tool dist/manifest.json >/dev/null
 
       # The app-only Upgrade counterpart to manifest.json above — a single
       # part at 0x10000 (65536, the `factory` app partition offset —
@@ -279,21 +362,43 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cat > dist/manifest-update.json <<EOF
+
+          # Same board matrix and per-board asset naming as manifest.json
+          # above, with the app-only part at 0x10000 (65536, the `factory` app
+          # partition offset — firmware/partitions.csv) instead of a merged
+          # image at 0. `new_install_prompt_erase: false` per
+          # docs/adr/0008-nondestructive-update-artifacts.md D4: the manifest
+          # shape must not itself force a full-chip erase — esp-web-tools' own
+          # erase semantics for a genuinely non-erasing write are resolved live
+          # by the site child; this manifest is what makes that resolution
+          # possible in the first place. `update-meta.json` (mirrored alongside)
+          # carries `upgrade_safe` — the site child must gate offering this
+          # manifest on that flag, since a layout-incompatible device flashed
+          # app-only would be corrupted regardless of what this manifest itself
+          # says.
+          board_rows=(
+            "tdeck-plus|-tdeck-plus"
+            "heltec-v4|-heltec-v4"
+          )
+
           {
-            "name": "MeshCadet (Upgrade)",
-            "version": "${TAG}",
-            "new_install_prompt_erase": false,
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "meshcadet-${TAG}-app.bin", "offset": 65536 }
-                ]
-              }
-            ]
-          }
-          EOF
+            printf '{\n  "name": "MeshCadet (Upgrade)",\n  "version": "%s",\n  "new_install_prompt_erase": false,\n  "builds": [\n' "$TAG"
+            first=1
+            for row in "${board_rows[@]}"; do
+              board="${row%%|*}"
+              suffix="${row#*|}"
+              image="meshcadet-${TAG}${suffix}-app.bin"
+              if [ ! -f "dist/${image}" ]; then
+                echo "::error::dist/${image} is missing — the release build did not produce the ${board} app image." >&2
+                exit 1
+              fi
+              [ "$first" -eq 1 ] || printf ',\n'
+              first=0
+              printf '    {\n      "chipFamily": "ESP32-S3",\n      "board": "%s",\n      "parts": [\n        { "path": "%s", "offset": 65536 }\n      ]\n    }' "$board" "$image"
+            done
+            printf '\n  ]\n}\n'
+          } > dist/manifest-update.json
+          python3 -m json.tool dist/manifest-update.json >/dev/null
 
       - name: Generate SHA256SUMS
         env:
@@ -301,9 +406,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          # Globs, so every per-board image is covered: one line per *.bin.
+          # The T-Deck Plus is board-suffixed from this release on; already
+          # published releases keep whatever names they shipped with.
           sha256sum \
-            "meshcadet-${TAG}-merged.bin" \
-            "meshcadet-${TAG}-app.bin" \
+            meshcadet-*-merged.bin \
+            meshcadet-*-app.bin \
             manifest.json \
             manifest-update.json \
             update-meta.json \
@@ -314,16 +422,17 @@ jobs:
             > SHA256SUMS
           cd -
 
-      # Provenance for exactly the ten published assets, over their final
-      # bytes (post-manifest/checksum generation, pre-upload) — see
+      # Provenance for exactly the published assets, over their final bytes
+      # (post-manifest/checksum generation, pre-upload) — see
       # docs/release-reproducibility.md for the `gh attestation verify`
-      # third-party re-check this pairs with.
+      # third-party re-check this pairs with. The `.bin` globs cover one image
+      # per board.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/meshcadet-${{ github.ref_name }}-merged.bin
-            dist/meshcadet-${{ github.ref_name }}-app.bin
+            dist/meshcadet-*-merged.bin
+            dist/meshcadet-*-app.bin
             dist/manifest.json
             dist/manifest-update.json
             dist/update-meta.json
@@ -350,7 +459,7 @@ jobs:
       # Idempotent by design (both the release-object step and the asset
       # upload): re-running this job (workflow_dispatch or re-running a
       # failed run) safely repeats "point the Release at the real
-      # title/notes, then re-upload all six assets" rather than needing the
+      # title/notes, then re-upload every published asset" rather than needing the
       # manual `gh release upload <missing-file>` / `gh release delete` +
       # re-run recovery a plain, non-idempotent `gh release create` would
       # require after a network blip mid-upload.
@@ -410,17 +519,21 @@ jobs:
 
           # --clobber: overwrite any asset a prior partial run already
           # uploaded, rather than failing with "asset already exists".
-          gh release upload "${TAG}" --clobber \
-            "dist/meshcadet-${TAG}-merged.bin" \
-            "dist/meshcadet-${TAG}-app.bin" \
-            "dist/manifest.json" \
-            "dist/manifest-update.json" \
-            "dist/update-meta.json" \
-            "dist/SHA256SUMS" \
-            "dist/NOTICE" \
-            "dist/NotoEmoji-LICENSE.txt" \
-            "dist/NotoColorEmoji-LICENSE.txt" \
-            "dist/DejaVuSans-LICENSE.txt"
+          # The `dist/meshcadet-*` globs shell-expand to one path per board
+          # image (each new asset carries its board in the filename).
+          assets=(
+            dist/meshcadet-*-merged.bin
+            dist/meshcadet-*-app.bin
+            dist/manifest.json
+            dist/manifest-update.json
+            dist/update-meta.json
+            dist/SHA256SUMS
+            dist/NOTICE
+            dist/NotoEmoji-LICENSE.txt
+            dist/NotoColorEmoji-LICENSE.txt
+            dist/DejaVuSans-LICENSE.txt
+          )
+          gh release upload "${TAG}" --clobber "${assets[@]}"
 
           # Un-draft last, now that the real notes and every asset are in
           # place, so `release: published` fires exactly once with a

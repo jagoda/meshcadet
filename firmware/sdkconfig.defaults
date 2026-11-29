@@ -238,3 +238,29 @@ CONFIG_PM_ENABLE=y
 # non-obvious hazard (build.rs's system FreeType/DejaVu emoji-font
 # generation, addressed by the pinned release container, not by this option).
 CONFIG_APP_REPRODUCIBLE_BUILD=y
+
+# ── Image identity: static per-board slug ────────────────────────────────────────
+#
+# WHY THIS IS STATIC BY DESIGN: ESP-IDF's default project.cmake derives
+# PROJECT_VER from `git describe` at CMake-configure time. esp-idf-sys
+# generates its synthetic CMake project under firmware/target/, and ordinary
+# source edits only relink the Rust app — CMake (and therefore git describe)
+# is not re-run. The value freezes at whatever worktree state CMake last
+# configured, can permanently bake in a `-dirty` suffix, and falls back to
+# "1" in a release container where git describe fails. A value that cannot go
+# stale is better than a fresh one that can, so this is NOT a release/build
+# identity: it is a fixed board slug. The firmware's authoritative build
+# identity remains `firmware build:` from build.rs (MESHCADET_BUILD_VERSION).
+#
+# Consequence for the boot log: the esp-idf `App version:` line now means
+# *board* ("tdeck-plus" here, "heltec-v4" in the Heltec overlays), not release.
+# Every board build restates this pair in its own overlay so it cannot inherit
+# the value below: `xtask verify-board-slugs` fails if an overlay omits its
+# CONFIG_APP_PROJECT_VER, and `xtask verify-app-desc --board <board>` checks
+# the built image carries that board's slug (the board->slug matrix lives in
+# xtask/src/board_slug.rs). CI, the per-board build scripts and the release
+# container run them so a mislabelled image cannot ship.
+# Both boards are ESP32-S3 with the same USB VID/PID, so this descriptor is
+# the pre-flash identity channel the web flasher will later enforce.
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="tdeck-plus"

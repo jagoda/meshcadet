@@ -34,10 +34,14 @@ all three in sync.
   note — and linked from the top nav in the same order; add a new one the
   same way and it shows up in nav + on the page without touching anything
   else. `#about` ("What it does") is a `.card-grid` of the core feature/policy
-  points. `#screenshots` is a responsive `.screenshot-grid` of five
-  device-resolution (320x240) PNGs, each in a subtle rounded-corner +
-  drop-shadow `.screenshot-card` frame (`styles.css`) — see the `assets/`
-  bullet below for their provenance. `#getting-started` is the flash →
+  points. `#screenshots` holds one gallery per board: a `.screenshot-grid`
+  of five device-resolution (320x240) T-Deck renders, then a
+  `.screenshot-grid-portrait` of seven 240x320 Heltec renders plus the
+  single landscape Compose frame (`.screenshot-card-landscape`) — each in a
+  subtle rounded-corner + drop-shadow `.screenshot-card` frame
+  (`styles.css`); the portrait grid caps its images at their native 240px so
+  nothing is upscaled. See the `assets/` bullet below for provenance and
+  regeneration. `#getting-started` is the flash →
   provision → message flow: three numbered `.steps` cards, each with a CTA to
   `flash.html` / `provisioner.html` / the project docs, plus a subtle Web
   Serial browser-requirement note. `#design` closes the page with the
@@ -54,7 +58,25 @@ all three in sync.
   preserves device identity/config/history). Both paths drive a shared
   hand-rolled `esptool-js` flow (no `esp-web-tools`/`<esp-web-install-button>`
   dependency at all — see ADR-0011) plus a shared page-level status bar +
-  expandable console. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
+  expandable console. **Board selection is manual and required**: the page
+  supports the T-Deck Plus (landscape, physical keyboard) and the Heltec V4
+  R2 + TFT kit (portrait, touch), both ESP32-S3 with the same native USB
+  VID/PID (`303A:1001`), so nothing observable at connect time says which is
+  plugged in — there is deliberately no default board, every connect button
+  stays disabled until one is picked, and both paths verify the downloaded
+  image's board slug and partition fit before any device I/O (see
+  `esp-app-descriptor.js` / `partition-layout.js` below). A wrong-board write
+  is a damage path (SPI/I2C onto power-rail and FEM-control pins), not just a
+  boot failure. An on-page **"Which board do I have?"** helper (`#which-board`)
+  answers it from the device itself — physical shape and screen orientation,
+  keyboard presence, and whether the display was a kit the owner fitted — and
+  names the Heltec build's known gaps (no battery level, audible
+  notifications only with the optional kit buzzer module fitted, while visual
+  notifications pulse the panel backlight without it and the firmware cannot
+  detect whether the module is present, unverified GPS, no
+  antenna detection) and that no release
+  publishes a Heltec image yet, rather than leaving them for the user to
+  discover after flashing. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
   not CDN-imported — see that file's own header and `flash.js`'s header for
   why: meshcadet-flasher-cdn-import-unpinned-integrity, same rationale as
   `provisioner.js`'s `qrcode` vendoring below), since this page's entire
@@ -62,11 +84,13 @@ all three in sync.
   compromised CDN edge/DNS there means total device compromise. `flash.js` fetches
   `api.github.com/repos/jagoda/meshcadet/releases` client-side to populate
   the version dropdown (shared by both paths), then writes either
-  `firmware/<tag>/manifest.json`'s merged-image parts (Fresh, shape-checked
-  by `flash-manifest.js`'s `resolveFreshInstallParts`) or
+  `firmware/<tag>/manifest.json`'s merged-image parts for the selected board
+  (Fresh, shape-checked by `flash-manifest.js`'s `resolveFreshInstall`) or
   `firmware/<tag>/<app_asset>` from `firmware/<tag>/update-meta.json`
-  (Upgrade, gated on `upgrade_safe`, shape-checked by `upgrade-gate.js`'s
-  `isValidUpdateMeta`) — **not** directly at the GitHub Release asset, which
+  (Upgrade, gated on the shared `upgrade_safe` and resolved per board through
+  its `builds[]` entries, shape-checked by `upgrade-gate.js`'s
+  `isValidUpdateMeta`/`resolveUpdateMetaApp`) — **not** directly at the
+  GitHub Release asset, which
   is cross-origin-blocked (no `Access-Control-Allow-Origin` on the
   release-asset redirect chain, verified live). See ADR-0006
   (`docs/adr/0006-web-flasher.md`) for the version-selector/mirror design,
@@ -76,6 +100,31 @@ all three in sync.
   `.github/workflows/pages-deploy.yml`'s "Mirror recent release firmware
   assets" step populates `firmware/<tag>/` at deploy time (git-ignored, not
   checked in — see below).
+- `esp-app-descriptor.js` — DOM-free read of ESP-IDF's `esp_app_desc_t`
+  (`magic 0xABCD5432`, `version[32]` at `+0x10`) at `0x20` of an app image or
+  `0x10020` of a merged image, and the board-slug comparison both flash paths
+  run against the selected board (`tdeck-plus` / `heltec-v4`). Fails closed
+  on a missing magic or a mismatched slug. The one compatibility exception is
+  a board-less (pre-per-board) release for the T-Deck Plus: its images
+  predate the slug and carry ESP-IDF's `"1"` fallback, so a version that is
+  not a known board slug is accepted only on that path — a known board slug
+  still has to match the selection. The vendored esptool-js has no
+  descriptor parser, and `esptool image_info` only inspects offset 0 of a
+  merged bin (the bootloader), which is why this slices the image itself.
+  Tested under plain `node` via `esp-app-descriptor.test.mjs`, run by
+  `pages-check.yml`'s `check` job; that test also asserts its constants still
+  equal `xtask/src/app_desc.rs`'s, the build/release-time half of the same
+  guard.
+- `partition-layout.js` — DOM-free partition-table read plus the
+  image-vs-partition size gate: parses `esp_partition_info_t` entries out of a
+  merged image (table at `0x8000`), finds the `factory` app partition, and
+  refuses when the app bytes that follow it do not fit; an app-only (Upgrade)
+  image carries no table, so its size is checked against the `factory` bounds
+  mirrored from `firmware/partitions.csv` (the test parses that CSV and fails
+  on drift). This is the check whose absence let a 6.8 MB app be written into
+  the 6 MiB partition — `espflash` compared against the chip's 16 MB flash
+  instead, and the bootloader then refused to boot. Tested under plain `node`
+  via `partition-layout.test.mjs`, run by `pages-check.yml`'s `check` job.
 - `flash-image-encoding.js` — the Uint8Array -> Latin-1 binary-string
   conversion `flash.js`'s Fresh and Upgrade paths both apply to a downloaded
   firmware image before handing it to esptool-js's `ESPLoader.writeFlash`,
@@ -88,21 +137,31 @@ all three in sync.
   hardware step, same as the rest of this page's esptool-js mechanics — see
   `docs/adr/0011-unified-esptool-js-flasher.md`.
 - `flash-manifest.js` — DOM-free validation for the Fresh-install path's
-  `manifest.json` shape: `resolveFreshInstallParts` picks the
-  chip-family-matched `{path, offset}` parts to write, or fails closed
-  (`null`) on anything malformed/unexpected — same "fail closed" contract as
-  `upgrade-gate.js`'s `isValidUpdateMeta` for `update-meta.json`. Tested
-  under plain `node` via `flash-manifest.test.mjs`, run by
-  `pages-check.yml`'s `check` job — see `docs/adr/0011-unified-esptool-js-
-  flasher.md`.
+  `manifest.json` shape and per-board build selection:
+  `resolveFreshInstall` picks the entry whose `chipFamily` AND `board` match
+  the connected device and the selected board, returns a user-facing refusal
+  reason otherwise (`resolveFreshInstallParts` is the `parts`/`null` view of
+  the same decision), and fails closed on a wrong-board or malformed
+  manifest — same "fail closed" contract as `upgrade-gate.js`'s
+  `isValidUpdateMeta` for `update-meta.json`. A build with no `board` field
+  is the pre-per-board release shape and resolves only for the T-Deck Plus
+  (`BOARDS[].acceptsBoardLessBuild`): those releases predate the Heltec V4,
+  so a board-less image can only be a T-Deck one; the Heltec entry refuses
+  it. Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
+  `flash.html`'s board radios match `BOARDS` and that no board is
+  preselected), run by `pages-check.yml`'s `check` job — see
+  `docs/adr/0011-unified-esptool-js-flasher.md`.
 - `upgrade-gate.js` — DOM-free validation for the Upgrade path's
-  `update-meta.json` gate: `isValidUpdateMeta` checks both `upgrade_safe` and
-  that `app_asset`/`app_offset` have the exact shape `flash.js`'s Upgrade
-  flow expects, failing closed (Fresh install only) on anything else — a
-  missing field, a wrong offset, or an `app_asset` that doesn't match
-  `release.yml`'s naming convention (guards against path traversal via a
-  malformed/corrupted metadata file). Tested under plain `node` via
-  `upgrade-gate.test.mjs`, run by `pages-check.yml`'s `check` job — see
+  `update-meta.json` gate: `isValidUpdateMeta` checks the shared
+  `upgrade_safe` and top-level `app_asset`/`app_offset` shape, and
+  `resolveUpdateMetaApp` picks the SELECTED board's
+  `{board, app_asset, app_offset}` out of `builds[]` (falling back to the
+  legacy top-level unsuffixed T-Deck app for old releases). Both fail closed
+  (Fresh install only) on anything else — a missing field, a wrong offset, a
+  board/asset mismatch, or an asset name that doesn't match `release.yml`'s
+  naming convention (guards against path traversal via a malformed/corrupted
+  metadata file). Tested under plain `node` via `upgrade-gate.test.mjs`, run
+  by `pages-check.yml`'s `check` job — see
   `docs/adr/0009-two-path-flasher.md` D2.
 - `provisioner/codec.js` — pure-JS port of the USB-serial provisioning wire
   protocol (`protocol/src/provisioning.rs`): frame encode/decode, CRC-16/ARC,
@@ -295,7 +354,11 @@ all three in sync.
   `assets/screenshot-{splash,contacts,groups,messages,compose}.png` are a
   different kind of generated asset: 320x240 host-sim renders of the REAL
   production screens (`firmware/src/ui/screens/{splash,contact_list,
-  message_view,compose}.rs`'s markup, mounted verbatim), seeded with
+  message_view,compose}.rs`'s markup, mounted verbatim — the contact-list rows,
+  message bubbles and header bands come from the shared
+  `firmware/src/ui/{contact_row,message_bubble,status_bar}.slint` components,
+  the same files the real screens import),
+  seeded with
   tasteful sample data, produced by `ui_sim`'s render rigs — `splash_promo`,
   `contact_list_promo` (rendered twice, via `contact_list_promo_render` for
   the Contacts tab and `groups_promo_render` for the Groups tab — the latter
@@ -307,6 +370,18 @@ all three in sync.
   <name>_promo_render` (`contact_list_promo_render`, `groups_promo_render`,
   `message_view_promo_render`, `compose_promo_render`, or
   `splash_promo_render`) after a markup, theme, or seed-data change.
+  `assets/heltec-*.png` are the Heltec gallery's images: byte-for-byte
+  **copies** of the review renders committed under `docs/renders/`, not a
+  second render path — seven portrait 240x320 compositions
+  (`heltec-splash`, `-unprovisioned`, `-message-view`, `-admin-menu`,
+  `-gps-status`, `-lock`, `-pin-entry`, from
+  `docs/renders/portrait-screens/`) plus the landscape Compose frame with
+  its on-screen keyboard (`heltec-compose-osk`, from
+  `docs/renders/compose-heltec-osk.png`). GitHub Pages deploys only `site/`,
+  so the files have to live here; after regenerating an original with
+  `cargo run -p ui_sim --bin portrait_capture -- <screen>` or
+  `MESHCADET_WRITE_RENDER=1 cargo test -p ui_sim --test compose_heltec_osk`,
+  re-copy it to the matching `assets/heltec-*.png` name.
 - `firmware/` — **not checked in.** Populated at deploy time by
   `.github/workflows/pages-deploy.yml`, which mirrors each recent GitHub
   Release's `manifest.json` + merged firmware image into

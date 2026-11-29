@@ -37,9 +37,10 @@ slint::slint! {
     // Verbatim copy of `splash.rs`'s markup — see this file's module doc
     // for why a copy (not an import) is used here.
 
-    export component SplashPromoUi inherits Window {
-        width: 320px;
-        height: 240px;
+    export component SplashScreenUi inherits Window {
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
         // `SpaceBackdrop` no longer carries a default `source` (production
@@ -166,7 +167,7 @@ impl Platform for SplashPromoPlatform {
 /// ensure exactly one [`SplashPromoFrame::new`] runs per process.
 pub struct SplashPromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: SplashPromoUi,
+    ui: SplashScreenUi,
 }
 
 impl SplashPromoFrame {
@@ -180,8 +181,8 @@ impl SplashPromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = SplashPromoUi::new().expect("SplashPromoUi::new");
-        ui.show().expect("SplashPromoUi::show");
+        let ui = SplashScreenUi::new().expect("SplashScreenUi::new");
+        ui.show().expect("SplashScreenUi::show");
 
         SplashPromoFrame { window, ui }
     }

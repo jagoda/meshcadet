@@ -176,6 +176,16 @@ a {
   margin: 0 0 28px;
 }
 
+/* Which devices this page is about, kept as its own line under the tagline
+   so the hero never reads as a single-board product. The negative top margin
+   pulls it up against the tagline's own 28px bottom margin rather than
+   loosening the hero's spacing. */
+.boards-note {
+  color: var(--text-secondary);
+  font-size: 14px;
+  margin: -12px 0 28px;
+}
+
 .cta-row {
   display: flex;
   gap: 12px;
@@ -430,6 +440,53 @@ a {
   color: var(--text-secondary);
 }
 
+/* Per-device heading in the screenshots section (one per board): mono/gold
+   so it reads as gallery metadata rather than a page section heading, and
+   extra top margin when it follows a grid. */
+.gallery-heading {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--star-gold);
+  margin: 0 0 20px;
+}
+
+.screenshot-grid + .gallery-heading {
+  margin-top: 48px;
+}
+
+.gallery-note {
+  color: var(--text-secondary);
+  font-size: 14px;
+  max-width: 720px;
+  margin: 0 0 24px;
+}
+
+/* Heltec gallery: the frames are portrait 240x320, so the columns are
+   narrower than the landscape grid's. `max-width` caps each image at its
+   native width (no upscaling past 240px) while `max-width: 100%` above still
+   lets them shrink on narrow screens. The one landscape Compose frame keeps
+   its 320px ceiling. */
+.screenshot-grid-portrait {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  align-items: start;
+}
+
+.screenshot-grid-portrait .screenshot-card img {
+  max-width: 240px;
+}
+
+.screenshot-grid-portrait .screenshot-card-landscape img {
+  max-width: 320px;
+}
+
+.gallery-footnote {
+  margin-top: 24px;
+  max-width: 720px;
+}
+
 /* ── Web flasher (flash.html) ──────────────────────────────────────── */
 
 .hero-flash {
@@ -463,6 +520,24 @@ a {
   color: var(--text-secondary);
   font-size: 14px;
   margin: 0 0 8px;
+}
+
+/* Board-identification checklist (flash.html's "Which board do I have?"):
+   one observable difference per item, device name leading, so a reader can
+   answer it by looking at the board in their hand. */
+.board-id-list {
+  margin: 0 0 8px;
+  padding-left: 20px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.board-id-list li {
+  margin-bottom: 8px;
+}
+
+.board-id-list strong {
+  color: var(--text-primary);
 }
 
 .version-label {

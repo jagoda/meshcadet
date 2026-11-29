@@ -172,6 +172,7 @@ pub mod signal_meter;
 /// sibling `signal_meter`.
 pub mod battery_indicator;
 
+pub mod contact_list_portrait_promo;
 /// Promotional landing-page screenshot render rig for the contact-list
 /// screen (`site/index.html`'s screenshots gallery). See that module's own
 /// doc for why it copies the real screen's markup in full rather than a
@@ -182,9 +183,79 @@ pub mod contact_list_promo;
 /// screen. See `contact_list_promo`'s module doc for the shared rationale.
 pub mod message_view_promo;
 
+/// Host render rig for the PORTRAIT (Heltec 240x320) message-view
+/// composition (`firmware/src/ui/screens/message_view_portrait.rs`) — the
+/// per-board arrangement the T-Deck does not compile. Deliberately outside
+/// the golden gate's `RIGS` (the committed T-Deck baseline must stay
+/// untouched); bound to the firmware by `xtask verify-screen-markup-drift`,
+/// with its own assertions in `tests/portrait_message_view.rs` and a
+/// committed PNG under `docs/renders/portrait-screens/`.
+pub mod message_view_portrait_promo;
+
+/// Host render rig for the PORTRAIT PIN-entry pad
+/// (`firmware/src/ui/screens/pin_entry_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS` (the
+/// committed T-Deck baseline must stay untouched), bound to the firmware by
+/// `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_pin_entry.rs`, and rendered to
+/// `docs/renders/portrait-screens/pin_entry.png`.
+pub mod pin_entry_portrait_promo;
+
+/// Host render rig for the PORTRAIT lock overlay
+/// (`firmware/src/ui/screens/lock_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS`, bound to
+/// the firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_lock.rs`, and rendered to
+/// `docs/renders/portrait-screens/lock.png`.
+pub mod lock_portrait_promo;
+
+/// Host render rig for the PORTRAIT GPS status screen
+/// (`firmware/src/ui/screens/gps_status_portrait.rs`). Same posture as
+/// `message_view_portrait_promo`: outside the golden gate's `RIGS`, bound to
+/// the firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_gps_status.rs`, and rendered to
+/// `docs/renders/portrait-screens/gps_status.png`.
+pub mod gps_status_portrait_promo;
+
+/// Host render rig for the PORTRAIT admin menu
+/// (`firmware/src/ui/screens/admin_menu_portrait.rs`, ADR-0018 D7's stacked
+/// rows). Same posture as `message_view_portrait_promo`: outside the golden
+/// gate's `RIGS`, bound to the firmware by
+/// `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_admin_menu.rs`, and rendered to
+/// `docs/renders/portrait-screens/admin_menu.png`.
+pub mod admin_menu_portrait_promo;
+
+/// Host render rig for the PORTRAIT boot splash
+/// (`firmware/src/ui/screens/splash_portrait.rs`, ADR-0018 D1). Same posture
+/// as the other portrait rigs: outside the golden gate's `RIGS`, bound to the
+/// firmware by `xtask verify-screen-markup-drift`, asserted by
+/// `tests/portrait_splash.rs`, and rendered to
+/// `docs/renders/portrait-screens/splash.png`.
+pub mod splash_portrait_promo;
+
+/// Host render rig for the PORTRAIT unprovisioned screen
+/// (`firmware/src/ui/screens/unprovisioned_portrait.rs`, ADR-0018 D1). Same
+/// posture as the other portrait rigs — and the only full-markup rig this
+/// screen has, since the landscape module is deliberately not mirrored by
+/// `ui_sim`'s `HostSimUi` (see `xtask`'s `NO_FULL_COPY_RIG` reason).
+pub mod unprovisioned_portrait_promo;
+
 /// Promotional landing-page screenshot render rig for the compose screen.
 /// See `contact_list_promo`'s module doc for the shared rationale.
 pub mod compose_promo;
+
+/// Host render rig for the Heltec V4's compose screen **with its on-screen
+/// keyboard** (`firmware/src/ui/screens/compose_heltec.rs` +
+/// `firmware/src/ui/osk.slint`) — the per-board composition the T-Deck does
+/// not compile. Deliberately outside the golden gate's `RIGS` (the committed
+/// T-Deck baseline must stay untouched); bound to the firmware by
+/// `xtask verify-screen-markup-drift`, with its own assertions in
+/// `tests/compose_heltec_osk.rs` (layout/editing) and
+/// `tests/compose_heltec_go.rs` (the GO send affordance and its sequencing),
+/// plus a committed PNG under `docs/renders/`.
+/// See that module's own doc for the gating and the pixel arithmetic.
+pub mod compose_heltec_promo;
 
 /// Promotional landing-page screenshot render rig for the boot splash
 /// screen. See `contact_list_promo`'s module doc for the shared rationale.
@@ -203,6 +274,10 @@ pub mod splash_backdrop_steal_probe;
 /// in `protocol`'s own host unit tests. See that module's own doc for the
 /// hand-built minimal `BitmapFont` this rig registers and why.
 pub mod emoji_blank_cell_probe;
+
+/// Golden-framebuffer gate over every gated render rig. See its own module
+/// doc; the integration test lives in `tests/golden_framebuffers.rs`.
+pub mod golden;
 
 /// Host-sim render rig for `compose.rs`'s `EmojiPickerGrid` — proves the
 /// 96-entry/6-category-tab picker's touch reachability on a REAL Slint
@@ -318,6 +393,11 @@ pub fn render_host_sim_frame() -> Vec<Rgb565Pixel> {
         start: Instant::now(),
     }))
     .expect("Slint platform already set in this process");
+    // Host-independence: every gated ui_sim rig renders with the REAL
+    // on-device MeshCadetEmoji bitmap font, so no rig depends on the build
+    // host's fontconfig / SLINT_EMBED_TEXTURES bake. See
+    // `build.rs::lint_font_provisioning`.
+    register_device_font(&window);
 
     let ui = HostSimUi::new().expect("HostSimUi::new");
     ui.set_fallback_mascot(Image::from_rgb8(fallback_image_rgb8()));

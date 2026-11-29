@@ -93,8 +93,9 @@ slint::slint! {
 
     export component UnprovisionedScreenUi inherits Window {
         // ── Layout ──────────────────────────────────────────────────────────
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.space-deep; // widened-palette opt-in — see module doc
 
         // One-shot logo-border glow-in — see module doc point 1. Starts
@@ -223,8 +224,9 @@ slint::slint! {
 
     export component UnprovisionedScreenUi inherits Window {
         // ── Layout ──────────────────────────────────────────────────────────
-        width: 320px;
-        height: 240px;
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.space-deep; // widened-palette opt-in — see module doc
 
         // One-shot logo-border glow-in — see module doc point 1. Starts

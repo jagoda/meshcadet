@@ -77,6 +77,37 @@
 //! predates the current codebase's channel `key_len` field and was already
 //! a hard reprovisioning boundary before this mission).
 //!
+//! # Validation at the storage boundary (reject-and-fall-back)
+//!
+//! NVS is not a trusted input. A power loss mid-write, a partially written
+//! record, an older/newer build of this same firmware, or plain bit rot can
+//! leave a `cfg_blob` whose *bytes* are stale or malformed while its version
+//! byte still reads `0x03`. [`deserialize_config_checked`] therefore treats
+//! every byte of a record as hostile and is a **total** function over any
+//! input:
+//!
+//! - counts are validated against their capacities ([`MAX_CONTACTS`],
+//!   [`MAX_CHANNELS`]) *and* against `room_count <= contact_count`;
+//! - the implied record length (`header + Σ count×stride`) is computed with
+//!   checked arithmetic and validated against the ACTUAL buffer length
+//!   before any entry byte is read;
+//! - every per-entry length field (`display_name_len`, `name_len`,
+//!   `pin_len`, `guest_password_len`, `out_path_len`) is validated against
+//!   the fixed array it slices, and every selector field (`key_len`,
+//!   `role`, `permissions`) against the values this firmware understands;
+//! - all reads go through a bounds-checked cursor, so no indexing can panic
+//!   even if the arithmetic above were ever wrong.
+//!
+//! Any inconsistency is a [`ConfigReject`]: the caller logs the offending
+//! field (its `Display` impl names it) and treats the device as
+//! UNPROVISIONED — never a half-loaded config, never a panic (a panic on this
+//! path is a boot loop on `panic = "abort"` firmware).
+//!
+//! The write side is the mirror image: [`serialize_config`] clamps counts and
+//! normalises length/selector fields, so a `ProvisionedConfig` corrupted *in
+//! memory* can neither be written past `MAX_BLOB_LEN` nor persist a value
+//! this module's own loader would reject.
+//!
 //! # Blob size budget
 //!
 //! `MAX_BLOB_LEN` = `CFG_HEADER_LEN + MAX_CONTACTS×CONTACT_ENTRY_LEN +
@@ -668,13 +699,46 @@ impl ProvisionedConfig {
 // ── Serialisation helpers ─────────────────────────────────────────────────────
 
 /// Serialise `config` as a current-version (`CFG_VERSION`) blob into `out`.
-/// Returns the number of bytes written.
+/// Returns the number of bytes written, or `0` if `out` is shorter than
+/// [`MAX_BLOB_LEN`] (see [`serialize_config_into`]).
+///
+/// # Totality (write side)
+///
+/// Unlike the raw struct-to-bytes copy this used to be, this function is
+/// TOTAL over `cfg`'s field *values*: every count is clamped to its capacity
+/// and every length/selector field is normalised to something the reader
+/// ([`deserialize_config_checked`]) accepts. So a `ProvisionedConfig` that
+/// was corrupted *in memory* (or populated by a future/older writer) can
+/// never serialise past `MAX_BLOB_LEN`, and can never produce a blob that the
+/// next boot's loader rejects. Repair-on-write is the mirror of
+/// reject-on-read: this store never re-persists a value its own loader would
+/// refuse, so one bad record cannot survive a re-save.
 pub fn serialize_config(cfg: &ProvisionedConfig, out: &mut [u8]) -> usize {
+    serialize_config_into(cfg, out).unwrap_or(0)
+}
+
+/// Fallible form of [`serialize_config`]: `None` only when `out` is shorter
+/// than [`MAX_BLOB_LEN`]. Callers that must distinguish "cannot encode" from
+/// "encoded zero bytes" should use this one.
+pub fn serialize_config_into(cfg: &ProvisionedConfig, out: &mut [u8]) -> Option<usize> {
+    // This guard is what makes every fixed offset below provably in bounds:
+    // MAX_BLOB_LEN is exactly the largest layout the clamped counts can
+    // produce (see the module doc's "Blob size budget").
+    if out.len() < MAX_BLOB_LEN {
+        return None;
+    }
+
+    let contact_count = (cfg.contact_count as usize).min(MAX_CONTACTS);
+    let channel_count = (cfg.channel_count as usize).min(MAX_CHANNELS);
+    // `room_count > contact_count` breaks the "every room is also a contact"
+    // invariant the reader rejects; clamp rather than persist it.
+    let room_count = (cfg.room_count as usize).min(contact_count);
+
     out[0] = CFG_VERSION;
-    out[1] = cfg.contact_count;
-    out[2] = cfg.channel_count;
+    out[1] = contact_count as u8;
+    out[2] = channel_count as u8;
     out[3] = cfg.lock_flags;
-    out[4] = cfg.pin_len;
+    out[4] = cfg.pin_len.min(MAX_PIN_LEN as u8);
     out[5..5 + MAX_PIN_LEN].copy_from_slice(&cfg.pin);
     out[5 + MAX_PIN_LEN] = cfg.notif_defaults.visual as u8;
     out[5 + MAX_PIN_LEN + 1] = cfg.notif_defaults.audible as u8;
@@ -683,50 +747,273 @@ pub fn serialize_config(cfg: &ProvisionedConfig, out: &mut [u8]) -> usize {
     out[28] = cfg.radio_preset.sf;
     out[29] = cfg.radio_preset.cr;
     out[30] = cfg.radio_preset.tx_power_dbm;
-    out[31] = cfg.room_count;
+    out[31] = room_count as u8;
 
     let mut off = CFG_HEADER_LEN;
-    for c in &cfg.contacts[..cfg.contact_count as usize] {
+    for c in &cfg.contacts[..contact_count] {
         out[off..off + 32].copy_from_slice(&c.pubkey);
         out[off + 32] = c.telemetry_enable as u8;
-        out[off + 33] = c.role;
-        out[off + 34] = c.display_name_len;
+        // Normalise the role to a value the reader accepts (an unknown role
+        // byte is a rejection there; writing one back would be a self-inflicted
+        // unbootable blob).
+        out[off + 33] = if c.role == ROLE_ROOM {
+            ROLE_ROOM
+        } else {
+            ROLE_CHAT
+        };
+        out[off + 34] = c.display_name_len.min(MAX_NAME_LEN as u8);
         out[off + 35..off + CONTACT_ENTRY_LEN].copy_from_slice(&c.display_name);
         off += CONTACT_ENTRY_LEN;
     }
-    for ch in &cfg.channels[..cfg.channel_count as usize] {
+    for ch in &cfg.channels[..channel_count] {
         out[off..off + 32].copy_from_slice(&ch.secret);
-        out[off + 32] = ch.key_len;
+        // The reader accepts only the two real widths; `key_len_resolved` is
+        // the same clamp every on-air consumer already uses.
+        out[off + 32] = ch.key_len_resolved() as u8;
         out[off + 33] = ch.primary as u8;
-        out[off + 34] = ch.name_len;
+        out[off + 34] = ch.name_len.min(MAX_NAME_LEN as u8);
         out[off + 35..off + CHANNEL_ENTRY_LEN].copy_from_slice(&ch.name);
         off += CHANNEL_ENTRY_LEN;
     }
-    for r in &cfg.room_extras[..cfg.room_count as usize] {
+    for r in &cfg.room_extras[..room_count] {
         out[off..off + 32].copy_from_slice(&r.pubkey);
-        out[off + 32] = r.guest_password_len;
+        out[off + 32] = r.guest_password_len.min(MAX_LOGIN_PASSWORD_LEN as u8);
         out[off + 33..off + 33 + MAX_LOGIN_PASSWORD_LEN].copy_from_slice(&r.guest_password);
         let p = off + 33 + MAX_LOGIN_PASSWORD_LEN;
         out[p..p + 4].copy_from_slice(&r.sync_since.to_le_bytes());
-        out[p + 4] = r.permissions;
-        out[p + 5] = r.out_path_len;
+        // An out-of-range permission byte is read as `Admin` by
+        // `RoomPermission::from_u8`'s catch-all arm (it masks the low 2 bits),
+        // i.e. a corrupted byte could grant posting rights. Persist Guest
+        // instead — least privilege, and a value the reader accepts.
+        out[p + 4] = if r.permissions <= RoomPermission::Admin as u8 {
+            r.permissions
+        } else {
+            RoomPermission::Guest as u8
+        };
+        out[p + 5] = r.out_path_len.min(MAX_PATH_SIZE as u8);
         out[p + 6..p + 6 + MAX_PATH_SIZE].copy_from_slice(&r.out_path);
         off += ROOM_EXTRA_ENTRY_LEN;
     }
-    off
+    Some(off)
 }
 
-/// Deserialise a config blob, dispatching on its version byte:
-/// [`CFG_VERSION`] (current, full room-aware format) or [`CFG_VERSION_V2`]
-/// (pre-room-server — migrated losslessly; see the module doc's "Forward
-/// migration" section). Any other version (including the older, unsupported
-/// v0x01) returns `None`, same as a structurally-corrupt blob.
-pub fn deserialize_config(blob: &[u8]) -> Option<ProvisionedConfig> {
-    match *blob.first()? {
+// ── Malformed-blob rejection ──────────────────────────────────────────────────
+
+/// Why a stored provisioning blob was refused.
+///
+/// [`deserialize_config_checked`] returns one of these instead of a
+/// `ProvisionedConfig`. The boot path logs it — naming the offending field —
+/// and treats the device as UNPROVISIONED. Every variant is a *clean*
+/// outcome: no input byte sequence can panic this module, and no returned
+/// `ProvisionedConfig` can carry a length/count/selector field outside the
+/// capacity of the array it indexes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigReject {
+    /// Zero-length record — not even a version byte.
+    Empty,
+    /// Version byte is neither [`CFG_VERSION`] nor [`CFG_VERSION_V2`].
+    /// Includes `0xFF` (erased flash) and every unknown/newer/older version
+    /// (v0x01 included) — a clean rejection, never an attempt at guessing.
+    UnknownVersion(u8),
+    /// The record is shorter than the layout its own count fields imply.
+    /// `need` = minimum length implied by those counts, `have` = actual.
+    Truncated { need: usize, have: usize },
+    /// `count × entry_len` (or the running total) overflowed `usize`.
+    /// Unreachable with today's `u8` counts; kept because the arithmetic is
+    /// checked, so widening a count field later cannot silently reintroduce
+    /// the class.
+    SizeOverflow,
+    /// `contact_count > MAX_CONTACTS`.
+    ContactCount(u8),
+    /// `channel_count > MAX_CHANNELS`.
+    ChannelCount(u8),
+    /// `room_count > MAX_CONTACTS`.
+    RoomCount(u8),
+    /// `room_count > contact_count` — every room is also a contact (see
+    /// [`ProvisionedConfig::upsert_room`]), so this breaks the invariant.
+    RoomsExceedContacts { rooms: u8, contacts: u8 },
+    /// `pin_len > MAX_PIN_LEN`.
+    PinLen(u8),
+    /// A contact's `display_name_len` exceeds the `[u8; MAX_NAME_LEN]` array
+    /// it slices — the unchecked-length class this validation closes.
+    DisplayNameLen { contact: usize, len: u8 },
+    /// A contact's `role` is neither [`ROLE_CHAT`] nor [`ROLE_ROOM`].
+    ContactRole { contact: usize, role: u8 },
+    /// A channel's `key_len` is neither 16 nor 32.
+    ChannelKeyLen { channel: usize, key_len: u8 },
+    /// A channel's `name_len` exceeds the `[u8; MAX_NAME_LEN]` array it
+    /// slices — same class as [`Self::DisplayNameLen`].
+    ChannelNameLen { channel: usize, len: u8 },
+    /// A room's `guest_password_len` exceeds `MAX_LOGIN_PASSWORD_LEN`.
+    GuestPasswordLen { room: usize, len: u8 },
+    /// A room's `out_path_len` exceeds `MAX_PATH_SIZE`.
+    OutPathLen { room: usize, len: u8 },
+    /// A room's `permissions` byte is not a `RoomPermission` value.
+    RoomPermissions { room: usize, raw: u8 },
+}
+
+impl core::fmt::Display for ConfigReject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Empty => write!(f, "record is empty (0 bytes)"),
+            Self::UnknownVersion(v) => write!(
+                f,
+                "version byte 0x{v:02x} is neither 0x{CFG_VERSION:02x} nor 0x{CFG_VERSION_V2:02x}"
+            ),
+            Self::Truncated { need, have } => write!(
+                f,
+                "truncated record: header counts imply at least {need} bytes, record is {have}"
+            ),
+            Self::SizeOverflow => write!(f, "count × entry length overflows usize"),
+            Self::ContactCount(n) => {
+                write!(f, "field contact_count = {n} exceeds MAX_CONTACTS ({MAX_CONTACTS})")
+            }
+            Self::ChannelCount(n) => {
+                write!(f, "field channel_count = {n} exceeds MAX_CHANNELS ({MAX_CHANNELS})")
+            }
+            Self::RoomCount(n) => {
+                write!(f, "field room_count = {n} exceeds MAX_CONTACTS ({MAX_CONTACTS})")
+            }
+            Self::RoomsExceedContacts { rooms, contacts } => write!(
+                f,
+                "field room_count = {rooms} exceeds contact_count = {contacts}"
+            ),
+            Self::PinLen(n) => {
+                write!(f, "field pin_len = {n} exceeds MAX_PIN_LEN ({MAX_PIN_LEN})")
+            }
+            Self::DisplayNameLen { contact, len } => write!(
+                f,
+                "field contacts[{contact}].display_name_len = {len} exceeds MAX_NAME_LEN ({MAX_NAME_LEN})"
+            ),
+            Self::ContactRole { contact, role } => write!(
+                f,
+                "field contacts[{contact}].role = {role} is neither ROLE_CHAT nor ROLE_ROOM"
+            ),
+            Self::ChannelKeyLen { channel, key_len } => write!(
+                f,
+                "field channels[{channel}].key_len = {key_len} is neither 16 nor 32"
+            ),
+            Self::ChannelNameLen { channel, len } => write!(
+                f,
+                "field channels[{channel}].name_len = {len} exceeds MAX_NAME_LEN ({MAX_NAME_LEN})"
+            ),
+            Self::GuestPasswordLen { room, len } => write!(
+                f,
+                "field room_extras[{room}].guest_password_len = {len} exceeds MAX_LOGIN_PASSWORD_LEN ({MAX_LOGIN_PASSWORD_LEN})"
+            ),
+            Self::OutPathLen { room, len } => write!(
+                f,
+                "field room_extras[{room}].out_path_len = {len} exceeds MAX_PATH_SIZE ({MAX_PATH_SIZE})"
+            ),
+            Self::RoomPermissions { room, raw } => write!(
+                f,
+                "field room_extras[{room}].permissions = {raw} is not a RoomPermission value (0..=3)"
+            ),
+        }
+    }
+}
+
+// ── Bounds-checked byte reader ───────────────────────────────────────────────
+//
+// Every read in the two blob parsers goes through this cursor instead of
+// indexing `blob[..]`. `take` is the single place a length/offset can fail,
+// and it fails by returning `None` (mapped to `ConfigReject::Truncated`), so
+// no arithmetic in this module can panic or read past the record — regardless
+// of what the count/offset/length bytes say.
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    off: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, off: 0 }
+    }
+
+    /// Consume (and return) the next `n` bytes, or `None` if the record is
+    /// shorter than that. `checked_add` so a bogus offset cannot wrap.
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.off.checked_add(n)?;
+        let slice = self.buf.get(self.off..end)?;
+        self.off = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(*self.take(1)?.first()?)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u32_le(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.array::<4>()?))
+    }
+}
+
+/// `header_len + Σ count_i × entry_len_i`, with checked arithmetic — the
+/// "count × stride" overflow the storage layer must never be able to wrap.
+fn expected_len(header_len: usize, sections: &[(usize, usize)]) -> Option<usize> {
+    let mut total = header_len;
+    for &(count, entry_len) in sections {
+        total = total.checked_add(count.checked_mul(entry_len)?)?;
+    }
+    Some(total)
+}
+
+fn require_len(blob: &[u8], need: usize) -> Result<(), ConfigReject> {
+    if blob.len() < need {
+        Err(ConfigReject::Truncated {
+            need,
+            have: blob.len(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Deserialise a config blob, dispatching on its version byte, and report
+/// *why* a record was refused.
+///
+/// Accepts [`CFG_VERSION`] (current, room-aware) and [`CFG_VERSION_V2`]
+/// (pre-room-server, migrated losslessly — see the module doc's "Forward
+/// migration" section). Everything else — unknown, newer, older (v0x01),
+/// erased (`0xFF`) — is [`ConfigReject::UnknownVersion`]: a clean rejection,
+/// never a partial load.
+///
+/// On success the returned `ProvisionedConfig` satisfies, for every entry it
+/// claims:
+///
+/// - every count ≤ its array capacity ([`MAX_CONTACTS`] / [`MAX_CHANNELS`]),
+/// - `room_count ≤ contact_count`,
+/// - `display_name_len` / `name_len` ≤ [`MAX_NAME_LEN`],
+/// - `pin_len` ≤ [`MAX_PIN_LEN`],
+/// - `guest_password_len` ≤ `MAX_LOGIN_PASSWORD_LEN`,
+/// - `out_path_len` ≤ `MAX_PATH_SIZE`,
+/// - `key_len` ∈ {16, 32},
+/// - `role` ∈ {[`ROLE_CHAT`], [`ROLE_ROOM`]},
+/// - `permissions` ≤ `RoomPermission::Admin`.
+///
+/// Those are exactly the invariants the boot path's consumers (name
+/// rendering, channel hashing, PIN compare, room routing) previously assumed
+/// without checking — see this module's "Validation at the storage boundary"
+/// doc section.
+pub fn deserialize_config_checked(blob: &[u8]) -> Result<ProvisionedConfig, ConfigReject> {
+    match *blob.first().ok_or(ConfigReject::Empty)? {
         CFG_VERSION => deserialize_v3(blob),
         CFG_VERSION_V2 => deserialize_v2_migrate(blob),
-        _ => None,
+        other => Err(ConfigReject::UnknownVersion(other)),
     }
+}
+
+/// Deserialise a config blob, discarding the rejection reason. Retained for
+/// callers (and tests) that only care whether a record is loadable; the boot
+/// path uses [`deserialize_config_checked`] so it can log the offending
+/// field.
+pub fn deserialize_config(blob: &[u8]) -> Option<ProvisionedConfig> {
+    deserialize_config_checked(blob).ok()
 }
 
 fn null_contact() -> Contact {
@@ -751,7 +1038,8 @@ fn null_channel() -> Channel {
 
 /// Shared header-field parse for both blob versions — identical byte
 /// offsets `[3..31]` in both v0x02 and v0x03 (only `byte 31` `room_count` is
-/// v0x03-only, handled by the caller).
+/// v0x03-only, read by the caller). Returns `(contact_count,
+/// channel_count, Header)`; `None` means the record ended early.
 struct Header {
     lock_flags: u8,
     pin_len: u8,
@@ -761,70 +1049,122 @@ struct Header {
     radio_preset: RadioPreset,
 }
 
-fn parse_header(blob: &[u8]) -> Header {
-    let lock_flags = blob[3];
-    let pin_len = blob[4];
-    let mut pin = [0u8; MAX_PIN_LEN];
-    pin.copy_from_slice(&blob[5..5 + MAX_PIN_LEN]);
-    let notif_visual = blob[5 + MAX_PIN_LEN] != 0;
-    let notif_audible = blob[5 + MAX_PIN_LEN + 1] != 0;
-    let freq_hz = u32::from_le_bytes([blob[23], blob[24], blob[25], blob[26]]);
-    Header {
-        lock_flags,
-        pin_len,
-        pin,
-        notif_visual,
-        notif_audible,
-        radio_preset: RadioPreset {
-            freq_hz,
-            bw_code: blob[27],
-            sf: blob[28],
-            cr: blob[29],
-            tx_power_dbm: blob[30],
+fn read_common_header(r: &mut Reader<'_>) -> Option<(u8, u8, Header)> {
+    let _version = r.u8()?;
+    let contact_count = r.u8()?;
+    let channel_count = r.u8()?;
+    let lock_flags = r.u8()?;
+    let pin_len = r.u8()?;
+    let pin = r.array::<MAX_PIN_LEN>()?;
+    let notif_visual = r.u8()? != 0;
+    let notif_audible = r.u8()? != 0;
+    let freq_hz = r.u32_le()?;
+    let bw_code = r.u8()?;
+    let sf = r.u8()?;
+    let cr = r.u8()?;
+    let tx_power_dbm = r.u8()?;
+    Some((
+        contact_count,
+        channel_count,
+        Header {
+            lock_flags,
+            pin_len,
+            pin,
+            notif_visual,
+            notif_audible,
+            radio_preset: RadioPreset {
+                freq_hz,
+                bw_code,
+                sf,
+                cr,
+                tx_power_dbm,
+            },
         },
-    }
+    ))
 }
 
-fn deserialize_v3(blob: &[u8]) -> Option<ProvisionedConfig> {
-    if blob.len() < CFG_HEADER_LEN {
-        return None;
-    }
+/// Upper bound on a `role` byte this firmware understands.
+fn role_is_known(role: u8) -> bool {
+    role == ROLE_CHAT || role == ROLE_ROOM
+}
 
-    let contact_count = blob[1] as usize;
-    let channel_count = blob[2] as usize;
-    let room_count = blob[31] as usize;
-    if contact_count > MAX_CONTACTS || channel_count > MAX_CHANNELS || room_count > MAX_CONTACTS {
-        return None;
+/// Upper bound on what `RoomPermission::from_u8` can mean. Anything above
+/// `Admin` is masked down to a *real* role by that function's catch-all arm,
+/// so a corrupted byte could grant posting rights — reject instead.
+fn permission_is_known(raw: u8) -> bool {
+    raw <= RoomPermission::Admin as u8
+}
+
+fn deserialize_v3(blob: &[u8]) -> Result<ProvisionedConfig, ConfigReject> {
+    require_len(blob, CFG_HEADER_LEN)?;
+
+    let mut r = Reader::new(blob);
+    let (contact_count, channel_count, header) =
+        read_common_header(&mut r).ok_or(ConfigReject::Truncated {
+            need: CFG_HEADER_LEN,
+            have: blob.len(),
+        })?;
+    let room_count = r.u8().ok_or(ConfigReject::Truncated {
+        need: CFG_HEADER_LEN,
+        have: blob.len(),
+    })?;
+
+    // ── Validate every count against capacity BEFORE trusting the layout ──
+    if contact_count as usize > MAX_CONTACTS {
+        return Err(ConfigReject::ContactCount(contact_count));
     }
-    // Every room is also a contact (see `upsert_room`) — a blob claiming
-    // more rooms than contacts violates that invariant and is corrupt.
+    if channel_count as usize > MAX_CHANNELS {
+        return Err(ConfigReject::ChannelCount(channel_count));
+    }
+    if room_count as usize > MAX_CONTACTS {
+        return Err(ConfigReject::RoomCount(room_count));
+    }
     if room_count > contact_count {
-        return None;
+        return Err(ConfigReject::RoomsExceedContacts {
+            rooms: room_count,
+            contacts: contact_count,
+        });
+    }
+    if header.pin_len as usize > MAX_PIN_LEN {
+        return Err(ConfigReject::PinLen(header.pin_len));
     }
 
-    let required = CFG_HEADER_LEN
-        + contact_count * CONTACT_ENTRY_LEN
-        + channel_count * CHANNEL_ENTRY_LEN
-        + room_count * ROOM_EXTRA_ENTRY_LEN;
-    if blob.len() < required {
-        return None;
-    }
+    // ── Validate the counts against the ACTUAL record length ──────────────
+    let need = expected_len(
+        CFG_HEADER_LEN,
+        &[
+            (contact_count as usize, CONTACT_ENTRY_LEN),
+            (channel_count as usize, CHANNEL_ENTRY_LEN),
+            (room_count as usize, ROOM_EXTRA_ENTRY_LEN),
+        ],
+    )
+    .ok_or(ConfigReject::SizeOverflow)?;
+    require_len(blob, need)?;
 
-    let header = parse_header(blob);
+    let truncated = ConfigReject::Truncated {
+        need,
+        have: blob.len(),
+    };
 
     let mut contacts = [null_contact(); MAX_CONTACTS];
     let mut channels = [null_channel(); MAX_CHANNELS];
     let mut room_extras = [RoomExtra::EMPTY; MAX_CONTACTS];
 
-    let mut off = CFG_HEADER_LEN;
-    for c in contacts.iter_mut().take(contact_count) {
-        let mut pubkey = [0u8; 32];
-        pubkey.copy_from_slice(&blob[off..off + 32]);
-        let telemetry_enable = blob[off + 32] != 0;
-        let role = blob[off + 33];
-        let display_name_len = blob[off + 34];
-        let mut display_name = [0u8; MAX_NAME_LEN];
-        display_name.copy_from_slice(&blob[off + 35..off + CONTACT_ENTRY_LEN]);
+    for (i, c) in contacts.iter_mut().take(contact_count as usize).enumerate() {
+        let pubkey = r.array::<32>().ok_or(truncated)?;
+        let telemetry_enable = r.u8().ok_or(truncated)? != 0;
+        let role = r.u8().ok_or(truncated)?;
+        let display_name_len = r.u8().ok_or(truncated)?;
+        let display_name = r.array::<MAX_NAME_LEN>().ok_or(truncated)?;
+        if !role_is_known(role) {
+            return Err(ConfigReject::ContactRole { contact: i, role });
+        }
+        if display_name_len as usize > MAX_NAME_LEN {
+            return Err(ConfigReject::DisplayNameLen {
+                contact: i,
+                len: display_name_len,
+            });
+        }
         *c = Contact {
             pubkey,
             telemetry_enable,
@@ -832,16 +1172,25 @@ fn deserialize_v3(blob: &[u8]) -> Option<ProvisionedConfig> {
             display_name,
             display_name_len,
         };
-        off += CONTACT_ENTRY_LEN;
     }
-    for ch in channels.iter_mut().take(channel_count) {
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&blob[off..off + 32]);
-        let key_len = blob[off + 32];
-        let primary = blob[off + 33] != 0;
-        let name_len = blob[off + 34];
-        let mut name = [0u8; MAX_NAME_LEN];
-        name.copy_from_slice(&blob[off + 35..off + CHANNEL_ENTRY_LEN]);
+    for (i, ch) in channels.iter_mut().take(channel_count as usize).enumerate() {
+        let secret = r.array::<32>().ok_or(truncated)?;
+        let key_len = r.u8().ok_or(truncated)?;
+        let primary = r.u8().ok_or(truncated)? != 0;
+        let name_len = r.u8().ok_or(truncated)?;
+        let name = r.array::<MAX_NAME_LEN>().ok_or(truncated)?;
+        if key_len != 16 && key_len != 32 {
+            return Err(ConfigReject::ChannelKeyLen {
+                channel: i,
+                key_len,
+            });
+        }
+        if name_len as usize > MAX_NAME_LEN {
+            return Err(ConfigReject::ChannelNameLen {
+                channel: i,
+                len: name_len,
+            });
+        }
         *ch = Channel {
             secret,
             key_len,
@@ -849,27 +1198,34 @@ fn deserialize_v3(blob: &[u8]) -> Option<ProvisionedConfig> {
             name,
             name_len,
         };
-        off += CHANNEL_ENTRY_LEN;
     }
-    for r in room_extras.iter_mut().take(room_count) {
-        let mut pubkey = [0u8; 32];
-        pubkey.copy_from_slice(&blob[off..off + 32]);
-        let guest_password_len = blob[off + 32];
+    for (i, extra) in room_extras.iter_mut().take(room_count as usize).enumerate() {
+        let pubkey = r.array::<32>().ok_or(truncated)?;
+        let guest_password_len = r.u8().ok_or(truncated)?;
+        let guest_password = r.array::<MAX_LOGIN_PASSWORD_LEN>().ok_or(truncated)?;
+        let sync_since = r.u32_le().ok_or(truncated)?;
+        let permissions = r.u8().ok_or(truncated)?;
+        let out_path_len = r.u8().ok_or(truncated)?;
+        let out_path = r.array::<MAX_PATH_SIZE>().ok_or(truncated)?;
         if guest_password_len as usize > MAX_LOGIN_PASSWORD_LEN {
-            return None;
+            return Err(ConfigReject::GuestPasswordLen {
+                room: i,
+                len: guest_password_len,
+            });
         }
-        let mut guest_password = [0u8; MAX_LOGIN_PASSWORD_LEN];
-        guest_password.copy_from_slice(&blob[off + 33..off + 33 + MAX_LOGIN_PASSWORD_LEN]);
-        let p = off + 33 + MAX_LOGIN_PASSWORD_LEN;
-        let sync_since = u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
-        let permissions = blob[p + 4];
-        let out_path_len = blob[p + 5];
+        if !permission_is_known(permissions) {
+            return Err(ConfigReject::RoomPermissions {
+                room: i,
+                raw: permissions,
+            });
+        }
         if out_path_len as usize > MAX_PATH_SIZE {
-            return None;
+            return Err(ConfigReject::OutPathLen {
+                room: i,
+                len: out_path_len,
+            });
         }
-        let mut out_path = [0u8; MAX_PATH_SIZE];
-        out_path.copy_from_slice(&blob[p + 6..p + 6 + MAX_PATH_SIZE]);
-        *r = RoomExtra {
+        *extra = RoomExtra {
             pubkey,
             guest_password,
             guest_password_len,
@@ -878,16 +1234,17 @@ fn deserialize_v3(blob: &[u8]) -> Option<ProvisionedConfig> {
             out_path,
             out_path_len,
         };
-        off += ROOM_EXTRA_ENTRY_LEN;
     }
 
-    Some(ProvisionedConfig {
+    Ok(ProvisionedConfig {
         contacts,
-        contact_count: contact_count as u8,
+        // Both were bounds-checked against MAX_CONTACTS/MAX_CHANNELS above, so
+        // the narrowing casts are exact.
+        contact_count,
         channels,
-        channel_count: channel_count as u8,
+        channel_count,
         room_extras,
-        room_count: room_count as u8,
+        room_count,
         radio_preset: header.radio_preset,
         notif_defaults: NotifDefaults {
             visual: header.notif_visual,
@@ -903,37 +1260,57 @@ fn deserialize_v3(blob: &[u8]) -> Option<ProvisionedConfig> {
 /// channel intact, `role` defaulted to [`ROLE_CHAT`] (there is no `role`
 /// byte at this version — every contact was implicitly chat-only), zero
 /// rooms. See the module doc's "Forward migration" section.
-fn deserialize_v2_migrate(blob: &[u8]) -> Option<ProvisionedConfig> {
-    if blob.len() < CFG_HEADER_LEN_V2 {
-        return None;
+fn deserialize_v2_migrate(blob: &[u8]) -> Result<ProvisionedConfig, ConfigReject> {
+    require_len(blob, CFG_HEADER_LEN_V2)?;
+
+    let mut r = Reader::new(blob);
+    let (contact_count, channel_count, header) =
+        read_common_header(&mut r).ok_or(ConfigReject::Truncated {
+            need: CFG_HEADER_LEN_V2,
+            have: blob.len(),
+        })?;
+
+    if contact_count as usize > MAX_CONTACTS {
+        return Err(ConfigReject::ContactCount(contact_count));
+    }
+    if channel_count as usize > MAX_CHANNELS {
+        return Err(ConfigReject::ChannelCount(channel_count));
+    }
+    if header.pin_len as usize > MAX_PIN_LEN {
+        return Err(ConfigReject::PinLen(header.pin_len));
     }
 
-    let contact_count = blob[1] as usize;
-    let channel_count = blob[2] as usize;
-    if contact_count > MAX_CONTACTS || channel_count > MAX_CHANNELS {
-        return None;
-    }
+    let need = expected_len(
+        CFG_HEADER_LEN_V2,
+        &[
+            (contact_count as usize, CONTACT_ENTRY_LEN_V2),
+            (channel_count as usize, CHANNEL_ENTRY_LEN),
+        ],
+    )
+    .ok_or(ConfigReject::SizeOverflow)?;
+    require_len(blob, need)?;
 
-    let required = CFG_HEADER_LEN_V2
-        + contact_count * CONTACT_ENTRY_LEN_V2
-        + channel_count * CHANNEL_ENTRY_LEN;
-    if blob.len() < required {
-        return None;
-    }
-
-    let header = parse_header(blob);
+    let truncated = ConfigReject::Truncated {
+        need,
+        have: blob.len(),
+    };
 
     let mut contacts = [null_contact(); MAX_CONTACTS];
     let mut channels = [null_channel(); MAX_CHANNELS];
 
-    let mut off = CFG_HEADER_LEN_V2;
-    for c in contacts.iter_mut().take(contact_count) {
-        let mut pubkey = [0u8; 32];
-        pubkey.copy_from_slice(&blob[off..off + 32]);
-        let telemetry_enable = blob[off + 32] != 0;
-        let display_name_len = blob[off + 33];
-        let mut display_name = [0u8; MAX_NAME_LEN];
-        display_name.copy_from_slice(&blob[off + 34..off + CONTACT_ENTRY_LEN_V2]);
+    for (i, c) in contacts.iter_mut().take(contact_count as usize).enumerate() {
+        let pubkey = r.array::<32>().ok_or(truncated)?;
+        let telemetry_enable = r.u8().ok_or(truncated)? != 0;
+        // v0x02 has no `role` byte: `display_name_len` sits where v0x03's
+        // `role` does. `CONTACT_ENTRY_LEN_V2` (66) == 67 − 1 encodes that.
+        let display_name_len = r.u8().ok_or(truncated)?;
+        let display_name = r.array::<MAX_NAME_LEN>().ok_or(truncated)?;
+        if display_name_len as usize > MAX_NAME_LEN {
+            return Err(ConfigReject::DisplayNameLen {
+                contact: i,
+                len: display_name_len,
+            });
+        }
         *c = Contact {
             pubkey,
             telemetry_enable,
@@ -941,16 +1318,25 @@ fn deserialize_v2_migrate(blob: &[u8]) -> Option<ProvisionedConfig> {
             display_name,
             display_name_len,
         };
-        off += CONTACT_ENTRY_LEN_V2;
     }
-    for ch in channels.iter_mut().take(channel_count) {
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&blob[off..off + 32]);
-        let key_len = blob[off + 32];
-        let primary = blob[off + 33] != 0;
-        let name_len = blob[off + 34];
-        let mut name = [0u8; MAX_NAME_LEN];
-        name.copy_from_slice(&blob[off + 35..off + CHANNEL_ENTRY_LEN]);
+    for (i, ch) in channels.iter_mut().take(channel_count as usize).enumerate() {
+        let secret = r.array::<32>().ok_or(truncated)?;
+        let key_len = r.u8().ok_or(truncated)?;
+        let primary = r.u8().ok_or(truncated)? != 0;
+        let name_len = r.u8().ok_or(truncated)?;
+        let name = r.array::<MAX_NAME_LEN>().ok_or(truncated)?;
+        if key_len != 16 && key_len != 32 {
+            return Err(ConfigReject::ChannelKeyLen {
+                channel: i,
+                key_len,
+            });
+        }
+        if name_len as usize > MAX_NAME_LEN {
+            return Err(ConfigReject::ChannelNameLen {
+                channel: i,
+                len: name_len,
+            });
+        }
         *ch = Channel {
             secret,
             key_len,
@@ -958,14 +1344,13 @@ fn deserialize_v2_migrate(blob: &[u8]) -> Option<ProvisionedConfig> {
             name,
             name_len,
         };
-        off += CHANNEL_ENTRY_LEN;
     }
 
-    Some(ProvisionedConfig {
+    Ok(ProvisionedConfig {
         contacts,
-        contact_count: contact_count as u8,
+        contact_count,
         channels,
-        channel_count: channel_count as u8,
+        channel_count,
         room_extras: [RoomExtra::EMPTY; MAX_CONTACTS],
         room_count: 0,
         radio_preset: header.radio_preset,
@@ -1411,5 +1796,566 @@ mod tests {
         let mut blob = [0u8; MAX_BLOB_LEN];
         let n = serialize_config(&cfg, &mut blob);
         assert!(deserialize_config(&blob[..n - 1]).is_none());
+    }
+    // ── Malformed-record rejection (the storage boundary is hostile input) ──
+    //
+    // NVS content is not trusted: a power loss mid-write, a partially written
+    // record, an older/newer build of this firmware, or bit rot can leave a
+    // `cfg_blob` whose version byte still reads `0x03` while its bytes are
+    // stale. The contract of every test below: a malformed record is REFUSED
+    // with a reason naming the offending field — never a panic (a panic on
+    // this path is a boot loop on `panic = "abort"` firmware) and never a
+    // `ProvisionedConfig` carrying a length/count outside the array it
+    // indexes.
+
+    /// Byte offsets inside a v0x03 blob, for forging malformed records.
+    mod off {
+        use super::{CFG_HEADER_LEN, CHANNEL_ENTRY_LEN, CONTACT_ENTRY_LEN, ROOM_EXTRA_ENTRY_LEN};
+        pub const CONTACT0: usize = CFG_HEADER_LEN;
+        pub const CONTACT0_ROLE: usize = CONTACT0 + 33;
+        pub const CONTACT0_NAME_LEN: usize = CONTACT0 + 34;
+        const fn channel0_from(contacts: usize) -> usize {
+            CONTACT0 + contacts * CONTACT_ENTRY_LEN
+        }
+        pub const fn channel(contacts: usize, i: usize) -> usize {
+            channel0_from(contacts) + i * CHANNEL_ENTRY_LEN
+        }
+        pub const CHANNEL0_KEY_LEN: usize = 32;
+        pub const CHANNEL0_NAME_LEN: usize = 34;
+        pub const fn room(contacts: usize, channels: usize, i: usize) -> usize {
+            channel0_from(contacts) + channels * CHANNEL_ENTRY_LEN + i * ROOM_EXTRA_ENTRY_LEN
+        }
+        pub const ROOM_PW_LEN: usize = 32;
+        pub const ROOM_SYNC_SINCE: usize = 49;
+        pub const ROOM_PERMISSIONS: usize = 53;
+        pub const ROOM_OUT_PATH_LEN: usize = 54;
+    }
+
+    /// A one-contact / one-channel / one-room config — every section present,
+    /// so a forged byte anywhere in the layout is meaningful.
+    fn populated_config() -> ProvisionedConfig {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_contact(contact(0x11, ROLE_CHAT, b"Alice"))
+            .unwrap();
+        cfg.upsert_channel(channel(0x22, true, b"family")).unwrap();
+        let mut guest_password = [0u8; MAX_LOGIN_PASSWORD_LEN];
+        guest_password[..7].copy_from_slice(b"hunter2");
+        let mut out_path = [0u8; MAX_PATH_SIZE];
+        out_path[..2].copy_from_slice(&[0xAA, 0xBB]);
+        cfg.upsert_room(
+            contact(0x33, ROLE_CHAT, b"Lobby"),
+            RoomExtra {
+                guest_password,
+                guest_password_len: 7,
+                sync_since: 42,
+                permissions: RoomPermission::ReadWrite as u8,
+                out_path,
+                out_path_len: 2,
+                ..RoomExtra::EMPTY
+            },
+        )
+        .unwrap();
+        cfg.pin_len = 4;
+        cfg.pin[..4].copy_from_slice(b"1234");
+        cfg
+    }
+
+    /// The canonical bytes of `populated_config()`.
+    fn populated_blob() -> Vec<u8> {
+        let mut blob = vec![0u8; MAX_BLOB_LEN];
+        let n = serialize_config(&populated_config(), &mut blob);
+        blob.truncate(n);
+        blob
+    }
+
+    /// Why a malformed record was refused (panics the test if it loads).
+    fn reject(blob: &[u8]) -> ConfigReject {
+        deserialize_config_checked(blob).expect_err("malformed record must be rejected")
+    }
+
+    /// Every invariant `deserialize_config_checked` promises on success. Used
+    /// by the corruption sweep: whatever `Some`/`Ok` a hostile record
+    /// produces must satisfy all of these, so the boot path's slice bounds
+    /// (`display_name[..len]`, `secret[..key_len]`, ...) can never overrun.
+    fn assert_lengths_are_in_bounds(cfg: &ProvisionedConfig) {
+        assert!(cfg.contact_count as usize <= MAX_CONTACTS);
+        assert!(cfg.channel_count as usize <= MAX_CHANNELS);
+        assert!(cfg.room_count as usize <= MAX_CONTACTS);
+        assert!(cfg.room_count <= cfg.contact_count);
+        assert!(cfg.pin_len as usize <= MAX_PIN_LEN);
+        for c in cfg.contacts[..cfg.contact_count as usize].iter() {
+            assert!(
+                c.display_name_len as usize <= c.display_name.len(),
+                "accepted contact display_name_len {} > {}",
+                c.display_name_len,
+                c.display_name.len()
+            );
+            assert!(c.role == ROLE_CHAT || c.role == ROLE_ROOM);
+        }
+        for ch in cfg.channels[..cfg.channel_count as usize].iter() {
+            assert!(
+                ch.name_len as usize <= ch.name.len(),
+                "accepted channel name_len {} > {}",
+                ch.name_len,
+                ch.name.len()
+            );
+            assert!(ch.key_len == 16 || ch.key_len == 32);
+            // The exact expression every on-air/hash consumer performs.
+            let _ = &ch.secret[..ch.key_len as usize];
+        }
+        for r in cfg.room_extras[..cfg.room_count as usize].iter() {
+            assert!(r.guest_password_len as usize <= r.guest_password.len());
+            assert!(r.out_path_len as usize <= r.out_path.len());
+            assert!(r.permissions <= RoomPermission::Admin as u8);
+            let _ = &r.guest_password[..r.guest_password_len as usize];
+            let _ = &r.out_path[..r.out_path_len as usize];
+        }
+        let _ = &cfg.pin[..cfg.pin_len as usize];
+    }
+
+    #[test]
+    fn malformed_zero_length_record_is_rejected_not_panicked() {
+        assert_eq!(
+            reject(&[]),
+            ConfigReject::Empty,
+            "a zero-length record has no version byte — reject, never panic"
+        );
+        assert!(deserialize_config(&[]).is_none());
+    }
+
+    #[test]
+    fn malformed_all_ff_record_is_rejected_as_unknown_version() {
+        // Exactly what a freshly-erased `/dev/nvs` region (or a torn write)
+        // reads back as. Must never be mistaken for a loadable config.
+        let blob = [0xFFu8; MAX_BLOB_LEN];
+        assert_eq!(reject(&blob), ConfigReject::UnknownVersion(0xFF));
+        assert!(deserialize_config(&blob).is_none());
+    }
+
+    #[test]
+    fn malformed_unknown_newer_and_legacy_version_bytes_are_rejected() {
+        let base = populated_blob();
+        for version in [0x00u8, 0x01, 0x04, 0x05, 0x7F, 0xFE, 0xFF] {
+            let mut forged = base.clone();
+            forged[0] = version;
+            assert_eq!(
+                reject(&forged),
+                ConfigReject::UnknownVersion(version),
+                "version byte 0x{version:02x} must be a clean rejection, \
+                 not a guess at a layout"
+            );
+        }
+        // The two accepted versions still load.
+        assert!(deserialize_config_checked(&base).is_ok());
+    }
+
+    #[test]
+    fn malformed_oversized_counts_are_rejected() {
+        let base = populated_blob();
+
+        let mut forged = base.clone();
+        forged[1] = MAX_CONTACTS as u8 + 1;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::ContactCount(MAX_CONTACTS as u8 + 1)
+        );
+
+        let mut forged = base.clone();
+        forged[2] = MAX_CHANNELS as u8 + 1;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::ChannelCount(MAX_CHANNELS as u8 + 1)
+        );
+
+        let mut forged = base.clone();
+        forged[31] = MAX_CONTACTS as u8 + 1;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::RoomCount(MAX_CONTACTS as u8 + 1)
+        );
+
+        // All-255 count bytes: every field reports its own maximum, no panic.
+        let mut forged = base.clone();
+        forged[1] = 0xFF;
+        forged[2] = 0xFF;
+        forged[31] = 0xFF;
+        assert_eq!(reject(&forged), ConfigReject::ContactCount(0xFF));
+    }
+
+    #[test]
+    fn malformed_room_count_above_contact_count_is_rejected_naming_the_field() {
+        let mut forged = populated_blob();
+        // populated_config() has 2 contacts and 1 room: asking for 3 rooms
+        // breaks "every room is also a contact".
+        forged[31] = 3;
+        let err = deserialize_config_checked(&forged).expect_err("must reject");
+        assert_eq!(
+            err,
+            ConfigReject::RoomsExceedContacts {
+                rooms: 3,
+                contacts: 2
+            }
+        );
+        assert!(
+            err.to_string().contains("room_count"),
+            "the rejection must name the offending field: {err}"
+        );
+    }
+
+    /// THE defect this validation closes: `display_name_len` is a stored `u8`
+    /// used directly as a slice bound on a 32-byte array by every consumer
+    /// (`main.rs`'s boot loader, `admin_server`, `provisioning_server`). A
+    /// stale record carrying `0xFF` here is a 255-byte view of a 32-byte
+    /// field — previously an unchecked slice (panic → boot loop), now a
+    /// named rejection.
+    #[test]
+    fn malformed_oversized_contact_display_name_len_is_rejected_naming_the_field() {
+        for len in [MAX_NAME_LEN as u8 + 1, 64, 0x80, 0xFF] {
+            let mut forged = populated_blob();
+            forged[off::CONTACT0_NAME_LEN] = len;
+            let err = deserialize_config_checked(&forged)
+                .expect_err("a display_name_len past its 32-byte array must be refused");
+            assert_eq!(err, ConfigReject::DisplayNameLen { contact: 0, len });
+            let msg = err.to_string();
+            assert!(
+                msg.contains("display_name_len") && msg.contains("contacts[0]"),
+                "the rejection must name the field and entry: {msg}"
+            );
+        }
+        // The maximum legal value is still accepted.
+        let mut ok = populated_blob();
+        ok[off::CONTACT0_NAME_LEN] = MAX_NAME_LEN as u8;
+        assert!(deserialize_config_checked(&ok).is_ok());
+    }
+
+    #[test]
+    fn malformed_oversized_channel_name_len_is_rejected_naming_the_field() {
+        for len in [MAX_NAME_LEN as u8 + 1, 0xFF] {
+            let mut forged = populated_blob();
+            forged[off::channel(2, 0) + off::CHANNEL0_NAME_LEN] = len;
+            let err = deserialize_config_checked(&forged).expect_err("must reject");
+            assert_eq!(err, ConfigReject::ChannelNameLen { channel: 0, len });
+            assert!(
+                err.to_string().contains("name_len"),
+                "the rejection must name the field: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_oversized_pin_len_is_rejected_not_panicked() {
+        let mut forged = populated_blob();
+        forged[4] = MAX_PIN_LEN as u8 + 1;
+        let err = deserialize_config_checked(&forged).expect_err("must reject");
+        assert_eq!(err, ConfigReject::PinLen(MAX_PIN_LEN as u8 + 1));
+        assert!(err.to_string().contains("pin_len"));
+    }
+
+    #[test]
+    fn malformed_unknown_contact_role_is_rejected() {
+        for role in [1u8, 2, 4, 0xFF] {
+            let mut forged = populated_blob();
+            forged[off::CONTACT0_ROLE] = role;
+            let err = deserialize_config_checked(&forged).expect_err("must reject");
+            assert_eq!(err, ConfigReject::ContactRole { contact: 0, role });
+        }
+    }
+
+    #[test]
+    fn malformed_unknown_channel_key_len_is_rejected() {
+        for key_len in [0u8, 1, 15, 17, 31, 33, 0xFF] {
+            let mut forged = populated_blob();
+            forged[off::channel(2, 0) + off::CHANNEL0_KEY_LEN] = key_len;
+            let err = deserialize_config_checked(&forged).expect_err("must reject");
+            assert_eq!(
+                err,
+                ConfigReject::ChannelKeyLen {
+                    channel: 0,
+                    key_len
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_room_length_fields_and_permissions_are_rejected() {
+        // populated_config() has 2 contacts + 1 channel, so its room section
+        // starts after both.
+        let room0 = off::room(2, 1, 0);
+
+        let mut forged = populated_blob();
+        forged[room0 + off::ROOM_PW_LEN] = MAX_LOGIN_PASSWORD_LEN as u8 + 1;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::GuestPasswordLen {
+                room: 0,
+                len: MAX_LOGIN_PASSWORD_LEN as u8 + 1
+            }
+        );
+
+        let mut forged = populated_blob();
+        forged[room0 + off::ROOM_OUT_PATH_LEN] = MAX_PATH_SIZE as u8 + 1;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::OutPathLen {
+                room: 0,
+                len: MAX_PATH_SIZE as u8 + 1
+            }
+        );
+
+        // A permissions byte above `Admin` is masked down to a *real* role by
+        // `RoomPermission::from_u8` — i.e. a corrupted byte could grant
+        // posting rights. Reject rather than silently adopt it.
+        for raw in [4u8, 0x07, 0x80, 0xFF] {
+            let mut forged = populated_blob();
+            forged[room0 + off::ROOM_PERMISSIONS] = raw;
+            assert_eq!(
+                reject(&forged),
+                ConfigReject::RoomPermissions { room: 0, raw }
+            );
+        }
+        // `sync_since` is a free-form u32 watermark: any value is loadable.
+        let mut any_ts = populated_blob();
+        any_ts[room0 + off::ROOM_SYNC_SINCE..room0 + off::ROOM_SYNC_SINCE + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(deserialize_config_checked(&any_ts).is_ok());
+    }
+
+    #[test]
+    fn malformed_truncated_record_is_rejected_at_every_length() {
+        let full = populated_blob();
+        for len in 0..full.len() {
+            assert!(
+                deserialize_config_checked(&full[..len]).is_err(),
+                "a {len}-byte prefix of a {}-byte record must be rejected",
+                full.len()
+            );
+        }
+        assert!(deserialize_config_checked(&full).is_ok());
+    }
+
+    /// The "count × stride" class: a header whose counts imply far more bytes
+    /// than the record actually holds. Today's counts are `u8` (so `usize`
+    /// multiplication cannot overflow), but the length check must still be
+    /// against the REAL buffer, not against the counts' own plausibility.
+    #[test]
+    fn malformed_count_times_stride_past_the_end_is_rejected_not_indexed() {
+        let mut forged = populated_blob();
+        // Claim the maximum of every section in a record that only holds one
+        // of each: the implied layout is MAX_BLOB_LEN, the record is ~300 B.
+        forged[1] = MAX_CONTACTS as u8;
+        forged[2] = MAX_CHANNELS as u8;
+        forged[31] = MAX_CONTACTS as u8;
+        let err = deserialize_config_checked(&forged).expect_err("must reject");
+        match err {
+            ConfigReject::Truncated { need, have } => {
+                assert_eq!(need, MAX_BLOB_LEN);
+                assert!(have < need);
+            }
+            other => panic!("expected Truncated, got {other:?}"),
+        }
+
+        // Same class, header-only record (counts say 16 contacts, buffer holds
+        // only the 32-byte header).
+        let mut header_only = populated_blob();
+        header_only.truncate(CFG_HEADER_LEN);
+        header_only[1] = 1;
+        header_only[2] = 0;
+        header_only[31] = 0;
+        let err = deserialize_config_checked(&header_only).expect_err("must reject");
+        assert!(matches!(err, ConfigReject::Truncated { .. }), "{err:?}");
+    }
+
+    /// An "offset past the end" of one entry's fixed arrays cannot be
+    /// distinguished from a length field (this format stores no explicit
+    /// offsets), so exercise the nearest real shape: a record truncated
+    /// mid-room-section, where the room entry's own offsets fall past the
+    /// buffer. Must be a clean `Truncated`, never an index panic.
+    #[test]
+    fn malformed_record_truncated_mid_room_entry_is_rejected() {
+        let full = populated_blob();
+        let room0 = off::room(2, 1, 0);
+        for cut in room0 + 1..full.len() {
+            assert!(
+                deserialize_config_checked(&full[..cut]).is_err(),
+                "cut at {cut} (room entry starts at {room0}) must be rejected"
+            );
+        }
+    }
+
+    /// Property sweep: every single-byte corruption of a valid record is
+    /// either refused or yields a config whose every length/count field is
+    /// within the capacity of the array it indexes. No input panics.
+    #[test]
+    fn malformed_single_byte_corruption_never_yields_a_bad_length() {
+        let base = populated_blob();
+        for i in 0..base.len() {
+            for value in [0x00u8, 0x01, 0x40, 0x7F, 0x80, 0xFF] {
+                let mut forged = base.clone();
+                if forged[i] == value {
+                    continue;
+                }
+                forged[i] = value;
+                match deserialize_config_checked(&forged) {
+                    Ok(cfg) => {
+                        assert_lengths_are_in_bounds(&cfg);
+                    }
+                    Err(reason) => {
+                        // Rejections must always be able to name a field.
+                        assert!(!reason.to_string().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The write side is the mirror of the read side: a `ProvisionedConfig`
+    /// whose `u8` fields were corrupted *in memory* (or set by a future
+    /// writer) must still serialise into a bounded blob that the loader
+    /// ACCEPTS — never an over-long write, never a self-inflicted
+    /// unbootable record.
+    #[test]
+    fn serialize_repairs_out_of_range_fields_instead_of_persisting_them() {
+        let mut cfg = populated_config();
+        cfg.contact_count = 200;
+        cfg.channel_count = 200;
+        cfg.room_count = 200;
+        cfg.pin_len = 99;
+        cfg.contacts[0].display_name_len = 0xFF;
+        cfg.contacts[0].role = 0x42;
+        cfg.channels[0].key_len = 3;
+        cfg.channels[0].name_len = 0xFF;
+        cfg.room_extras[0].guest_password_len = 0xFF;
+        cfg.room_extras[0].out_path_len = 0xFF;
+        cfg.room_extras[0].permissions = 0xFF;
+
+        let mut blob = [0u8; MAX_BLOB_LEN];
+        let n = serialize_config(&cfg, &mut blob);
+        assert_eq!(
+            n, MAX_BLOB_LEN,
+            "clamped counts must fill exactly the budget"
+        );
+
+        let restored = deserialize_config_checked(&blob[..n])
+            .expect("a repaired record must be loadable by this same firmware");
+        assert_eq!(restored.contact_count, MAX_CONTACTS as u8);
+        assert_eq!(restored.channel_count, MAX_CHANNELS as u8);
+        assert_eq!(
+            restored.room_count, MAX_CONTACTS as u8,
+            "room_count is clamped to the (clamped) contact_count"
+        );
+        assert_eq!(restored.pin_len, MAX_PIN_LEN as u8);
+        assert_eq!(restored.contacts[0].display_name_len, MAX_NAME_LEN as u8);
+        assert_eq!(
+            restored.contacts[0].role, ROLE_CHAT,
+            "unknown role normalises"
+        );
+        assert_eq!(restored.channels[0].key_len, 32, "key_len_resolved clamp");
+        assert_eq!(restored.channels[0].name_len, MAX_NAME_LEN as u8);
+        assert_eq!(
+            restored.room_extras[0].guest_password_len,
+            MAX_LOGIN_PASSWORD_LEN as u8
+        );
+        assert_eq!(restored.room_extras[0].out_path_len, MAX_PATH_SIZE as u8);
+        assert_eq!(
+            restored.room_extras[0].permissions,
+            RoomPermission::Guest as u8,
+            "an out-of-range permission must persist as least privilege, not Admin"
+        );
+        assert_lengths_are_in_bounds(&restored);
+    }
+
+    #[test]
+    fn serialize_refuses_a_short_buffer_without_panicking() {
+        let cfg = populated_config();
+        for len in [0usize, 1, CFG_HEADER_LEN, MAX_BLOB_LEN - 1] {
+            let mut short = vec![0u8; len];
+            assert_eq!(
+                serialize_config_into(&cfg, &mut short),
+                None,
+                "a {len}-byte buffer cannot hold a {MAX_BLOB_LEN}-byte blob"
+            );
+            assert_eq!(serialize_config(&cfg, &mut short), 0);
+            assert!(short.iter().all(|&b| b == 0), "nothing may be written");
+        }
+        let mut exact = [0u8; MAX_BLOB_LEN];
+        let written = serialize_config_into(&cfg, &mut exact).expect("a full-size buffer encodes");
+        assert!(written <= MAX_BLOB_LEN);
+        assert_eq!(written, populated_blob().len());
+    }
+
+    /// The v0x02 migration path gets the same hostile-input treatment: a
+    /// short/garbled legacy record is rejected (device falls back to
+    /// unprovisioned) rather than half-migrated.
+    #[test]
+    fn v2_malformed_record_is_rejected_at_every_length_and_never_panics() {
+        let contacts: [([u8; 32], bool, &[u8]); 1] = [([0x11; 32], true, b"Alice")];
+        let channels: [([u8; 32], u8, bool, &[u8]); 1] = [([0x33; 32], 32, true, b"family")];
+        let full = build_v2_blob(&contacts, &channels);
+        for len in 0..full.len() {
+            assert!(
+                deserialize_config_checked(&full[..len]).is_err(),
+                "a {len}-byte v0x02 prefix must be rejected"
+            );
+        }
+        assert!(deserialize_config_checked(&full).is_ok());
+
+        // Stale v0x02 length fields: display name (offset 33 within a 66-byte
+        // entry) and channel key_len/name_len.
+        const CONTACT0_V2: usize = CFG_HEADER_LEN_V2;
+        let mut forged = full.clone();
+        forged[CONTACT0_V2 + 33] = 0xFF;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::DisplayNameLen {
+                contact: 0,
+                len: 0xFF
+            }
+        );
+
+        let mut forged = full.clone();
+        forged[CONTACT0_V2 + CONTACT_ENTRY_LEN_V2 + 32] = 7;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::ChannelKeyLen {
+                channel: 0,
+                key_len: 7
+            }
+        );
+
+        let mut forged = full.clone();
+        forged[CONTACT0_V2 + CONTACT_ENTRY_LEN_V2 + 34] = 0xFF;
+        assert_eq!(
+            reject(&forged),
+            ConfigReject::ChannelNameLen {
+                channel: 0,
+                len: 0xFF
+            }
+        );
+
+        // Oversized v0x02 counts.
+        let mut forged = full.clone();
+        forged[1] = 0xFF;
+        assert_eq!(reject(&forged), ConfigReject::ContactCount(0xFF));
+        let mut forged = full.clone();
+        forged[2] = 0xFF;
+        assert_eq!(reject(&forged), ConfigReject::ChannelCount(0xFF));
+    }
+
+    /// A migrated v0x02 record is itself loadable-once-more after a re-save
+    /// (the upgrade is not a one-way trip that the loader could then refuse).
+    #[test]
+    fn v2_migration_result_round_trips_through_v3() {
+        let contacts: [([u8; 32], bool, &[u8]); 1] = [([0x44; 32], true, b"Bob")];
+        let v2 = build_v2_blob(&contacts, &[]);
+        let migrated = deserialize_config_checked(&v2).expect("v0x02 must migrate");
+        assert_lengths_are_in_bounds(&migrated);
+
+        let mut blob = [0u8; MAX_BLOB_LEN];
+        let n = serialize_config(&migrated, &mut blob);
+        let reloaded = deserialize_config_checked(&blob[..n]).expect("re-save must reload");
+        assert_eq!(reloaded.contact_count, 1);
+        assert_eq!(&reloaded.contacts[0].display_name[..3], b"Bob");
+        assert_lengths_are_in_bounds(&reloaded);
     }
 }

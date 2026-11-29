@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# sdkconfig overlay for the `board-heltec-v4` firmware target (R2, 2 MB quad
+# PSRAM).
+#
+# THIS FILE IS NOT APPLIED BY DEFAULT. It is passed as a second
+# `sdkconfig.defaults` file to esp-idf-sys by `scripts/build-heltec-v4.sh`:
+#
+#   ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.heltec-v4.defaults"
+#
+# esp-idf-sys resolves a `;`-separated list in order, later files winning, so
+# this overlay replaces exactly two things from the T-Deck production defaults:
+# the PSRAM bus mode and the app descriptor's board slug. Everything else
+# (16 MB flash, USB-Serial-JTAG console, custom partition table, task stacks,
+# watchdogs, reproducible build) still comes from `sdkconfig.defaults`.
+#
+# Why this is required
+# --------------------
+# The owner's probe measured this unit as an ESP32-S3 with an R2 memory part:
+# `Found 2MB PSRAM device`. An R2 is QUAD PSRAM; the repo default is the
+# T-Deck's `CONFIG_SPIRAM_MODE_OCT=y`. Compiling the octal mode into an R2 image
+# does not merely under-report memory — it drives GPIO33-37 as an octal bus,
+# which are the panel's MOSI (GPIO33) and other peripherals on this board. The
+# firmware also asserts the initialised PSRAM size against the board profile at
+# boot (`board_pins::psram_matches_profile`), and refuses to run the UI on a
+# mismatch.
+#
+# Kconfig treats the `SPIRAM_MODE_*` choices as one radio group, so the octal
+# symbol is explicitly unset rather than merely overridden.
+CONFIG_SPIRAM_MODE_QUAD=y
+# CONFIG_SPIRAM_MODE_OCT is not set
+
+# ── Image identity: this build's board slug ──────────────────────────────────
+#
+# Must match this build's `BoardVariant` (`BoardVariant::HeltecV4` in
+# firmware_core::board) and the expectation in xtask/src/board_slug.rs.
+#
+# WHY IT IS RESTATED: sdkconfig defaults are applied by INHERITANCE (later
+# files win), so omitting this line does not fail the build — it silently keeps
+# `sdkconfig.defaults`'s "tdeck-plus". That is the bug this block fixes: the
+# first Heltec board image booted `App version: tdeck-plus`, i.e. wearing the
+# T-Deck's identity and passing the very pre-flash check that exists to tell the
+# two boards apart (both are ESP32-S3 parts with the same USB VID/PID).
+# `xtask verify-board-slugs` now fails any overlay that omits it, and
+# `verify-board-image.sh` reads the slug back out of every built image.
+#
+# The base file's CONFIG_APP_PROJECT_VER_FROM_CONFIG=y still applies: this
+# changes only the value, so `esp_app_desc.version` stays a static board slug.
+CONFIG_APP_PROJECT_VER="heltec-v4"

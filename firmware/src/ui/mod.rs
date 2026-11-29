@@ -83,13 +83,41 @@
 //! synchronously (blocking for the duration of the sequence, ≤ ~1 s in the
 //! worst case). This is acceptable since notifications are rare; if latency
 //! becomes an issue a FreeRTOS timer can be used instead.
+//!
+//! The **pattern** those tones follow (frequencies, durations, inter-burst
+//! gaps) is not this module's any more: it lives in
+//! [`firmware_core::ui::buzzer`], where it is host-tested and where the second
+//! board's sink reads it too. [`Buzzer`] is the one enum the UI runtime holds,
+//! so `UiRuntime::step()` neither knows nor cares which board it is on:
+//!
+//! | board | `Buzzer` variant | sink | playback |
+//! |---|---|---|---|
+//! | T-Deck Plus | `I2s` | onboard speaker on I2S0 | blocking, inside `play()` |
+//! | Heltec V4 + TFT kit | `Piezo` | kit buzzer on GPIO6 via LEDC PWM | non-blocking, advanced by `poll()` each `step()` |
+//!
+//! [`heltec_buzzer`] carries the part identification (a passive piezo module,
+//! kit-only, idle low) and the reasons LEDC timer 0 / channel 0 are free on
+//! that board.
 
 pub mod backdrop_asset;
 pub mod display;
 pub mod emoji_color;
 pub mod touch;
+// Driver gating: the physical keyboard co-processor and the trackball are T-Deck-only
+// drivers — the Heltec V4 TFT kit has neither (touch-only, with the on-screen
+// keyboard in `screens::compose_heltec`). Gating the MODULE declarations (not
+// just the construction call sites in `ui_task`) is what keeps their bytes and
+// their `dead_code` surface out of the Heltec image; the symmetric case is
+// `touch.rs`'s GT911 half, which is gated the other way.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub mod keyboard;
+#[cfg(not(feature = "board-heltec-v4"))]
 pub mod trackball;
+// The LEDC/piezo sink is Heltec-only, and the I2S sink below is T-Deck-only:
+// gating the MODULE declarations keeps each board's unused driver (and its
+// `dead_code` surface) out of the other's image.
+#[cfg(feature = "board-heltec-v4")]
+pub mod heltec_buzzer;
 pub mod notification;
 pub mod platform;
 pub mod screens;
@@ -97,12 +125,20 @@ pub mod theme;
 
 use notification::{NotifDispatcher, NotifEvent, ToneBurst};
 
-use display::TDeckDisplay;
+use display::BoardDisplay;
 use touch::TouchDriver;
+#[cfg(not(feature = "board-heltec-v4"))]
 use keyboard::KeyboardDriver;
 use platform::TDeckWindowAdapter;
 
+// Only the T-Deck's I2S sink names GPIO traits directly; the Heltec sink takes
+// `impl OutputPin` in its own module (which imports it there).
+#[cfg(not(feature = "board-heltec-v4"))]
 use esp_idf_hal::gpio::{AnyIOPin, InputPin, OutputPin};
+// Driver gating: the I2S sink (and its HAL types) is T-Deck-only — the Heltec
+// kit has no I2S audio path at all, so compiling the driver there would only
+// add dead bytes to its image. The symmetric case is `heltec_buzzer` below.
+#[cfg(not(feature = "board-heltec-v4"))]
 use esp_idf_hal::i2s::{
     config::{Config as I2sChannelConfig, DataBitWidth, SlotMode, StdClkConfig, StdConfig, StdGpioConfig, StdSlotConfig},
     I2s, I2sDriver, I2sTx,
@@ -150,14 +186,38 @@ use firmware_core::ui::signal_meter::level_to_bars;
 // See `docs/adr/0005-firmware-core-extraction.md`.
 use firmware_core::ui::{
     mark_delivery_by_ack_hash, mark_last_unacked_outbound, messages_insert_non_empty,
-    roll_selection, tag_oldest_untagged_outbound,
+    tag_oldest_untagged_outbound,
 };
+// Driver gating: `roll_selection` backs the trackball's Up/Down index arithmetic, and the
+// trackball module (and its handlers) is T-Deck-only — importing it
+// unconditionally would be an unused import in the Heltec build.
+#[cfg(not(feature = "board-heltec-v4"))]
+use firmware_core::ui::roll_selection;
 pub use firmware_core::ui::{DeliveryState, MessageRecord};
 use firmware_core::ui::admin_menu::{battery_display_fields_changed, notif_prefs_from_toggles};
-use firmware_core::ui::buzzer::square_wave_sample;
-use firmware_core::ui::compose::{compose_return_should_send, send_nav_deferral_elapsed};
+#[cfg(not(feature = "board-heltec-v4"))]
+use firmware_core::ui::buzzer::{audible_steps, square_wave_sample};
+use firmware_core::ui::compose::send_nav_deferral_elapsed;
+// Driver gating: the physical-keyboard Return-to-send rule is only reachable from
+// `step()`'s keyboard block, which is T-Deck-only (the Heltec's GO key goes
+// through `ComposeSendLatch` below, which applies the same rule in
+// `firmware-core`).
+#[cfg(not(feature = "board-heltec-v4"))]
+use firmware_core::ui::compose::compose_return_should_send;
+// The on-screen-keyboard payload classifier is only reachable from
+// `handle_osk_key`, which is itself Heltec-only (ADR-0016 D6) — importing it
+// unconditionally would leave the T-Deck build with an unused-import warning
+// for code it must not contain.
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::ui::compose::{osk_key_action, ComposeSendLatch, OskKeyAction};
+// Driver gating: both helpers are called only from `step()`'s physical-keyboard drain,
+// and `ui::keyboard` does not exist in the Heltec build.
+#[cfg(not(feature = "board-heltec-v4"))]
 use firmware_core::ui::keyboard::{keyboard_drain_should_stop, message_view_compose_seed};
 use firmware_core::ui::message_view::incoming_message_is_unread;
+use firmware_core::ui::orientation::{
+    BoardOrientationPolicy, Orientation, OrientationScreen,
+};
 use firmware_core::ui::splash::splash_should_dismiss;
 use firmware_core::ui::touch::touch_wake_transition;
 // Screen-lock (plan D3/D4/D-test): the pure idle->lock decision + escalating
@@ -167,7 +227,11 @@ use firmware_core::ui::touch::touch_wake_transition;
 // only the Slint/hardware plumbing around them (the overlay itself, the real
 // clock, and NVS-backed storage) — see `firmware_core::ui::lock`'s module
 // doc for the full division of labor.
-use firmware_core::ui::lock::{attempt_unlock, boots_locked, idle_lock_due, unlock_attempt_allowed, LockAttemptState};
+use firmware_core::ui::lock::{
+    attempt_unlock, boots_locked, idle_lock_due, lock_enabled_without_pin, may_construct_screen,
+    unlock_attempt_allowed,
+    LockAttemptState,
+};
 use firmware_core::lock_store::verify as verify_lock_pin;
 // meshcadet-power-optimization Phase 5 (idle-screen enabler): the
 // dim-before-sleep decision, the render-skip/forced-repaint invariants, and
@@ -175,12 +239,27 @@ use firmware_core::lock_store::verify as verify_lock_pin;
 // module doc. `next_tick_period_ms` is aliased to avoid shadowing this
 // module's own `UiRuntime::next_tick_period_ms` wrapper method below.
 use firmware_core::ui::idle_tick::{
-    dim_brightness_pct, next_tick_period_ms as pure_next_tick_period_ms, render_gate,
-    screen_idle_action, wake_forces_full_repaint, ScreenIdleAction, ASLEEP_BLINK_TICK_MS,
-    ASLEEP_IDLE_TICK_MS, DIM_LEAD_MS,
+    blink_outputs, dim_brightness_pct, next_tick_period_ms as pure_next_tick_period_ms, render_gate,
+    screen_idle_action, sleep_sequence, wake_forces_full_repaint, wake_requires_full_repaint,
+    ScreenIdleAction, SleepStep, UiBoard, ASLEEP_BLINK_TICK_MS, ASLEEP_IDLE_TICK_MS, DIM_LEAD_MS,
 };
 use screens::contact_list::{build_channel_items, build_contact_items};
 use screens::message_view::{build_message_items, wrap_outgoing_mentions};
+
+// ── Board identity ───────────────────────────────────────────────────────────
+
+/// Which board's backlight-blink + sleep-transition rules
+/// (`firmware_core::ui::idle_tick::{blink_outputs, sleep_sequence}`) apply.
+///
+/// A compile-time constant rather than a runtime `if cfg!`: the selected board
+/// is a build-time feature, so the per-board branches below compile out
+/// entirely (`sync_blink_backlights`' Heltec arm does not exist on a T-Deck
+/// build, and `sleep_sequence(TDeck)` never contains a black-fill step to
+/// begin with).
+#[cfg(feature = "board-heltec-v4")]
+const UI_BOARD: UiBoard = UiBoard::HeltecV4;
+#[cfg(not(feature = "board-heltec-v4"))]
+const UI_BOARD: UiBoard = UiBoard::TDeck;
 
 // ── UI events (radio → UI) ────────────────────────────────────────────────────
 
@@ -566,10 +645,16 @@ pub enum UiCommand {
 /// only audio-output hardware is the onboard I2S speaker (WS=GPIO5, BCK=GPIO7,
 /// DOUT=GPIO6). Tones are produced by software-synthesizing a square wave at
 /// the requested frequency and streaming it as 16-bit mono PCM.
+///
+/// Driver gating: T-Deck-only. The Heltec kit's audio path is the piezo sink in
+/// `heltec_buzzer`, and compiling this one there would leave an unreachable
+/// copy of the whole I2S driver in that image.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub struct BuzzerDriver<'d> {
     i2s: I2sDriver<'d, I2sTx>,
 }
 
+#[cfg(not(feature = "board-heltec-v4"))]
 impl<'d> BuzzerDriver<'d> {
     /// I2S sample rate for synthesized tones. 8 kHz is more than sufficient
     /// for the sub-2 kHz notification tones in `notification::tone_sequence`
@@ -578,8 +663,6 @@ impl<'d> BuzzerDriver<'d> {
     /// Peak amplitude for the synthesized square wave (16-bit signed PCM,
     /// max 32767) — matches LilyGo's reference example's moderate-volume pick.
     const AMPLITUDE: i16 = 16_384;
-    /// Silence gap between consecutive tone bursts in a sequence, in ms.
-    const GAP_MS: u32 = 30;
     /// Samples synthesized per I2S write — bounded so `play()` doesn't need a
     /// heap allocation proportional to burst duration.
     const CHUNK_SAMPLES: usize = 128;
@@ -629,11 +712,18 @@ impl<'d> BuzzerDriver<'d> {
         Ok(BuzzerDriver { i2s: driver })
     }
 
-    /// Play a sequence of tone bursts (blocking for the sequence's total duration).
+    /// Play a sequence of tone bursts (blocking for the sequence's total
+    /// duration).
+    ///
+    /// The `(frequency, duration)` stream is
+    /// [`firmware_core::ui::buzzer::audible_steps`] — the shared notification
+    /// policy, which is exactly the burst-then-gap list this loop used to build
+    /// inline (`GAP_MS` included, trailing gap included). Iterating it rather
+    /// than re-deriving it is what keeps the T-Deck's audible output identical
+    /// to the host-tested table while the Heltec sink reads the same steps.
     pub fn play(&mut self, sequence: &[ToneBurst]) {
-        for burst in sequence {
-            self.stream(burst.freq_hz, burst.dur_ms);
-            self.stream(0, Self::GAP_MS); // silence gap between bursts
+        for step in audible_steps(sequence) {
+            self.stream(step.freq_hz, step.dur_ms);
         }
     }
 
@@ -670,6 +760,56 @@ impl<'d> BuzzerDriver<'d> {
                 log::warn!("buzzer i2s write: {:?}", e);
                 return;
             }
+        }
+    }
+}
+
+// ── Board audio sink ─────────────────────────────────────────────────────────
+
+/// **The** audible-notification sink for this board — one type the UI runtime
+/// holds, one API it calls, and the board's Cargo feature decides which
+/// hardware sits behind it.
+///
+/// Both variants play the same policy
+/// ([`firmware_core::ui::buzzer`]): `play()` starts a sequence and `poll()`
+/// advances it. The difference is *where* the timing lives — the T-Deck's I2S
+/// driver blocks inside `play()` until the sequence is over (its long-standing
+/// behaviour, unchanged here), while the Heltec's piezo sink only starts the
+/// sequence and lets `poll()` move it on each UI tick, so the UI task is never
+/// stalled by a tone.
+pub enum Buzzer<'d> {
+    /// T-Deck Plus: the onboard I2S speaker (see [`BuzzerDriver`]).
+    #[cfg(not(feature = "board-heltec-v4"))]
+    I2s(BuzzerDriver<'d>),
+    /// Heltec V4 + TFT kit: the kit's passive piezo on `Role::Buzzer`, driven
+    /// by LEDC PWM (see [`heltec_buzzer::PiezoBuzzer`]).
+    #[cfg(feature = "board-heltec-v4")]
+    Piezo(heltec_buzzer::PiezoBuzzer<'d>),
+}
+
+impl Buzzer<'_> {
+    /// Start `sequence`, replacing any sequence already playing.
+    pub fn play(&mut self, sequence: &'static [ToneBurst]) {
+        match self {
+            #[cfg(not(feature = "board-heltec-v4"))]
+            Self::I2s(driver) => driver.play(sequence),
+            #[cfg(feature = "board-heltec-v4")]
+            Self::Piezo(piezo) => piezo.play(sequence),
+        }
+    }
+
+    /// Advance a non-blocking sink to `now_ms`; a no-op where the sink plays
+    /// to completion inside [`Self::play`].
+    ///
+    /// Called unconditionally once per `UiRuntime::step()`, so the Heltec
+    /// sink's tone boundaries track the UI tick (16 ms awake / 50 ms asleep)
+    /// and every tone it starts ends by this call regardless.
+    pub fn poll(&mut self, #[allow(unused_variables)] now_ms: u64) {
+        match self {
+            #[cfg(not(feature = "board-heltec-v4"))]
+            Self::I2s(_) => {}
+            #[cfg(feature = "board-heltec-v4")]
+            Self::Piezo(piezo) => piezo.poll(now_ms),
         }
     }
 }
@@ -734,34 +874,75 @@ impl ActiveScreen {
             ActiveScreen::GpsStatus(_) => "GpsStatus",
         }
     }
+
+    /// The orientation-policy key for this screen.
+    fn orientation_screen(&self) -> OrientationScreen {
+        match self {
+            ActiveScreen::Splash(_) => OrientationScreen::Splash,
+            ActiveScreen::Unprovisioned(_) => OrientationScreen::Unprovisioned,
+            ActiveScreen::ContactList(_) => OrientationScreen::ContactList,
+            ActiveScreen::PinEntry(_) => OrientationScreen::PinEntry,
+            ActiveScreen::AdminMenu(_) => OrientationScreen::AdminMenu,
+            ActiveScreen::MessageView(_) => OrientationScreen::MessageView,
+            ActiveScreen::Compose(_) => OrientationScreen::Compose,
+            ActiveScreen::GpsStatus(_) => OrientationScreen::GpsStatus,
+        }
+    }
 }
 
 // ── UiRuntime ─────────────────────────────────────────────────────────────────
+
+/// The orientation policy for this build's board. The table lives in
+/// `firmware_core::ui::orientation` so it is host-tested; the firmware only
+/// reads it. The T-Deck policy is fixed landscape for every screen and returns
+/// `None` from `rotation_for`, so the display driver is never rotated here.
+const ORIENTATION_POLICY: BoardOrientationPolicy =
+    BoardOrientationPolicy::for_board(crate::board_pins::BOARD.board_id());
 
 /// The top-level UI runtime.
 ///
 /// Owns the display, touch driver, Slint window adapter, active screen
 /// component, and notification dispatcher.
 pub struct UiRuntime<'d> {
-    display: TDeckDisplay<'d>,
+    display: BoardDisplay<'d>,
     touch: TouchDriver<'d>,
     /// Physical QWERTY keyboard co-processor driver.  `None` when the
     /// co-processor did not ACK at boot (UI degrades to touch-only).
+    ///
+    /// Driver gating: the field itself does not exist on the Heltec build — that board
+    /// has no keyboard co-processor and no `ui::keyboard` module to name.
+    #[cfg(not(feature = "board-heltec-v4"))]
     keyboard: Option<KeyboardDriver<'d>>,
     /// Physical trackball driver (roll + center click) — a PARALLEL input
     /// modality alongside touch and keyboard, never a replacement for either.
     /// `None` on any init failure (same
     /// graceful-degradation pattern as `keyboard`/`buzzer`); the UI is fully
     /// usable via touch/keyboard alone either way.
+    ///
+    /// Driver gating: T-Deck-only, like `keyboard` above — the Heltec kit has no
+    /// trackball, so neither the field nor `ui::trackball` exists there.
+    #[cfg(not(feature = "board-heltec-v4"))]
     trackball: Option<trackball::TrackballDriver<'d>>,
     window: std::rc::Rc<TDeckWindowAdapter>,
     /// Currently-shown Slint screen component.
     active_screen: ActiveScreen,
+    /// The logical frame currently configured on the display + Slint window.
+    /// Initialised to the panel profile's boot frame, then reconciled with
+    /// [`ORIENTATION_POLICY`]'s boot orientation at the end of `new()` (Heltec
+    /// boots portrait while its profile still says `Deg90`; the T-Deck is
+    /// already landscape, so this is a no-op there).
+    active_orientation: Orientation,
     notif: NotifDispatcher,
-    /// I2S-driven speaker "buzzer" for audible notifications. `None` when I2S
-    /// init failed at boot (UI degrades to visual-only notifications, same
-    /// graceful-degradation pattern as `keyboard`).
-    buzzer: Option<BuzzerDriver<'d>>,
+    /// This board's audible-notification sink ([`Buzzer`]). `None` when the
+    /// sink failed to initialise at boot (I2S on the T-Deck, LEDC on the
+    /// Heltec) — the UI then degrades to visual-only notifications, same
+    /// graceful-degradation pattern as `keyboard`.
+    buzzer: Option<Buzzer<'d>>,
+    /// `diagnostics` (Heltec only): arm the one-shot transducer self-test
+    /// burst for the next [`Self::step`] call. See the trigger in `step()`'s
+    /// buzzer block for why it is deferred out of `new()`.
+    #[cfg(all(feature = "board-heltec-v4", feature = "diagnostics"))]
+    boot_tone_pending: bool,
     /// The dispatcher-bound command channel (ADR-0012 D3) — `on_send_message`
     /// and `persist_runtime_settings` `try_send` onto this directly (C2:
     /// never blocks; a full/disconnected queue surfaces a refusal to the
@@ -875,6 +1056,39 @@ pub struct UiRuntime<'d> {
     /// closure) to `step()`, which expands shortcodes, sends, and re-opens the
     /// thread.
     pending_compose_text: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// One payload from the Heltec's on-screen keyboard, handed off from the
+    /// screen's `'static` Slint callbacks to `step()`, which routes it through
+    /// the same code the physical keyboard path uses (see
+    /// [`Self::handle_osk_key`]).
+    ///
+    /// Queue-of-one rather than a direct call into the runtime: the callback
+    /// fires deep inside `window.dispatch_touch`, where `&mut self` is
+    /// borrowed. Same shape as `pending_nav`/`pending_compose_text` — the
+    /// queue is the boundary between a `'static` closure and this struct.
+    /// `Some("\u{8}")` is the delete key and `Some("\n")` the return key;
+    /// `firmware_core::ui::compose::osk_key_action` classifies them.
+    ///
+    /// Compiled only for the board that has an on-screen keyboard (ADR-0016
+    /// D6): the T-Deck build has no such field, no drain site, and no
+    /// `handle_osk_key`.
+    #[cfg(feature = "board-heltec-v4")]
+    pending_osk_key: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// The one-send-per-Compose-instance budget the on-screen keyboard's GO
+    /// key spends — the on-screen sibling of the T-Deck Send pill's `sent`
+    /// latch (`screens/compose.rs`'s markup).
+    ///
+    /// Deliberately a pure `firmware_core::ui::compose::ComposeSendLatch`
+    /// rather than the bare bool this field used to be: the latch must be
+    /// flipped by an ACCEPTED send (the draft passes
+    /// `compose_return_should_send`'s trim gate), never by the tap that asked
+    /// for one. The previous bool was set optimistically by the screen's
+    /// markup before the gate ran, so an empty or whitespace-only GO tap
+    /// consumed the whole instance — after which the GO key was dead for the
+    /// rest of that Compose session (the GO-latch bug). See the latch's own
+    /// doc for the invariant, and [`Self::handle_osk_key`] for the one call
+    /// site. Reset by `navigate_to_compose` for each fresh screen instance.
+    #[cfg(feature = "board-heltec-v4")]
+    osk_send_latch: ComposeSendLatch,
     /// Deadline (`now_ms`) at which `step()` should perform the Compose →
     /// MessageView navigation that nav code `6` used to fire immediately.
     ///
@@ -1039,14 +1253,35 @@ pub struct UiRuntime<'d> {
     /// The keyboard backlight now has two conceptual "wants": the
     /// screen-follows rule (on while awake, off while asleep) and the
     /// incoming-message blink loop (on/off pulses while asleep). Both are
-    /// routed through the single arbiter `sync_keyboard_backlight`, which
+    /// routed through the single arbiter `sync_blink_backlights`, which
     /// computes the desired state from `screen_asleep` + `notif.poll_blink`
     /// and writes only on a change from this cached value — see that
     /// function's doc. Without a single owner, the two rules would fight
     /// over the keyboard backlight state.
+    ///
+    /// Driver gating: T-Deck-only, together with `keyboard` above.
+    #[cfg(not(feature = "board-heltec-v4"))]
     kb_backlight_on: bool,
+    /// Last LCD-backlight state the blink arbiter (`sync_blink_backlights`)
+    /// wrote on the Heltec — its Heltec-side counterpart of
+    /// `kb_backlight_on` above, same write-only-on-change discipline.
+    ///
+    /// The Heltec has no keyboard, so the SAME incoming-message blink rule
+    /// (identical schedule, identical `notif.poll_blink` call) is applied to
+    /// this board's digital LCD backlight enable instead — see
+    /// `firmware_core::ui::idle_tick::blink_outputs`, which is what decides
+    /// per board that the blink owns the LCD backlight HERE and never on the
+    /// T-Deck. This field is only the cache; `wake_screen` and `sleep_screen`
+    /// re-assert the level themselves and keep this cache in lockstep, so an
+    /// awake tick's "blink wants it on" stays a no-op instead of re-writing
+    /// (and, on a PWM board, re-writing full duty over the configured
+    /// brightness).
+    ///
+    /// Driver gating: Heltec-only, opposite of `kb_backlight_on`.
+    #[cfg(feature = "board-heltec-v4")]
+    lcd_blink_on: bool,
     /// Last backlight brightness percentage actually written to the LEDC
-    /// channel via `TDeckDisplay::set_brightness` — the arbiter
+    /// channel via `BoardDisplay::set_brightness` — the arbiter
     /// `sync_backlight_brightness` compares `RuntimeSettings.
     /// backlight_brightness` against this and writes only on a change,
     /// same write-only-on-change discipline as `kb_backlight_on` above.
@@ -1079,9 +1314,11 @@ pub struct UiRuntime<'d> {
     /// tick, seeded on the FIRST `step()` call rather than at construction —
     /// same rationale as `last_activity_ms`: `UiRuntime::new` runs before
     /// `main.rs`'s radio/provisioning bring-up. Used ONLY by the
-    /// `SPLASH_MAX_MS` defensive cap (a later fix moved the animation's own
+    /// `SPLASH_MAX_MS` defensive cap, and therefore only while the intro
+    /// animation has NOT started (a later fix moved the animation's own
     /// timing off this clock and onto `splash_animation_started_ms` — see
-    /// that field's doc — so this one no longer gates the animation itself).
+    /// that field's doc — and `splash_should_dismiss` now treats the cap as a
+    /// "never started" wedge guard rather than a second dismissal deadline).
     splash_started_ms: u64,
     /// `false` until the first `step()` call seeds `splash_started_ms`.
     splash_clock_started: bool,
@@ -1228,7 +1465,27 @@ impl<'d> UiRuntime<'d> {
     /// `SPLASH_MAX_MS` cap below still uses) — those two clocks are now the
     /// same instant only when `mark_app_ready()` happens to fire by the
     /// splash's very first tick.
+    ///
+    /// PORTRAIT (Heltec): 1750 ms. The portrait composition's ripple cycle is
+    /// 1300 ms, not the landscape 1150 ms — the ring duration stretches
+    /// 850 -> 1000 ms so its frame-relative expansion rate matches the
+    /// landscape's (see `screens::splash_portrait`'s "Re-timing" section) —
+    /// and this floor keeps the SAME 450 ms settled hold after the last ring
+    /// finishes (1750 - 1300). Measured from the same animation clock as the
+    /// landscape value.
+    ///
+    /// This is the deadline that actually dismisses the splash, always: once
+    /// the animation has started, `splash_should_dismiss` measures only this
+    /// floor, so the on-screen total is `boot-to-mark_app_ready + MIN` — on the
+    /// Heltec ~1.2 s + 1750 ms. `SPLASH_MAX_MS` below cannot cut into it (see
+    /// `splash_should_dismiss`'s doc for the regression that used to happen
+    /// here: the cap, measured from the splash's first tick, landed ~430 ms
+    /// before this floor on every Heltec boot and dismissed a mid-hold
+    /// animation).
+    #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_MIN_MS: u64 = 1600;
+    #[cfg(feature = "board-heltec-v4")]
+    const SPLASH_MIN_MS: u64 = 1750;
     /// Hard cap on splash duration, independent of `mark_app_ready()`,
     /// measured from the splash's first `step()` tick (`splash_started_ms`).
     /// Defensive: if boot never reaches `mark_app_ready()` at all (so the
@@ -1241,7 +1498,30 @@ impl<'d> UiRuntime<'d> {
     /// between the two as before the change) so the defensive cap still sits
     /// comfortably above the new floor while the worst case stays inside the
     /// "~2-2.5 s max" acceptance budget.
+    ///
+    /// PORTRAIT (Heltec): 2500 ms, moved with the portrait floor above — a
+    /// 750 ms cap-above-floor margin (the landscape pair's is 800 ms), still
+    /// the documented "~2-2.5 s max" envelope's ceiling.
+    ///
+    /// BUG FIX: this cap is a **wedge guard for "`AppReady` never arrived"**,
+    /// not a second dismissal deadline. It is measured from
+    /// `splash_started_ms` (the splash's first `step()` tick) while the floor
+    /// above is measured from the animation's own, later start; on the Heltec
+    /// the gap between them is the whole radio/GPS/history bring-up (~1.2 s),
+    /// so 2500 ms from the first tick landed ~430 ms *before* the portrait
+    /// floor and every boot dismissed mid-hold, logging
+    /// "splash SPLASH_MAX_MS (2500 ms) reached before the intro animation
+    /// settled (app_ready=true) — dismissing anyway". `splash_should_dismiss`
+    /// now consults this cap only while the animation has not started, so the
+    /// splash still clears on its own if `mark_app_ready()` never comes, and
+    /// can no longer truncate an animation that started late. Do NOT
+    /// "fix" a future version of that log by raising this constant: the total
+    /// splash time is `boot-to-ready + SPLASH_MIN_MS`, and raising the cap only
+    /// re-hides the same clock mismatch.
+    #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_MAX_MS: u64 = 2400;
+    #[cfg(feature = "board-heltec-v4")]
+    const SPLASH_MAX_MS: u64 = 2500;
 
     /// Wall-clock duration of the splash ripple's ONE FIRST animation cycle —
     /// ring 2 (the later-staggered of the two) finishes its first pass at
@@ -1259,8 +1539,13 @@ impl<'d> UiRuntime<'d> {
     /// reasoning as `SPLASH_MIN_MS`/`SPLASH_MAX_MS` above: that test exercises
     /// the pure `splash_should_dismiss` function without a concrete
     /// `UiRuntime<'d>` in scope. Keep both in sync with the `.slint` markup's
-    /// `850ms` / `300ms delay` / `850ms` ring timings if either ever changes.
+    /// ring timings if either ever changes (landscape `screens::splash`:
+    /// 850 ms / 300 ms delay / 850 ms; portrait
+    /// `screens::splash_portrait`: 1000 ms / 300 ms delay / 1000 ms).
+    #[cfg(not(feature = "board-heltec-v4"))]
     const SPLASH_RIPPLE_TOTAL_MS: u64 = 1150;
+    #[cfg(feature = "board-heltec-v4")]
+    const SPLASH_RIPPLE_TOTAL_MS: u64 = 1300;
 
     /// Sleep granularity of `run_splash_ripple`'s dedicated render loop.
     /// ~60 fps — comfortably finer than the eye can distinguish from
@@ -1338,10 +1623,17 @@ impl<'d> UiRuntime<'d> {
     /// `pubkey_hex`: this device's public key in hex (shown on unprovisioned screen).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        display: TDeckDisplay<'d>,
+        display: BoardDisplay<'d>,
         touch: TouchDriver<'d>,
+        // Driver gating: the two physical-input drivers below exist only in the T-Deck
+        // build — the Heltec has neither module (see `mod` declarations above),
+        // so this constructor takes one board-specific argument list per board
+        // instead of carrying `Option<...>` plumbing for drivers that cannot
+        // be constructed on the other board.
+        #[cfg(not(feature = "board-heltec-v4"))]
         mut keyboard: Option<KeyboardDriver<'d>>,
-        buzzer: Option<BuzzerDriver<'d>>,
+        buzzer: Option<Buzzer<'d>>,
+        #[cfg(not(feature = "board-heltec-v4"))]
         trackball: Option<trackball::TrackballDriver<'d>>,
         is_provisioned: bool,
         pubkey_hex: &str,
@@ -1450,24 +1742,30 @@ impl<'d> UiRuntime<'d> {
         // Keyboard backlight follows the display backlight 1:1, including at
         // boot. The display
         // already boots with its own backlight on full duty
-        // (`TDeckDisplay::new`) and `screen_asleep` starts `false` below, so
+        // (`BoardDisplay::new`) and `screen_asleep` starts `false` below, so
         // light the keyboard here too — otherwise it would stay dark until
         // the first sleep→wake cycle. `None` on touch-only boards.
+        #[cfg(not(feature = "board-heltec-v4"))]
         if let Some(kb) = keyboard.as_mut() {
             if let Err(e) = kb.set_backlight(true) {
                 log::warn!("ui: keyboard backlight-on at boot failed: {:?}", e);
             }
         }
 
-        Ok(UiRuntime {
+        let mut runtime = UiRuntime {
             display,
             touch,
+            #[cfg(not(feature = "board-heltec-v4"))]
             keyboard,
+            #[cfg(not(feature = "board-heltec-v4"))]
             trackball,
             window,
             active_screen,
+            active_orientation: Orientation::from_panel_rotation(display::PANEL.rotation),
             notif: NotifDispatcher::new(notification::NotifPrefs::default()),
             buzzer,
+            #[cfg(all(feature = "board-heltec-v4", feature = "diagnostics"))]
+            boot_tone_pending: true,
             cmd_tx,
             events: Vec::new(),
             messages: std::collections::HashMap::new(),
@@ -1490,6 +1788,10 @@ impl<'d> UiRuntime<'d> {
             pin_digits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             active_convo: None,
             pending_compose_text: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            #[cfg(feature = "board-heltec-v4")]
+            pending_osk_key: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            #[cfg(feature = "board-heltec-v4")]
+            osk_send_latch: ComposeSendLatch::new(),
             deferred_message_view_nav_at_ms: None,
             pending_compose_seed: None,
             gps_status: gps::GpsStatus::never(),
@@ -1516,8 +1818,14 @@ impl<'d> UiRuntime<'d> {
             // Matches the boot-time `kb.set_backlight(true)` write just above,
             // so the arbiter's first `step()` call is a no-op rather than a
             // redundant re-write of the same state.
+            #[cfg(not(feature = "board-heltec-v4"))]
             kb_backlight_on: true,
-            // Matches the boot-time `TDeckDisplay::new` write (full duty),
+            // Heltec counterpart: `HeltecDisplay::new` already drove the
+            // digital backlight HIGH, so the blink arbiter's cache starts
+            // TRUE for the same "first arbiter call is a no-op" reason.
+            #[cfg(feature = "board-heltec-v4")]
+            lcd_blink_on: true,
+            // Matches the boot-time `BoardDisplay::new` write (full duty),
             // so the arbiter's first `step()` call only writes a non-default
             // NVS-loaded value instead of redundantly re-writing 100 — same
             // convention as `kb_backlight_on` just above.
@@ -1541,7 +1849,13 @@ impl<'d> UiRuntime<'d> {
             pending_input_ms: None,
             #[cfg(feature = "diagnostics")]
             input_paint_stats: firmware_core::perf::PhaseStats::new(),
-        })
+        };
+        // Reconcile the boot frame with the board policy. On the T-Deck the
+        // active frame is already landscape and `apply_orientation`'s early
+        // return performs no display command at all. On the Heltec this is the
+        // one boot-time MADCTL switch to portrait, before the splash paints.
+        runtime.apply_orientation(ORIENTATION_POLICY.boot_orientation())?;
+        Ok(runtime)
     }
 
     /// Register a contact name mapping (called after provisioned config is loaded).
@@ -1720,9 +2034,12 @@ impl<'d> UiRuntime<'d> {
     ///   device; there is no radio/GPS bring-up to wait on.
     ///
     /// A missed or delayed call does not wedge the UI: `SPLASH_MAX_MS` in
-    /// `step()` dismisses the splash unconditionally past that cap, even if
-    /// the intro animation never got to start (and hence `run_splash_ripple`
-    /// never got called) at all.
+    /// `step()` dismisses the splash unconditionally past that cap when the
+    /// intro animation never got to start (and hence `run_splash_ripple`
+    /// never got called) at all. A call that arrives LATE (after that cap) is
+    /// not a wedge either — it starts the animation, and the dismissal then
+    /// waits for the animation's own `SPLASH_MIN_MS` floor, exactly as on a
+    /// fast boot.
     pub fn mark_app_ready(&mut self) {
         self.app_ready = true;
     }
@@ -2054,16 +2371,29 @@ impl<'d> UiRuntime<'d> {
         // first time, `splash_animation_started` is already `true` (or the
         // splash was never reached / never dismissed — see the dismissal gate
         // right below, unchanged).
-        if !self.splash_dismiss_attempted && matches!(self.active_screen, ActiveScreen::Splash(_)) {
+        // Screen lock (D3 invariant): a non-input dispatch may only construct
+        // or present a screen when it owns the shared window. While `locked`
+        // the window belongs to the lock overlay, so the splash stays put and
+        // is dismissed on the first tick after `unlock()` instead of racing
+        // the overlay and becoming the window's current component.
+        if !self.splash_dismiss_attempted
+            && may_construct_screen(self.locked)
+            && matches!(self.active_screen, ActiveScreen::Splash(_))
+        {
             let elapsed = now_ms.saturating_sub(self.splash_started_ms);
             let animation_elapsed = self.splash_animation_started
                 .then(|| now_ms.saturating_sub(self.splash_animation_started_ms));
             if splash_should_dismiss(elapsed, animation_elapsed, Self::SPLASH_MIN_MS, Self::SPLASH_MAX_MS) {
-                let animation_settled = matches!(animation_elapsed, Some(ms) if ms >= Self::SPLASH_MIN_MS);
-                if !animation_settled {
+                // The settle branch needs no log line (dismissing a settled
+                // splash is the normal path). The cap branch does: with
+                // `splash_should_dismiss`'s exclusive branches it is reachable
+                // ONLY when the animation never started, i.e. `AppReady`
+                // never arrived — the one case where the static logo alone
+                // would otherwise wedge the UI. Say so loudly and once.
+                if animation_elapsed.is_none() {
                     log::warn!(
-                        "ui: splash SPLASH_MAX_MS ({} ms) reached before the intro animation \
-                         settled (app_ready={}) — dismissing anyway",
+                        "ui: splash SPLASH_MAX_MS ({} ms) reached with the intro animation \
+                         never started (app_ready={}) — dismissing the static logo anyway",
                         Self::SPLASH_MAX_MS,
                         self.app_ready,
                     );
@@ -2080,96 +2410,110 @@ impl<'d> UiRuntime<'d> {
         let nav = self.pending_nav.get();
         if nav != 0 {
             self.pending_nav.set(0);
-            // BUG FIX:
-            // any explicit navigation the user triggers supersedes an
-            // outstanding deferred post-send nav (see
-            // `deferred_message_view_nav_at_ms`'s field doc) — code `6`
-            // below re-arms it fresh if this dispatch IS itself a new Send.
-            // Without this, a stray deferred nav could fire later against
-            // whatever screen the user has since navigated to (e.g. Back
-            // to MessageView, then Write again to reopen a fresh Compose —
-            // the type-only check at the deferred-nav site below can't tell
-            // that apart from the ORIGINAL Compose instance the send
-            // happened on).
-            self.deferred_message_view_nav_at_ms = None;
-            match nav {
-                1 => { // ContactList → PinEntry
-                    if let Err(e) = self.navigate_to_pin_entry() {
-                        log::error!("ui: navigate to PIN entry failed: {:?}", e);
-                    }
-                }
-                2 => { // PinEntry / MessageView → ContactList
-                    if let Err(e) = self.navigate_to_contact_list() {
-                        log::error!("ui: navigate to contact list failed: {:?}", e);
-                    }
-                }
-                3 => { // ContactList → MessageView (contact conversation)
-                    let hash = self.pending_nav_hash.get();
-                    if let Err(e) = self.navigate_to_message_view(hash, false) {
-                        log::error!("ui: navigate to message view (contact) failed: {:?}", e);
-                    }
-                }
-                4 => { // ContactList → MessageView (channel conversation)
-                    let hash = self.pending_nav_hash.get();
-                    if let Err(e) = self.navigate_to_message_view(hash, true) {
-                        log::error!("ui: navigate to message view (channel) failed: {:?}", e);
-                    }
-                }
-                5 => { // MessageView → Compose
-                    if let Err(e) = self.navigate_to_compose() {
-                        log::error!("ui: navigate to compose failed: {:?}", e);
-                    }
-                }
-                6 => { // Compose Send → send message now, defer re-opening the thread
-                    let sent = self.pending_compose_text.borrow_mut().take();
-                    if let (Some(text), Some((hash, is_channel))) = (sent, self.active_convo) {
-                        self.on_send_message(hash, is_channel, text);
-                    }
-                    // BUG FIX: the MessageView navigate used to fire in
-                    // this same tick, right here — tearing down the Compose
-                    // screen (and its `RocketOnSend` one-shot) before the
-                    // 400ms arc-up+fade ever rendered a frame. The send
-                    // above is unchanged (still synchronous, same tick — no
-                    // delivery latency added); only the screen swap is
-                    // deferred, via `deferred_message_view_nav_at_ms`
-                    // (checked right after this whole nav dispatch block).
-                    self.deferred_message_view_nav_at_ms =
-                        Some(now_ms + Self::SEND_NAV_DEFER_MS);
-                }
-                7 => { // Compose back/cancel → re-open the thread without sending
-                    if let Some((hash, is_channel)) = self.active_convo {
-                        if let Err(e) = self.navigate_to_message_view(hash, is_channel) {
-                            log::error!("ui: navigate to message view after compose cancel failed: {:?}", e);
+            // Same D3 invariant as the splash gate above: callbacks on a
+            // retained screen can queue a navigation while the lock overlay
+            // owns the window. Drop it rather than constructing a screen over
+            // the overlay (`locked` then stops matching what is drawn, and
+            // `ensure_lock_frame` pins the panel to the lock's frame).
+            if may_construct_screen(self.locked) {
+                // BUG FIX:
+                // any explicit navigation the user triggers supersedes an
+                // outstanding deferred post-send nav (see
+                // `deferred_message_view_nav_at_ms`'s field doc) — code `6`
+                // below re-arms it fresh if this dispatch IS itself a new Send.
+                // Without this, a stray deferred nav could fire later against
+                // whatever screen the user has since navigated to (e.g. Back
+                // to MessageView, then Write again to reopen a fresh Compose —
+                // the type-only check at the deferred-nav site below can't tell
+                // that apart from the ORIGINAL Compose instance the send
+                // happened on).
+                self.deferred_message_view_nav_at_ms = None;
+                match nav {
+                    1 => { // ContactList → PinEntry
+                        if let Err(e) = self.navigate_to_pin_entry() {
+                            log::error!("ui: navigate to PIN entry failed: {:?}", e);
                         }
                     }
-                }
-                8 => { // PinEntry confirm (correct PIN) → AdminMenu
-                    self.notif.fire(NotifEvent::PinSuccess, now_ms, self.screen_asleep);
-                    if let Err(e) = self.navigate_to_admin_menu() {
-                        log::error!("ui: navigate to admin menu failed: {:?}", e);
+                    2 => { // PinEntry / MessageView → ContactList
+                        if let Err(e) = self.navigate_to_contact_list() {
+                            log::error!("ui: navigate to contact list failed: {:?}", e);
+                        }
                     }
-                }
-                9 => { // AdminMenu "📍 GPS status" row → GpsStatus
-                    if let Err(e) = self.navigate_to_gps_status() {
-                        log::error!("ui: navigate to GPS status failed: {:?}", e);
+                    3 => { // ContactList → MessageView (contact conversation)
+                        let hash = self.pending_nav_hash.get();
+                        if let Err(e) = self.navigate_to_message_view(hash, false) {
+                            log::error!("ui: navigate to message view (contact) failed: {:?}", e);
+                        }
                     }
-                }
-                10 => { // GpsStatus back → AdminMenu
-                    if let Err(e) = self.navigate_to_admin_menu() {
-                        log::error!("ui: navigate to admin menu (from GPS status) failed: {:?}", e);
+                    4 => { // ContactList → MessageView (channel conversation)
+                        let hash = self.pending_nav_hash.get();
+                        if let Err(e) = self.navigate_to_message_view(hash, true) {
+                            log::error!("ui: navigate to message view (channel) failed: {:?}", e);
+                        }
                     }
+                    5 => { // MessageView → Compose
+                        if let Err(e) = self.navigate_to_compose() {
+                            log::error!("ui: navigate to compose failed: {:?}", e);
+                        }
+                    }
+                    6 => { // Compose Send → send message now, defer re-opening the thread
+                        let sent = self.pending_compose_text.borrow_mut().take();
+                        if let (Some(text), Some((hash, is_channel))) = (sent, self.active_convo) {
+                            self.on_send_message(hash, is_channel, text);
+                        }
+                        // BUG FIX: the MessageView navigate used to fire in
+                        // this same tick, right here — tearing down the Compose
+                        // screen (and its `RocketOnSend` one-shot) before the
+                        // 400ms arc-up+fade ever rendered a frame. The send
+                        // above is unchanged (still synchronous, same tick — no
+                        // delivery latency added); only the screen swap is
+                        // deferred, via `deferred_message_view_nav_at_ms`
+                        // (checked right after this whole nav dispatch block).
+                        self.deferred_message_view_nav_at_ms =
+                            Some(now_ms + Self::SEND_NAV_DEFER_MS);
+                    }
+                    7 => { // Compose back/cancel → re-open the thread without sending
+                        if let Some((hash, is_channel)) = self.active_convo {
+                            if let Err(e) = self.navigate_to_message_view(hash, is_channel) {
+                                log::error!("ui: navigate to message view after compose cancel failed: {:?}", e);
+                            }
+                        }
+                    }
+                    8 => { // PinEntry confirm (correct PIN) → AdminMenu
+                        self.notif.fire(NotifEvent::PinSuccess, now_ms, self.screen_asleep);
+                        if let Err(e) = self.navigate_to_admin_menu() {
+                            log::error!("ui: navigate to admin menu failed: {:?}", e);
+                        }
+                    }
+                    9 => { // AdminMenu "📍 GPS status" row → GpsStatus
+                        if let Err(e) = self.navigate_to_gps_status() {
+                            log::error!("ui: navigate to GPS status failed: {:?}", e);
+                        }
+                    }
+                    10 => { // GpsStatus back → AdminMenu
+                        if let Err(e) = self.navigate_to_admin_menu() {
+                            log::error!("ui: navigate to admin menu (from GPS status) failed: {:?}", e);
+                        }
+                    }
+                    11 => { // PinEntry confirm (wrong PIN) → stays on PinEntry
+                        self.notif.fire(NotifEvent::PinError, now_ms, self.screen_asleep);
+                    }
+                    _ => {}
                 }
-                11 => { // PinEntry confirm (wrong PIN) → stays on PinEntry
-                    self.notif.fire(NotifEvent::PinError, now_ms, self.screen_asleep);
-                }
-                _ => {}
+            } else {
+                log::debug!("ui: dropped pending navigation {nav} — the lock overlay owns the window");
             }
         }
 
         // ── Deferred post-send navigation (rocket-on-send visibility) ────────
         // See `deferred_message_view_nav_at_ms`'s field doc and nav code `6`
         // above.
-        if send_nav_deferral_elapsed(self.deferred_message_view_nav_at_ms, now_ms) {
+        // Same D3 invariant: a post-send nav is another non-input dispatch,
+        // so it may not construct a screen while the lock overlay owns the
+        // window.
+        if may_construct_screen(self.locked)
+            && send_nav_deferral_elapsed(self.deferred_message_view_nav_at_ms, now_ms)
+        {
             self.deferred_message_view_nav_at_ms = None;
             // Only follow through if the user is still looking at the
             // Compose screen the send happened on. If Back/cancel (nav
@@ -2207,9 +2551,24 @@ impl<'d> UiRuntime<'d> {
                 let correct = verify_lock_pin(&digits, &self.stored_lock_pin, self.stored_lock_pin_len);
                 let outcome = attempt_unlock(correct, &mut self.lock_attempt_state);
                 if outcome.unlocked {
+                    // Distinguish "PIN accepted" from "unlock completed" in
+                    // the log: `unlock()` below can fail CLOSED and rebuild
+                    // the overlay, and a field report must never confuse a
+                    // correct-but-unrestored screen with a wrong PIN.
+                    log::info!(
+                        "ui: lock PIN accepted ({} digit(s)) — rebuilding the retained screen",
+                        digits.len(),
+                    );
                     self.notif.fire(NotifEvent::PinSuccess, now_ms, self.screen_asleep);
                     self.unlock(now_ms);
                 } else {
+                    log::warn!(
+                        "ui: lock PIN rejected ({} digit(s), consecutive_failures={}, \
+                         lockout_s={})",
+                        digits.len(),
+                        self.lock_attempt_state.consecutive_failures,
+                        outcome.lockout_s,
+                    );
                     self.notif.fire(NotifEvent::PinError, now_ms, self.screen_asleep);
                     self.lock_lockout_s = outcome.lockout_s;
                     self.lock_lockout_started_ms = now_ms;
@@ -2221,6 +2580,12 @@ impl<'d> UiRuntime<'d> {
                     self.lock_countdown_last_shown_s = None;
                     if let Some(ref screen) = self.lock_screen {
                         screen.trigger_reject();
+                        // The reject cue is a property change on the live
+                        // overlay; request the repaint explicitly so the red
+                        // pulse cannot be lost behind a stale needs-redraw
+                        // state (an unchanged panel would otherwise look like
+                        // a correct PIN that failed to restore).
+                        self.window.request_redraw();
                         if outcome.lockout_s > 0 {
                             self.lock_countdown_last_shown_s = Some(outcome.lockout_s);
                             screen.set_backing_off(&format!("Try again in {}s", outcome.lockout_s));
@@ -2294,10 +2659,31 @@ impl<'d> UiRuntime<'d> {
         // pending-tone slot, so a sequence set by `handle_event`'s
         // `self.notif.fire(...)` calls above is played exactly once per
         // `step()` even if `step()` is re-entered before the next radio event.
-        if let Some(sequence) = self.notif.take_tones() {
-            if let Some(ref mut buzzer) = self.buzzer {
+        // `diagnostics` (Heltec only): one short in-band transducer self-test
+        // burst, armed at construction and fired here — from the first
+        // `step()`, not from `UiRuntime::new()` — because `Player` deadlines
+        // are absolute on the UI clock: a burst started during `new()` would
+        // sit energised through the boot splash's ~1 s dedicated ripple loop
+        // before any `poll()` could end it. `core::mem::take` makes it
+        // exactly once per boot (never repeated), and starting it before the
+        // notification slot means a real tone arriving in the same tick still
+        // wins outright, exactly as any second notification would.
+        #[cfg(all(feature = "board-heltec-v4", feature = "diagnostics"))]
+        if core::mem::take(&mut self.boot_tone_pending) {
+            if let Some(Buzzer::Piezo(ref mut piezo)) = self.buzzer {
+                piezo.play_diagnostic_burst();
+            }
+        }
+
+        if let Some(ref mut buzzer) = self.buzzer {
+            if let Some(sequence) = self.notif.take_tones() {
                 buzzer.play(sequence);
             }
+            // Advance a sink whose playback is driven from this tick (the
+            // Heltec piezo). A no-op for the T-Deck's blocking I2S sink, and
+            // a no-op when nothing is playing. This is what ends every tone:
+            // see `firmware_core::ui::buzzer::Player`'s "always ends" contract.
+            buzzer.poll(now_ms);
         }
 
         // ── Poll touch ────────────────────────────────────────────────────────
@@ -2405,6 +2791,34 @@ impl<'d> UiRuntime<'d> {
             }
         }
 
+        // ── Drain one on-screen-keyboard payload (Heltec only) ────────────────
+        // The Heltec's `ComposeScreenUi` callbacks are `'static` closures fired
+        // from inside the `dispatch_touch` above, so they cannot call back into
+        // `&mut self`; they queue the payload here instead (same boundary
+        // pattern as `pending_nav`/`pending_compose_text`). Drained in the same
+        // `step()` as the tap, before the render at the end, so the character,
+        // the key's pressed state and the caret move land in one frame. One
+        // payload per step is enough: a tap produces one, and the render sweep
+        // repaints the touched key cell plus the draft line, not the frame.
+        //
+        // Gated on `!self.locked` for the same reason the physical-keyboard
+        // block below is (see that gate's comment): the lock overlay is the
+        // window's current component, but a queued payload would still be
+        // applied to a retained, hidden Compose underneath it.
+        #[cfg(feature = "board-heltec-v4")]
+        {
+            if !self.locked {
+                let queued = self.pending_osk_key.borrow_mut().take();
+                if let Some(payload) = queued {
+                    self.handle_osk_key(&payload);
+                }
+            } else {
+                // Drop it: a queued key must never survive the lock and land
+                // in the draft on unlock.
+                let _ = self.pending_osk_key.borrow_mut().take();
+            }
+        }
+
         // ── Poll physical keyboard ────────────────────────────────────────────
         // The T-Deck keyboard co-processor shares the I2C bus with the GT911
         // (software-serialised by this single task).  Each fresh key byte is
@@ -2434,6 +2848,11 @@ impl<'d> UiRuntime<'d> {
         // against a screen context that is about to change out from under it;
         // it is deferred to the next `step()`, exactly as the old single-byte
         // drain always did for every byte after the first.
+        //
+        // Driver gating: the whole block is T-Deck-only. `ui::keyboard` (and so
+        // `KeyboardDriver`/`key_text`) does not exist in the Heltec build, and
+        // that board has no keyboard co-processor to poll.
+        #[cfg(not(feature = "board-heltec-v4"))]
         {
             let mut key_bytes_drained: u8 = 0;
             loop {
@@ -2589,6 +3008,10 @@ impl<'d> UiRuntime<'d> {
         // block's discipline exactly — `poll()` reports one physical actuation
         // per call with no press/release split to drain, so (like the
         // keyboard) there is no gesture tail to suppress beyond this one event.
+        //
+        // Driver gating: T-Deck-only, like the keyboard block above — `ui::trackball` does
+        // not exist in the Heltec build.
+        #[cfg(not(feature = "board-heltec-v4"))]
         if let Some(ref mut tb) = self.trackball {
             if let Some(ev) = tb.poll(now_ms) {
                 if self.screen_asleep {
@@ -2635,7 +3058,7 @@ impl<'d> UiRuntime<'d> {
         // the same `last_activity_ms` clock the sleep check already used.
         // This block only OWNS `self.dim_applied`'s value; the actual LEDC
         // write happens in `sync_backlight_brightness` below (single-arbiter
-        // discipline, same split `sync_keyboard_backlight` already uses) so
+        // discipline, same split `sync_blink_backlights` already uses) so
         // the dim step and a live admin-menu brightness edit can never race
         // within one `step()` call.
         if !self.screen_asleep {
@@ -2665,13 +3088,15 @@ impl<'d> UiRuntime<'d> {
             }
         }
 
-        // ── Keyboard-backlight arbiter ────────────────────────────────────────
+        // ── Backlight-blink arbiter ───────────────────────────────────────────
         // Runs after both the wake path (touch/keyboard poll, above) and the
         // sleep path (inactivity check, just above) have settled
         // `screen_asleep` for this iteration, and after `handle_event` (top of
         // `step()`) has had a chance to start the blink loop for a
-        // just-arrived message. See `sync_keyboard_backlight`'s doc.
-        self.sync_keyboard_backlight(now_ms);
+        // just-arrived message. Drives the keyboard co-processor's backlight
+        // on the T-Deck and the panel's digital backlight on the Heltec — see
+        // `sync_blink_backlights`'s doc.
+        self.sync_blink_backlights(now_ms);
 
         // ── Backlight-brightness arbiter (meshcadet-power-optimization
         // Phase 4) ───────────────────────────────────────────────────────
@@ -2682,20 +3107,16 @@ impl<'d> UiRuntime<'d> {
         // ── Lock-overlay reassertion (defense in depth, D3) ─────────────────
         // Every screen shares ONE Slint window (`platform.rs`'s module doc:
         // "the window's currently-set component" is singular) — a screen's
-        // own `::new()` unconditionally calls `.show()`, which silently
-        // becomes the window's new current component regardless of
-        // `self.locked`. `trip_lock`/`unlock` above are the two call sites
-        // that manage this deliberately, but `dismiss_splash` (fired from
-        // this same `step()`, independently of `pending_nav`, off its own
-        // timer gate) can race a `trip_lock` that already ran earlier THIS
-        // tick's `handle_event` (boot-locked) — `navigate_to_contact_list`'s
-        // internal `.show()` would otherwise steal the window right out from
-        // under the lock overlay before this tick's render. Reasserting here,
-        // unconditionally, every tick while `locked`, closes that race
-        // regardless of navigation-ordering assumptions elsewhere: nothing
-        // renders between here and this file's own render call below, so any
-        // component swap earlier in this exact tick is corrected before a
-        // single frame of it is ever flushed to the display.
+        // own `::new()` unconditionally calls `set_component()`, which
+        // silently becomes the window's new current component regardless of
+        // `self.locked`. The non-input dispatches at the top of this method
+        // are gated on `may_construct_screen(self.locked)`, so nothing is
+        // supposed to steal the window while locked; this block is the
+        // defense-in-depth reassertion if that gate is ever bypassed, plus
+        // the F2 retry site for a failed overlay construction. Note that
+        // `show()` alone cannot REPAIR a steal (Slint only runs
+        // `set_component()` on a component's first show) — which is why the
+        // dispatch gates, not this block, are the actual invariant.
         //
         // F2 (deep-review pass 1): also the retry site for a `trip_lock`
         // whose `LockScreen::new()` failed — `locked` is `true` but
@@ -2705,6 +3126,12 @@ impl<'d> UiRuntime<'d> {
         // tick while locked is cheap in the common case and self-heals a
         // transient construction failure without a dedicated retry timer.
         if self.locked {
+            // Lock frame: keep the overlay's composed frame pinned for as long
+            // as the lock is up. `trip_lock` sets it; re-checking every tick
+            // guards against anything (including a future ungated dispatch)
+            // leaving the keypad laid out against a frame it was not composed
+            // for.
+            self.ensure_lock_frame();
             if self.lock_screen.is_none() {
                 self.construct_lock_screen();
             }
@@ -2772,10 +3199,10 @@ impl<'d> UiRuntime<'d> {
         // meshcadet-power-optimization Phase 5: `render_gate` skips this
         // WHOLE section — not merely the throttle above it — while
         // `screen_asleep`. The ST7789 is fully powered down (`SLPIN` +
-        // `DISPOFF`, `TDeckDisplay::sleep`) for that entire window, so a
+        // `DISPOFF`, `BoardDisplay::sleep`) for that entire window, so a
         // flush has nowhere observable to land; it would be pure wasted
         // SPI-bus/CPU time on a panel nobody can see. `wake_screen`'s
-        // forced full repaint (`window.request_redraw()`, gated by
+        // forced full repaint (`window.request_full_repaint()`, gated by
         // `wake_forces_full_repaint`) is what restores correctness the
         // instant the screen wakes back up — see that function's doc.
         if render_gate(self.screen_asleep) {
@@ -2847,11 +3274,38 @@ impl<'d> UiRuntime<'d> {
                 // boots locked" — no wipe, no grace window. Checked AFTER
                 // `set_runtime_settings` above (so `lock_flags` reflects the
                 // just-seeded NVS value) and unconditionally, regardless of
-                // which screen `dismiss_splash` will later land on — see
-                // `trip_lock`/`show_active_screen`'s docs for why a
-                // navigation racing this trip (e.g. the splash dismissing
-                // afterward) can never leak a frame of it.
-                if boots_locked(self.runtime_settings.borrow().lock_flags & LOCK_SCREEN_ENABLE != 0) {
+                // which screen `dismiss_splash` will later land on — the
+                // splash/pending-nav dispatches above are gated on
+                // `may_construct_screen(self.locked)`, so a navigation racing
+                // this trip (e.g. the boot splash dismissing afterward) is
+                // dropped instead of constructing a component over the
+                // overlay (see `trip_lock`/`show_active_screen`'s docs).
+                //
+                // Lockout fix: `boots_locked` now also requires a configured
+                // lock PIN. The exact field incident was `lock_flags` enable
+                // set with `lock_pin_len == 0`, which booted to a lock screen
+                // nothing could satisfy (the lock screen accepts only the
+                // lock PIN; the admin PIN deliberately does not unlock it).
+                // Such a device now comes up UNLOCKED, and the warning below
+                // names the inconsistency so the owner can fix it (set a
+                // lock PIN, or `lock-config --disable`) instead of being
+                // trapped. Reachable only from a build predating this fence:
+                // `apply_menu_action` and `admin_server` both refuse to set
+                // the enable bit without a PIN now.
+                let (lock_enabled, lock_pin_len) = {
+                    let s = self.runtime_settings.borrow();
+                    (s.lock_flags & LOCK_SCREEN_ENABLE != 0, self.stored_lock_pin_len)
+                };
+                if lock_enabled_without_pin(lock_enabled, lock_pin_len) {
+                    log::warn!(
+                        "ui: screen lock is ENABLED but no lock PIN is stored \
+                         (lock_pin_len=0) — booting UNLOCKED. The lock screen cannot be \
+                         satisfied without a lock PIN (the admin PIN does not unlock it). \
+                         Fix: set a lock PIN (`set-lock-pin`) or clear the flag \
+                         (`lock-config --disable`)."
+                    );
+                }
+                if boots_locked(lock_enabled, lock_pin_len) {
                     self.trip_lock();
                 }
             }
@@ -2876,12 +3330,29 @@ impl<'d> UiRuntime<'d> {
             // `mc_rts` writer regardless of which of the three configuration
             // surfaces originated the change.
             UiEvent::LockConfigChanged { lock_flags, lock_timeout_s } => {
+                let lock_pin_len = self.stored_lock_pin_len;
                 let mut s = self.runtime_settings.borrow_mut();
-                pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockFlags(lock_flags), &mut s);
+                let flags_outcome = pin_menu::apply_menu_action(
+                    &pin_menu::MenuAction::SetLockFlags(lock_flags),
+                    &mut s,
+                    lock_pin_len,
+                );
                 pin_menu::apply_menu_action(
                     &pin_menu::MenuAction::SetLockTimeout(lock_timeout_s),
                     &mut s,
+                    lock_pin_len,
                 );
+                if flags_outcome == pin_menu::MenuActionOutcome::RefusedLockNeedsPin {
+                    // Defense in depth: `admin_server`'s SET_LOCK_CONFIG arm
+                    // already rejects an enable write with no PIN (with an
+                    // RSP_ERROR the CLI prints), so this can only fire from a
+                    // race (the PIN was cleared between the server's check and
+                    // this event) — say so rather than persisting a lockout.
+                    log::warn!(
+                        "ui: host/provisioner enable request refused — no lock PIN is \
+                         configured (lock_pin_len=0); set-lock-pin first"
+                    );
+                }
                 log::info!(
                     "ui: lock config changed via host/provisioner — lock_flags=0x{:02x} lock_timeout_s={}",
                     s.lock_flags, s.lock_timeout_s,
@@ -3223,6 +3694,7 @@ impl<'d> UiRuntime<'d> {
     /// is a tuning knob for a follow-on, not a v1
     /// requirement); a fixed step is the simplest thing that satisfies "roll
     /// scrolls history".
+    #[cfg(not(feature = "board-heltec-v4"))]
     const TRACKBALL_SCROLL_STEP_PX: i32 = 40;
 
     /// Route one polled [`trackball::TrackballEvent`] to whichever screen is
@@ -3230,6 +3702,7 @@ impl<'d> UiRuntime<'d> {
     /// Unprovisioned, PinEntry, Compose — the latter two are explicitly
     /// deferred: digit/cursor entry stays keyboard/touch-only) fall through to
     /// the wildcard no-op.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_event(&mut self, ev: trackball::TrackballEvent) {
         match self.active_screen {
             ActiveScreen::ContactList(_) => self.handle_trackball_contact_list(ev),
@@ -3249,6 +3722,7 @@ impl<'d> UiRuntime<'d> {
     /// thread via the same `contact_selected`/`channel_selected` callback a
     /// tap uses. Left is a no-op — ContactList is the navigation root, there is
     /// nothing to back out of. Right is reserved.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_contact_list(&mut self, ev: trackball::TrackballEvent) {
         use trackball::TrackballEvent::*;
         let ActiveScreen::ContactList(ref screen) = self.active_screen else { return };
@@ -3287,6 +3761,7 @@ impl<'d> UiRuntime<'d> {
     /// MessageView: Up/Down scrolls the thread by [`Self::TRACKBALL_SCROLL_STEP_PX`];
     /// Click opens Compose (same destination as the "✏ Write" button); Left
     /// goes back to ContactList. Right is reserved.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_message_view(&mut self, ev: trackball::TrackballEvent) {
         use trackball::TrackballEvent::*;
         let ActiveScreen::MessageView(ref screen) = self.active_screen else { return };
@@ -3308,6 +3783,7 @@ impl<'d> UiRuntime<'d> {
     /// bidirectional stepper, so this picks the more common direction and
     /// leaves fine adjustment to touch), and the GPS-status row navigates.
     /// Left goes back to ContactList.
+    #[cfg(not(feature = "board-heltec-v4"))]
     fn handle_trackball_admin_menu(&mut self, ev: trackball::TrackballEvent) {
         use trackball::TrackballEvent::*;
         // 0=visual toggle, 1=audible toggle, 2=screen-sleep stepper,
@@ -3572,6 +4048,7 @@ impl<'d> UiRuntime<'d> {
         );
 
         self.active_screen = ActiveScreen::PinEntry(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the PIN pad.
         self.window.request_redraw();
 
@@ -3622,6 +4099,16 @@ impl<'d> UiRuntime<'d> {
             screen.set_lock_timeout(settings.lock_timeout_s as i32);
             screen.set_backlight_brightness(settings.backlight_brightness as i32);
         }
+        // Lockout fix, layer 2's UI signal: with no lock PIN stored the lock
+        // row is labelled "set PIN" and the toggle REFUSES to enable (see
+        // the `on_toggle_lock_enabled` callback below), so the row can never
+        // create the unsatisfiable boot-locked state. The `'static`
+        // callbacks capture this same `lock_pin_len` copy, so the label and
+        // the refusal always agree; a host PIN write while this menu is open
+        // (`UiEvent::LockPinChanged`) only makes the menu conservatively
+        // stale until it is reopened — never lockout-prone.
+        let lock_pin_len = self.stored_lock_pin_len;
+        screen.set_lock_pin_set(lock_pin_len > 0);
         // Seed the battery row from the cached snapshot (refreshed every
         // dispatcher-loop iteration by `set_battery_status`) so the freshly
         // opened menu shows the current reading immediately, not "—".
@@ -3640,7 +4127,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_toggle_notif_visual(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetNotifVisual(new_val), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetNotifVisual(new_val),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: notif_visual -> {}", new_val);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -3650,7 +4141,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_toggle_notif_audible(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetNotifAudible(new_val), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetNotifAudible(new_val),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: notif_audible -> {}", new_val);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -3666,6 +4161,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetScreenSleepTimeout(new_val.max(0) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: screen_sleep_timeout_s -> {}", s.screen_sleep_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
@@ -3677,6 +4173,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetScreenSleepTimeout(new_val.min(120) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: screen_sleep_timeout_s -> {}", s.screen_sleep_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
@@ -3687,13 +4184,37 @@ impl<'d> UiRuntime<'d> {
         // set/clear of `lock_flags` bit 0 — see that action's own doc for
         // why this is NOT the same action `UiEvent::LockConfigChanged`'s
         // host/provisioner path uses).
+        //
+        // Lockout fix, layer 2: the callback returns whether the apply was
+        // ACCEPTED. `apply_menu_action` refuses `SetLockEnabled(true)` when
+        // no lock PIN is configured (the exact field lockout: the lock
+        // screen accepts only that PIN), and the screen wrapper then snaps
+        // its displayed switch back so the row never shows an enable the
+        // device did not accept. Nothing is persisted on refusal (no state
+        // changed), and the refusal is logged with the fix's name.
         let settings = self.runtime_settings.clone();
         let cmd_tx = self.cmd_tx.clone();
         screen.on_toggle_lock_enabled(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockEnabled(new_val), &mut s);
-            log::info!("pin_menu: lock_enabled -> {}", new_val);
-            persist_runtime_settings(&cmd_tx, &s);
+            match pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetLockEnabled(new_val),
+                &mut s,
+                lock_pin_len,
+            ) {
+                pin_menu::MenuActionOutcome::Applied => {
+                    log::info!("pin_menu: lock_enabled -> {}", new_val);
+                    persist_runtime_settings(&cmd_tx, &s);
+                    true
+                }
+                pin_menu::MenuActionOutcome::RefusedLockNeedsPin => {
+                    log::warn!(
+                        "pin_menu: REFUSED to enable the screen lock — no lock PIN is \
+                         configured (lock_pin_len=0); set one over USB with \
+                         `set-lock-pin` first"
+                    );
+                    false
+                }
+            }
         });
 
         // Lock-timeout stepper: same apply/persist pattern as the
@@ -3705,7 +4226,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_decrement_lock_timeout(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: lock_timeout_s -> {}", s.lock_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -3713,7 +4238,11 @@ impl<'d> UiRuntime<'d> {
         let cmd_tx = self.cmd_tx.clone();
         screen.on_increment_lock_timeout(move |new_val| {
             let mut s = settings.borrow_mut();
-            pin_menu::apply_menu_action(&pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16), &mut s);
+            pin_menu::apply_menu_action(
+                &pin_menu::MenuAction::SetLockTimeout(new_val.max(0) as u16),
+                &mut s,
+                lock_pin_len,
+            );
             log::info!("pin_menu: lock_timeout_s -> {}", s.lock_timeout_s);
             persist_runtime_settings(&cmd_tx, &s);
         });
@@ -3734,6 +4263,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetBacklightBrightness(new_val.max(0) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: backlight_brightness -> {}", s.backlight_brightness);
             persist_runtime_settings(&cmd_tx, &s);
@@ -3745,6 +4275,7 @@ impl<'d> UiRuntime<'d> {
             pin_menu::apply_menu_action(
                 &pin_menu::MenuAction::SetBacklightBrightness(new_val.min(100) as u8),
                 &mut s,
+                lock_pin_len,
             );
             log::info!("pin_menu: backlight_brightness -> {}", s.backlight_brightness);
             persist_runtime_settings(&cmd_tx, &s);
@@ -3759,6 +4290,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::AdminMenu(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the menu.
         self.window.request_redraw();
 
@@ -3814,6 +4346,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::GpsStatus(screen);
+        self.apply_active_screen_orientation()?;
         self.window.request_redraw();
         Ok(())
     }
@@ -3846,6 +4379,9 @@ impl<'d> UiRuntime<'d> {
                 Ok(screen) => {
                     screen.set_pubkey_hex(&self.initial_pubkey_hex);
                     self.active_screen = ActiveScreen::Unprovisioned(screen);
+                    if let Err(e) = self.apply_active_screen_orientation() {
+                        log::error!("ui: unprovisioned orientation failed: {:?}", e);
+                    }
                     self.window.request_redraw();
                     log::info!("ui: boot splash dismissed -> Unprovisioned");
                 }
@@ -3896,6 +4432,14 @@ impl<'d> UiRuntime<'d> {
         self.hide_active_screen();
 
         let screen = screens::ContactListScreen::new()?;
+        // The board policy decides which of the screen's two compositions
+        // (T-Deck landscape / Heltec portrait) this instance uses. The
+        // `portrait` property defaults to `false`, so this call is a no-op for
+        // the verified landscape markup.
+        screen.set_portrait(
+            ORIENTATION_POLICY.orientation_for(OrientationScreen::ContactList)
+                == Orientation::Portrait,
+        );
         // Seed the header's SignalMeter from the cached reading (ADR-0010) —
         // otherwise a freshly-built screen would show the widget's declared
         // `0` default until the next dispatcher-loop `set_signal_level` push.
@@ -3908,6 +4452,7 @@ impl<'d> UiRuntime<'d> {
         Self::wire_contact_list_callbacks(&screen, &self.pending_nav, &self.pending_nav_hash);
 
         self.active_screen = ActiveScreen::ContactList(screen);
+        self.apply_active_screen_orientation()?;
         // Re-populate contacts and channels from cached runtime state — same
         // recompute `wake_screen` triggers on the sleep→wake boundary (see
         // `refresh_contact_list_lists`'s doc); sharing the one call site
@@ -3945,7 +4490,7 @@ impl<'d> UiRuntime<'d> {
     /// on the sleep→wake transition itself: `wake_screen` only flipped
     /// `screen_asleep` and stopped the blink loop — it never re-synced the
     /// two Slint models with `self`'s state. On a backlight-only sleep (see
-    /// `TDeckDisplay::set_backlight`'s doc) that gap is normally invisible,
+    /// `BoardDisplay::set_backlight`'s doc) that gap is normally invisible,
     /// since the live-update paths above already keep the on-screen model
     /// current while the panel is dark. Calling this once, unconditionally,
     /// from `wake_screen` removes any dependency on that being true — the
@@ -4030,15 +4575,185 @@ impl<'d> UiRuntime<'d> {
         }
     }
 
-    /// Re-attach `active_screen`'s ALREADY-CONSTRUCTED component as the
-    /// window's current one, without rebuilding it (screen-lock plan D3:
-    /// unlocking re-shows the RETAINED screen — an in-flight Compose draft
-    /// survives because this never calls any screen's own `::new()`).
-    /// Called by [`Self::unlock`], and defensively every `step()` tick while
-    /// `locked` (see the reassertion comment at that call site) to reclaim
-    /// the window's single shared current-component slot from any
-    /// navigation that raced the lock (e.g. the boot-splash dismissal gate
-    /// firing after `trip_lock` already ran for a boot-locked device).
+    /// Apply the orientation policy to whichever screen is currently active.
+    ///
+    /// Navigation calls this immediately after assigning the incoming
+    /// `active_screen`; `apply_orientation` early-returns when the frame is
+    /// already current, so same-orientation navigation — and every navigation
+    /// on the fixed-frame T-Deck — does no display work.
+    fn apply_active_screen_orientation(&mut self) -> anyhow::Result<()> {
+        let target = ORIENTATION_POLICY.orientation_for(self.active_screen.orientation_screen());
+        self.apply_orientation(target)
+    }
+
+    /// The logical frame currently in use — [`Self::active_orientation`]
+    /// applied to the panel's native geometry.
+    ///
+    /// This is the frame the flush path validates against and the Slint window
+    /// is laid out at, i.e. what is actually on the panel — not the panel
+    /// profile's boot frame. The two differ on the Heltec, which boots portrait
+    /// (240x320) while its profile still says `Deg90` (320x240); a boot log
+    /// that printed the profile constants therefore described a frame the
+    /// device never showed.
+    pub fn active_frame(&self) -> (u32, u32) {
+        let (width, height) = self
+            .active_orientation
+            .logical_size((display::PANEL.native_width, display::PANEL.native_height));
+        (width as u32, height as u32)
+    }
+
+    /// Reconcile the display, Slint window and touch transform with `o`.
+    ///
+    /// This is the one runtime-rotation entry point (ADR-0018 D1/D5): called
+    /// at a navigation boundary after the incoming screen has been made
+    /// active, before the full cold repaint. It early-returns when the frame
+    /// is already current, so ordinary same-orientation navigation — and
+    /// every navigation on the T-Deck — does no display work at all.
+    ///
+    /// Ordering mirrors the ADR: the outgoing screen is already hidden, MADCTL
+    /// is written for the incoming frame, the Slint window is resized to that
+    /// frame's logical size, touch follows the same orientation, and the active
+    /// screen's data models are re-pushed so a resize cannot leave a stale
+    /// list/header while the render is requested.
+    ///
+    /// `ORIENTATION_POLICY` is the only source of the rotation mapping. On a
+    /// fixed-frame board it returns `None`; a request to change frame there is
+    /// a policy violation. The branch below logs an error and refuses to
+    /// rotate the one hardware-verified screen set. The `debug_assert!` in it
+    /// states the contract for a reader but is **not** the guard: no firmware
+    /// profile evaluates it (`firmware/Cargo.toml` disables
+    /// `debug-assertions` in `[profile.dev]`, and release does not enable
+    /// them), so the log-and-return is the enforcement.
+    pub(crate) fn apply_orientation(&mut self, o: Orientation) -> anyhow::Result<()> {
+        if self.active_orientation == o {
+            return Ok(());
+        }
+        let Some(rotation) = ORIENTATION_POLICY.rotation_for(o) else {
+            // Documentation, not the guard: no firmware profile evaluates
+            // `debug_assert!` (see this method's doc). The log-and-return
+            // below is what refuses the rotation.
+            debug_assert!(
+                false,
+                "board {:?} is fixed at {:?} but apply_orientation requested {:?}",
+                ORIENTATION_POLICY.board(),
+                self.active_orientation,
+                o,
+            );
+            log::error!(
+                "ui: refusing orientation change on fixed-frame board {:?} ({:?} -> {:?})",
+                ORIENTATION_POLICY.board(),
+                self.active_orientation,
+                o,
+            );
+            return Ok(());
+        };
+
+        // 1. MADCTL for the incoming frame.
+        self.display.set_rotation(rotation)?;
+        // 2. Slint window logical size. `set_size` dispatches `Resized`, so the
+        //    root WindowItem re-lays out against the new frame before the next
+        //    paint.
+        let (width, height) = o.logical_size((display::PANEL.native_width, display::PANEL.native_height));
+        self.window.set_logical_size(width as u32, height as u32);
+        // 3. Touch follows the active frame at the same single stage.
+        self.touch.set_ui_orientation(o);
+        self.active_orientation = o;
+        // 4. Re-push the active screen's models through the same Rust-side
+        //    seeders navigation already uses. Resizing is not a reason for a
+        //    list model to be rebuilt from a different source.
+        self.reseed_active_screen_models();
+        self.window.request_redraw();
+        log::info!(
+            "ui: orientation -> {:?} ({}x{}, {:?})",
+            o,
+            width,
+            height,
+            rotation
+        );
+        Ok(())
+    }
+
+    /// Re-push the active screen's model properties from the runtime's cached
+    /// state. Called by [`Self::apply_orientation`] after a frame change; every
+    /// arm reuses the same setters that screen's `navigate_to_*` already calls.
+    fn reseed_active_screen_models(&self) {
+        match &self.active_screen {
+            ActiveScreen::Splash(_)
+            | ActiveScreen::Unprovisioned(_)
+            | ActiveScreen::PinEntry(_) => {}
+            ActiveScreen::ContactList(screen) => {
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+                self.refresh_contact_list_lists();
+            }
+            ActiveScreen::MessageView(screen) => {
+                if let Some((hash, is_channel)) = self.active_convo {
+                    screen.set_contact_name(&self.convo_title(hash, is_channel));
+                    let known = self.known_names();
+                    let items = self
+                        .messages
+                        .get(&hash)
+                        .map(|records| {
+                            build_message_items(records, is_channel, &self.self_name, &known)
+                        })
+                        .unwrap_or_default();
+                    screen.set_messages(&items);
+                }
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+            }
+            ActiveScreen::Compose(screen) => {
+                if let Some((hash, is_channel)) = self.active_convo {
+                    screen.set_to_name(&self.convo_title(hash, is_channel));
+                    let read_only = self
+                        .room_permissions
+                        .get(&hash)
+                        .map(|&can_post| !can_post)
+                        .unwrap_or(false);
+                    screen.set_read_only(read_only);
+                }
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+            }
+            ActiveScreen::GpsStatus(screen) => {
+                screen.set_status(&self.gps_status);
+                let (source, unix_secs, age_secs) = self.room_clock;
+                screen.set_clock_source(source, unix_secs, age_secs);
+                screen.set_signal_level(level_to_bars(self.signal_level));
+                screen.set_battery_level(level_to_indicator_level(self.battery_level));
+            }
+            ActiveScreen::AdminMenu(screen) => {
+                {
+                    let settings = self.runtime_settings.borrow();
+                    screen.set_notif_visual(settings.notif_visual);
+                    screen.set_notif_audible(settings.notif_audible);
+                    screen.set_screen_sleep_timeout(settings.screen_sleep_timeout_s as i32);
+                    screen.set_lock_enabled(settings.lock_flags & LOCK_SCREEN_ENABLE != 0);
+                    screen.set_lock_timeout(settings.lock_timeout_s as i32);
+                    screen.set_backlight_brightness(settings.backlight_brightness as i32);
+                }
+                // Keep the lock row's "set PIN" hint in step with the live
+                // lock-PIN state (e.g. a host `set-lock-pin`/`reset-lock-pin`
+                // arriving while this menu is open refreshes it here).
+                screen.set_lock_pin_set(self.stored_lock_pin_len > 0);
+                screen.set_battery_display(&screens::admin_menu::format_battery_display(
+                    self.battery_status,
+                ));
+            }
+        }
+    }
+
+    /// Show `active_screen`'s component as the window's current one.
+    ///
+    /// This is only a *show* (Slint's `Window::show()`), not an attach:
+    /// Slint's generated `ComponentHandle::show()` never calls
+    /// `WindowInner::set_component()` after the component's own first call,
+    /// so a retained component whose window slot was given to another
+    /// component can NEVER be re-attached by calling this. The caller must
+    /// therefore have rebuilt `active_screen` (a fresh `::new()` runs
+    /// `set_component()` itself) before calling this — see
+    /// [`Self::rebuild_active_screen`] and [`Self::unlock`]. Every
+    /// navigation does exactly that by constructing a fresh component.
     fn show_active_screen(&self) {
         match &self.active_screen {
             ActiveScreen::Splash(s) => s.show(),
@@ -4052,11 +4767,146 @@ impl<'d> UiRuntime<'d> {
         }
     }
 
+    /// Rebuild the retained `active_screen` as a FRESH component of the
+    /// same variant, preserving the small amount of per-instance state that
+    /// is runtime-owned rather than screen-owned (today: the Compose draft
+    /// and its destination conversation).
+    ///
+    /// # Why rebuilding is mandatory on unlock
+    ///
+    /// `trip_lock`/`unlock` retain `active_screen` instead of replacing it
+    /// (plan D3). But the shared `MinimalSoftwareWindow` has exactly one
+    /// current-component slot, and Slint's generated `ComponentHandle::show()`
+    /// only associates a component with the window on that component's OWN
+    /// first call — later `show()` calls (what this file used to do from
+    /// `unlock`) do not re-attach a retained component. Hardware-confirmed
+    /// on the lock screen: a correct PIN cleared `locked` but the overlay
+    /// stayed on screen because the retained ContactList was never
+    /// re-attached. Constructing a fresh component is the only operation
+    /// that runs `set_component()` again, so unlock must rebuild.
+    ///
+    /// `navigate_to_*` is reused rather than duplicating each screen's
+    /// construction/wiring: it is the same path a normal navigation takes
+    /// (fresh component, callbacks re-wired, models re-seeded). The Compose
+    /// draft is threaded through `pending_compose_seed` so an in-flight
+    /// draft is not lost. `show_active_screen` is called afterwards for the
+    /// two manually built variants (Splash/Unprovisioned) and is a harmless
+    /// re-show for the rest.
+    fn rebuild_active_screen(&mut self) -> anyhow::Result<()> {
+        // Take an owned plan first: the match below cannot hold an
+        // immutable borrow of `self.active_screen` while calling the
+        // `&mut self` navigation methods.
+        enum Rebuild {
+            Splash,
+            Unprovisioned,
+            ContactList,
+            PinEntry,
+            AdminMenu,
+            MessageView { hash: u8, is_channel: bool },
+            Compose { hash: u8, is_channel: bool, draft: String },
+            GpsStatus,
+        }
+
+        let plan = match &self.active_screen {
+            ActiveScreen::Splash(_) => Rebuild::Splash,
+            ActiveScreen::Unprovisioned(_) => Rebuild::Unprovisioned,
+            ActiveScreen::ContactList(_) => Rebuild::ContactList,
+            ActiveScreen::PinEntry(_) => Rebuild::PinEntry,
+            ActiveScreen::AdminMenu(_) => Rebuild::AdminMenu,
+            ActiveScreen::MessageView(_) => {
+                let (hash, is_channel) = self.active_convo.ok_or_else(|| {
+                    anyhow::anyhow!("MessageView retained with no active conversation")
+                })?;
+                Rebuild::MessageView { hash, is_channel }
+            }
+            ActiveScreen::Compose(screen) => {
+                let (hash, is_channel) = self.active_convo.ok_or_else(|| {
+                    anyhow::anyhow!("Compose retained with no active conversation")
+                })?;
+                Rebuild::Compose {
+                    hash,
+                    is_channel,
+                    draft: screen.get_draft(),
+                }
+            }
+            ActiveScreen::GpsStatus(_) => Rebuild::GpsStatus,
+        };
+
+        match plan {
+            Rebuild::Splash => {
+                let screen = screens::SplashScreen::new()?;
+                screen.set_version(env!("MESHCADET_BUILD_VERSION"));
+                self.active_screen = ActiveScreen::Splash(screen);
+            }
+            Rebuild::Unprovisioned => {
+                let screen = screens::UnprovisionedScreen::new()?;
+                screen.set_pubkey_hex(&self.initial_pubkey_hex);
+                self.active_screen = ActiveScreen::Unprovisioned(screen);
+            }
+            Rebuild::ContactList => self.navigate_to_contact_list()?,
+            Rebuild::PinEntry => self.navigate_to_pin_entry()?,
+            Rebuild::AdminMenu => self.navigate_to_admin_menu()?,
+            Rebuild::MessageView { hash, is_channel } => {
+                self.navigate_to_message_view(hash, is_channel)?
+            }
+            Rebuild::Compose {
+                hash,
+                is_channel,
+                draft,
+            } => {
+                // `navigate_to_compose` consumes this seed before reading
+                // `active_convo`, so set both halves of the retained state
+                // here. The draft is restored verbatim and the cursor is
+                // moved to its end by the existing seeded-draft path.
+                self.active_convo = Some((hash, is_channel));
+                self.pending_compose_seed = Some(draft);
+                self.navigate_to_compose()?;
+            }
+            Rebuild::GpsStatus => self.navigate_to_gps_status()?,
+        }
+
+        self.show_active_screen();
+        Ok(())
+    }
+
     /// Total waiting-message count across every conversation — the D5
     /// count-only badge value. Deliberately just a count: no sender, no
     /// preview (the badge must not be able to disclose more than this).
     fn total_unread(&self) -> i32 {
         self.unread.values().sum::<u32>() as i32
+    }
+
+    /// Present the lock overlay in the frame it was composed for.
+    ///
+    /// The lock is an OVERLAY over a retained `active_screen` (plan D3), not a
+    /// navigation target, so it must not inherit the underlying screen's frame:
+    /// on the Heltec every screen is portrait except Compose (ADR-0018 D6), and
+    /// a lock that tripped while Compose was up would otherwise leave the
+    /// keypad laid out against a 320x240 landscape frame — clipped, on the one
+    /// screen a user must type the unlock code into. Entering through
+    /// [`Self::apply_orientation`] (the one runtime-rotation entry point,
+    /// ADR-0018 D1/D5) is what makes the overlay's frame and the panel's frame
+    /// the same thing by construction.
+    ///
+    /// No-op when the panel is already in the lock's frame — every screen but
+    /// Compose on the Heltec, and every screen on the fixed-frame T-Deck, where
+    /// `firmware_core::ui::orientation`'s `LockFrameTransition` reports the one
+    /// landscape frame for both halves (pinned by
+    /// `tdeck_lock_presentation_never_rotates`, so no display work happens
+    /// there).
+    fn ensure_lock_frame(&mut self) {
+        let transition =
+            ORIENTATION_POLICY.lock_frame_transition(self.active_screen.orientation_screen());
+        if self.active_orientation == transition.lock {
+            return;
+        }
+        if let Err(e) = self.apply_orientation(transition.lock) {
+            log::error!(
+                "ui: could not present the lock screen in its {:?} frame: {:?}",
+                transition.lock,
+                e,
+            );
+        }
     }
 
     /// Trip the screen lock (plan D3/D4): hide whatever is currently shown
@@ -4065,6 +4915,11 @@ impl<'d> UiRuntime<'d> {
     /// No-op if already locked (mirrors `idle_lock_due`'s own "already
     /// locked" no-op arm — defensive, since this is called from more than
     /// one site: the idle-timeout check and the boot-locked BootSeed arm).
+    ///
+    /// Lock frame: the overlay is presented in ITS OWN frame, never the retained
+    /// screen's — see [`Self::ensure_lock_frame`]. This is the lock-entry half
+    /// of the transition `firmware_core::ui::orientation::LockFrameTransition`
+    /// describes; [`Self::unlock`] applies the other half.
     ///
     /// Does NOT reset `last_activity_ms` — an idle-triggered trip should not
     /// silently extend the very timeout it just fired (there is nothing to
@@ -4091,6 +4946,11 @@ impl<'d> UiRuntime<'d> {
         }
         self.hide_active_screen();
         self.locked = true;
+        // Lock frame: rotate to the lock's own composed frame BEFORE the overlay is
+        // constructed, so it is built against the frame it will be laid out
+        // in (this is a real MADCTL switch only when Compose was the screen up
+        // at lock time — see `ensure_lock_frame`).
+        self.ensure_lock_frame();
         self.construct_lock_screen();
         self.window.request_redraw();
     }
@@ -4136,23 +4996,75 @@ impl<'d> UiRuntime<'d> {
         });
     }
 
-    /// Unlock: hide the lock overlay, drop it, and re-show the RETAINED
-    /// `active_screen` — see [`Self::show_active_screen`]'s doc for why this
-    /// never rebuilds it. Resets the idle-activity clock so the freshly
-    /// unlocked screen does not immediately re-trip on the very next
+    /// Unlock: hide the lock overlay, REBUILD the retained `active_screen`,
+    /// restore its frame, and show it. Resets the idle-activity clock so the
+    /// freshly unlocked screen does not immediately re-trip on the very next
     /// `step()`. No-op if not locked.
+    ///
+    /// Ordering is load-bearing:
+    /// 1. hide the overlay FIRST — `ComponentHandle::hide()` hides the whole
+    ///    shared window, so doing it after the rebuild would hide the
+    ///    freshly shown screen;
+    /// 2. rebuild the retained screen (the only operation that re-attaches a
+    ///    component — see [`Self::rebuild_active_screen`]);
+    /// 3. apply `LockFrameTransition::restore` AFTER the rebuild, so the new
+    ///    component is laid out against its own frame before the next
+    ///    render, not the lock's;
+    /// 4. request the repaint.
+    ///
+    /// Fails CLOSED: if the rebuild cannot construct a screen, the device
+    /// stays locked and a fresh overlay is constructed (a fresh component is
+    /// the only way to make the overlay attached again after a partial
+    /// failure).
     fn unlock(&mut self, now_ms: u64) {
         if !self.locked {
             return;
         }
+
+        // 1. Drop the overlay. Do not keep `lock_screen` around: a failure
+        // below rebuilds a fresh one (a retained overlay cannot be
+        // re-attached either).
         if let Some(screen) = self.lock_screen.take() {
             screen.hide();
         }
+
+        // 2. Rebuild the retained screen while the PIN check has already
+        // passed. `locked` stays true until this succeeds so a failed
+        // rebuild leaves the device locked, not functionally unlocked.
+        if let Err(e) = self.rebuild_active_screen() {
+            log::error!(
+                "ui: unlock could not rebuild the retained screen — staying locked: {:?}",
+                e
+            );
+            self.lock_screen = None;
+            self.construct_lock_screen();
+            self.ensure_lock_frame();
+            self.window.request_redraw();
+            return;
+        }
+
         self.locked = false;
         self.lock_lockout_s = 0;
         self.lock_countdown_last_shown_s = None;
         self.lock_digits.borrow_mut().clear();
-        self.show_active_screen();
+
+        // 3. Lock frame: restore the RETAINED screen's own frame — the exact
+        // reverse of `ensure_lock_frame`'s lock-entry switch, from the same
+        // `LockFrameTransition` (`.restore`). This runs after the rebuild so
+        // the freshly constructed component is resized/laid out against its
+        // own frame. A no-op unless the lock tripped while a differently
+        // framed screen (Compose) was up, and always a no-op on the T-Deck.
+        let transition =
+            ORIENTATION_POLICY.lock_frame_transition(self.active_screen.orientation_screen());
+        if let Err(e) = self.apply_orientation(transition.restore) {
+            log::error!(
+                "ui: could not restore the unlocked screen's {:?} frame: {:?}",
+                transition.restore,
+                e,
+            );
+        }
+
+        // 4. Repaint the rebuilt screen.
         self.window.request_redraw();
         self.last_activity_ms = now_ms;
         log::info!("ui: screen unlocked");
@@ -4246,6 +5158,7 @@ impl<'d> UiRuntime<'d> {
         });
 
         self.active_screen = ActiveScreen::MessageView(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the conversation.
         self.window.request_redraw();
 
@@ -4266,6 +5179,70 @@ impl<'d> UiRuntime<'d> {
         } else {
             self.contact_names.get(&hash).cloned()
                 .unwrap_or_else(|| format!("{:#04x}", hash))
+        }
+    }
+
+    /// Route one on-screen-keyboard payload through the physical keyboard's
+    /// editing path (Heltec only — see `screens/compose_heltec.rs`).
+    ///
+    /// `firmware_core::ui::compose::osk_key_action` classifies the payload, and
+    /// each class then takes the same branch a physical T-Deck byte takes in
+    /// this file's keyboard block:
+    ///
+    /// * `Insert` — `window.dispatch_key(text)`: the same
+    ///   `KeyPressed`/`KeyReleased` pair `keyboard::key_text` feeds for a
+    ///   printable byte, so the focused `TextInput` places the text at the
+    ///   caret (replacing any selection) using its own semantics.
+    /// * `Backspace` — `window.dispatch_key("\u{8}")`: the `Key::Backspace`
+    ///   payload; Slint's `TextInput` deletes the selection when there is one
+    ///   and the previous character otherwise.
+    /// * `Return` — the intercepted-Return send convention: gate on
+    ///   `compose_return_should_send` (non-empty after trim), stash the draft
+    ///   for nav code `6` — exactly what the physical Return arm does.
+    ///
+    /// This is deliberately not a second insertion convention: the OSK has no
+    /// editing code of its own, and its payloads are the physical key events.
+    #[cfg(feature = "board-heltec-v4")]
+    fn handle_osk_key(&mut self, payload: &str) {
+        let ActiveScreen::Compose(ref screen) = self.active_screen else {
+            // Only the Compose screen's callbacks write the queue; reaching
+            // here means the screen was swapped between tap and drain, so the
+            // payload has nowhere legitimate to land.
+            return;
+        };
+
+        match osk_key_action(payload) {
+            OskKeyAction::Insert(text) => self.window.dispatch_key(text.into()),
+            OskKeyAction::Backspace => self.window.dispatch_key(payload.into()),
+            OskKeyAction::Return => {
+                // The GO key is the touch form of the physical Return key, so
+                // it goes through the SAME two gates that arm uses — the
+                // trim gate (`compose_return_should_send`, evaluated inside
+                // the latch) and the one-send-per-instance budget that stops
+                // a duplicate inside the ~450 ms deferred-navigation window.
+                //
+                // Both live here rather than in the screen's markup on
+                // purpose: the markup cannot see the trimmed draft, so a
+                // latch it flipped at tap time could not tell an accepted
+                // send from an empty tap — the GO-latch bug. `try_accept`
+                // latches only when this call actually sends, so an empty or
+                // whitespace-only GO is a total no-op (no send, no nav, no
+                // latch) and a later, real draft still sends.
+                let draft = screen.get_draft();
+                if self.osk_send_latch.try_accept(&draft) {
+                    log::info!(
+                        "ui: compose GO/Return pressed ({} chars) -> send + MessageView",
+                        draft.len(),
+                    );
+                    *self.pending_compose_text.borrow_mut() = Some(draft);
+                    self.pending_nav.set(6);
+                } else {
+                    log::info!(
+                        "ui: compose GO/Return ignored — empty/whitespace draft (no send, \
+                         no latch) or a duplicate tap inside the deferred-nav window",
+                    );
+                }
+            }
         }
     }
 
@@ -4348,7 +5325,37 @@ impl<'d> UiRuntime<'d> {
             pn_send.set(6);
         });
 
+        // On-screen keyboard (Heltec only — ADR-0016 D6). Each callback just
+        // queues its payload; `step()` drains it into `handle_osk_key`, which
+        // routes it down the same code path the physical keyboard block uses.
+        // The `'static` closure cannot borrow the runtime, which is why the
+        // queue exists at all (same boundary pattern as `pending_nav`).
+        #[cfg(feature = "board-heltec-v4")]
+        {
+            // A fresh Compose instance re-arms the GO send budget (the
+            // on-screen sibling of the T-Deck's `sent: false` on a newly
+            // constructed screen) and starts with an empty payload queue, so
+            // a key queued against the previous instance can never land in
+            // the new draft.
+            self.osk_send_latch.reset();
+            *self.pending_osk_key.borrow_mut() = None;
+
+            let slot = self.pending_osk_key.clone();
+            screen.on_osk_key(move |text| {
+                *slot.borrow_mut() = Some(text.to_string());
+            });
+            let slot = self.pending_osk_key.clone();
+            screen.on_osk_delete(move || {
+                *slot.borrow_mut() = Some(String::from('\u{8}'));
+            });
+            let slot = self.pending_osk_key.clone();
+            screen.on_osk_return(move || {
+                *slot.borrow_mut() = Some(String::from('\n'));
+            });
+        }
+
         self.active_screen = ActiveScreen::Compose(screen);
+        self.apply_active_screen_orientation()?;
         // Force a full repaint so the cooperative loop surfaces the compose screen.
         self.window.request_redraw();
 
@@ -4370,10 +5377,14 @@ impl<'d> UiRuntime<'d> {
     /// from `step()`'s touch/keyboard poll blocks the moment a
     /// wake-triggering input is detected while asleep.
     ///
-    /// Does NOT touch the keyboard co-processor's backlight directly — that
-    /// is `sync_keyboard_backlight`'s job, the single arbiter that both this
-    /// wake transition and the blink loop feed into (see its doc and the
-    /// `kb_backlight_on` field doc for why there is exactly one writer).
+    /// Does NOT touch the backlight the blink owns directly — that is
+    /// `sync_blink_backlights`' job, the single arbiter that both this wake
+    /// transition and the blink loop feed into (see its doc and the
+    /// `kb_backlight_on`/`lcd_blink_on` field docs for why there is exactly
+    /// one writer per board). On the Heltec it does re-assert the panel's own
+    /// level (below) and keeps the arbiter's `lcd_blink_on` cache in lockstep
+    /// with that write, so the awake tick later in this same `step()` is a
+    /// no-op rather than a second write.
     ///
     /// Also unconditionally re-syncs the ContactList screen's two tab models
     /// (`refresh_contact_list_lists`) — closes the sleep→wake gap where the
@@ -4382,7 +5393,7 @@ impl<'d> UiRuntime<'d> {
     ///
     /// Applies the CONFIGURED brightness (`RuntimeSettings.
     /// backlight_brightness`, meshcadet-power-optimization Phase 4), not a
-    /// hardcoded full duty — `TDeckDisplay::set_backlight`'s caller-facing
+    /// hardcoded full duty — `BoardDisplay::set_backlight`'s caller-facing
     /// on/off contract is preserved everywhere else, but the screen's own
     /// wake transition is the one call site that must honor the user's
     /// brightness setting, and unconditionally re-asserts it here (rather
@@ -4393,15 +5404,29 @@ impl<'d> UiRuntime<'d> {
     /// warning, and `sync_backlight_brightness` (later this same `step()`)
     /// needs the flag clear to arbitrate the real configured brightness.
     ///
-    /// meshcadet-power-optimization Phase 5: `TDeckDisplay::wake` (`SLPOUT` +
+    /// meshcadet-power-optimization Phase 5: `BoardDisplay::wake` (`SLPOUT` +
     /// the controller's documented 120ms settling delay, then `DISPON`) runs
     /// FIRST, before the backlight comes back on, so nothing is ever
     /// visibly lit before the controller itself is actually awake.
-    /// `window.request_redraw()` (gated by `wake_forces_full_repaint`) then
-    /// forces the render section later in THIS SAME `step()` call to
-    /// repaint the WHOLE window rather than whatever partial dirty-region
-    /// state Slint happens to hold — see `render_gate`'s doc for why the
-    /// GRAM can no longer be trusted current after any asleep window.
+    /// `window.request_full_repaint()` (gated by
+    /// `wake_forces_full_repaint`) then forces the render section later in
+    /// THIS SAME `step()` call to repaint the WHOLE window rather than
+    /// whatever partial dirty-region state Slint happens to hold — see
+    /// `render_gate`'s doc for why the GRAM can no longer be trusted current
+    /// after any asleep window, and `TDeckWindowAdapter::request_full_repaint`
+    /// for the one-shot latch that actually bypasses the dirty-region cache
+    /// (`request_redraw()` alone does not).
+    ///
+    /// ACTUAL OBSERVABLE SEQUENCE (unchanged here, stated so it is not
+    /// re-derived): `wake` = SLPOUT + 120ms settling + DISPON → backlight
+    /// `set_brightness(configured)` → `request_full_repaint()` → the repaint itself
+    /// runs later in the SAME `step()`'s render section (after the arbiters).
+    /// So the panel is awake before anything is lit (never a wasted repaint
+    /// into a sleeping controller) but the backlight IS lit one render-section
+    /// away from the repaint. On the Heltec the gap shows black, not stale UI:
+    /// `sleep_screen` already filled GRAM with black and the render gate kept
+    /// every in-between frame out of it. On the T-Deck the gap is unchanged
+    /// and still shows the frame that was on screen at sleep onset.
     fn wake_screen(&mut self, now_ms: u64) {
         let was_asleep = self.screen_asleep;
         if let Err(e) = self.display.wake() {
@@ -4412,12 +5437,32 @@ impl<'d> UiRuntime<'d> {
             log::warn!("ui: wake_screen backlight-on failed: {:?}", e);
         }
         self.backlight_brightness_applied = brightness;
+        // Heltec: the blink arbiter's cache must follow THIS write (the
+        // awake state is this transition's, not the blink's) — see
+        // `lcd_blink_on`'s field doc. `brightness` is never 0 in practice
+        // (`BACKLIGHT_BRIGHTNESS_MIN_PCT` is 10), but it is compared as a
+        // level so this cannot drift from what was actually written.
+        #[cfg(feature = "board-heltec-v4")]
+        {
+            self.lcd_blink_on = brightness > 0;
+        }
         self.dim_applied = false;
         self.notif.stop_blink();
         self.screen_asleep = false;
         self.last_activity_ms = now_ms;
         self.refresh_contact_list_lists();
-        if wake_forces_full_repaint(was_asleep) {
+        if wake_requires_full_repaint(UI_BOARD, was_asleep) {
+            // NOT `request_redraw()`: that only sets Slint's needs-redraw
+            // flag and still flushes the dirty-region cache, which describes
+            // the pre-sleep frame. The Heltec's sleep path black-fills GRAM
+            // (required for "blank during blink"), so a partial repaint would
+            // leave most of the panel black. `request_full_repaint` arms the
+            // one-shot latch that invalidates the partial-render cache for
+            // exactly this frame. The T-Deck's sleep sequence never touches
+            // GRAM, so this predicate is false there and its wake keeps the
+            // pre-existing `request_redraw()` path below.
+            self.window.request_full_repaint();
+        } else if wake_forces_full_repaint(was_asleep) {
             self.window.request_redraw();
         }
     }
@@ -4426,7 +5471,7 @@ impl<'d> UiRuntime<'d> {
     /// sleep, and mark the screen asleep.
     ///
     /// **CORRECTED (meshcadet-power-optimization Phase 5):** sleep depth is
-    /// no longer backlight-only. `TDeckDisplay::sleep` issues `DISPOFF` then
+    /// no longer backlight-only. `BoardDisplay::sleep` issues `DISPOFF` then
     /// `SLPIN` — the ST7789's own analog/digital circuitry powers down, not
     /// just the LEDC backlight PWM. The panel's GRAM contents are therefore
     /// no longer guaranteed correct the instant the backlight comes back on:
@@ -4440,24 +5485,73 @@ impl<'d> UiRuntime<'d> {
     /// back on"), which was true only while `render_if_needed` ran
     /// unconditionally; Phase 5 deliberately stops that.
     ///
-    /// Does NOT touch the keyboard co-processor's backlight directly — see
-    /// `wake_screen`'s doc; `sync_keyboard_backlight` picks up the new
-    /// `screen_asleep` state (and turns the keyboard backlight off, absent an
-    /// active blink loop) on its next call this same `step()`. Also resets
+    /// Does NOT touch the backlight the blink owns directly — see
+    /// `wake_screen`'s doc; `sync_blink_backlights` picks up the new
+    /// `screen_asleep` state (and turns that backlight off, absent an active
+    /// blink loop) on its next call this same `step()`. Also resets
     /// `dim_applied` (defensive — the caller only ever reaches this from
     /// `ScreenIdleAction::Sleep`, which its own pure-function contract never
     /// pairs with a live dim, but `screen_asleep == true` should never leave
     /// a stale `true` behind for the next wake cycle to inherit).
+    ///
+    /// **The step ORDER is data, not a comment.** The sequence comes from
+    /// `firmware_core::ui::idle_tick::sleep_sequence(UI_BOARD)` and is executed
+    /// here step by step ([`Self::apply_sleep_step`]), so a host test asserts
+    /// the exact order `sleep_screen` runs — backlight off, (Heltec) black-fill,
+    /// DISPOFF+SLPIN. That order matters twice over: the backlight is already
+    /// off when GRAM is filled and when the DCS commands go out, so no step is
+    /// ever visible; and the fill lands BEFORE `SLPIN`, while the controller
+    /// still accepts GRAM writes, so it is the last thing the panel would ever
+    /// show.
+    ///
+    /// Heltec `ClearToBlack` (absent from the T-Deck's sequence, and its
+    /// `HeltecDisplay::clear_to_black` method does not even exist on a T-Deck
+    /// build): the incoming-message blink relights this panel's backlight while
+    /// the controller is in `DISPOFF`/`SLPIN`. `DISPOFF` cannot be verified on
+    /// a 3-wire panel (no MISO), so "the controller blanked its output" is an
+    /// assumption. Filling GRAM with black once, here, makes the first blink's
+    /// "on" phase reveal black even if `DISPOFF` were ineffective — the blink
+    /// itself drives the backlight ONLY and never renders (see
+    /// `sync_blink_backlights`' doc and `render_gate`).
     fn sleep_screen(&mut self) {
-        if let Err(e) = self.display.set_backlight(false) {
-            log::warn!("ui: sleep_screen backlight-off failed: {:?}", e);
-        }
-        if let Err(e) = self.display.sleep() {
-            log::warn!("ui: sleep_screen ST7789 DISPOFF/SLPIN failed: {:?}", e);
+        for &step in sleep_sequence(UI_BOARD) {
+            self.apply_sleep_step(step);
         }
         self.screen_asleep = true;
         self.dim_applied = false;
         log::info!("ui: screen sleep (inactivity timeout)");
+    }
+
+    /// Run one [`SleepStep`] of the sleep transition — see [`Self::sleep_screen`]
+    /// for the ordering contract and why each step is where it is.
+    fn apply_sleep_step(&mut self, step: SleepStep) {
+        match step {
+            SleepStep::BacklightOff => {
+                if let Err(e) = self.display.set_backlight(false) {
+                    log::warn!("ui: sleep_screen backlight-off failed: {:?}", e);
+                }
+                // Keep the blink arbiter's cache in lockstep with this write
+                // (Heltec only — the field does not exist on a T-Deck build).
+                #[cfg(feature = "board-heltec-v4")]
+                {
+                    self.lcd_blink_on = false;
+                }
+            }
+            // Heltec-only: `sleep_sequence(TDeck)` never yields this step and
+            // `clear_to_black` exists only on `HeltecDisplay`, so the T-Deck's
+            // sleep path cannot reach a GRAM fill.
+            SleepStep::ClearToBlack => {
+                #[cfg(feature = "board-heltec-v4")]
+                if let Err(e) = self.display.clear_to_black() {
+                    log::warn!("ui: sleep_screen GRAM black-fill failed: {:?}", e);
+                }
+            }
+            SleepStep::DisplaySleep => {
+                if let Err(e) = self.display.sleep() {
+                    log::warn!("ui: sleep_screen ST7789 DISPOFF/SLPIN failed: {:?}", e);
+                }
+            }
+        }
     }
 
     /// Mirror the admin-menu's `notif_visual`/`notif_audible` master toggles
@@ -4484,37 +5578,80 @@ impl<'d> UiRuntime<'d> {
         self.notif.set_prefs(notif_prefs_from_toggles(settings.notif_visual, settings.notif_audible));
     }
 
-    /// Single arbiter for the keyboard co-processor's backlight — the ONLY
-    /// place in the runtime allowed to call `KeyboardDriver::set_backlight`.
+    /// Single arbiter for the backlight the incoming-message blink drives —
+    /// the ONLY place in the runtime allowed to call
+    /// `KeyboardDriver::set_backlight` (T-Deck) or to drive the Heltec's LCD
+    /// backlight from a notification (Heltec, while asleep).
     ///
-    /// Two rules want to drive this one piece of hardware: "follow the
-    /// screen" (on while awake, off while asleep) and the incoming-message
-    /// blink loop (on/off pulses while asleep). Computing a single desired
-    /// value here from
-    /// `screen_asleep` + `notif.poll_blink` and writing only on change is what
-    /// keeps the two rules from fighting over the wire — awake always wins outright (`true`,
-    /// blink is irrelevant once awake since `wake_screen` already stopped it),
-    /// asleep defers entirely to the blink loop's on/off/quiet schedule
-    /// (`false` whenever no loop is running, matching the old
-    /// screen-follows-only behaviour).
+    /// The rule itself is pure and host-tested
+    /// (`firmware_core::ui::idle_tick::blink_outputs`, parameterised by
+    /// `UI_BOARD`) — this method only APPLIES the decision, to the keyboard
+    /// co-processor's backlight on the T-Deck or to `HeltecDisplay::
+    /// set_backlight` (a digital GPIO) on the Heltec. The schedule is
+    /// identical on both boards: the same `notif.poll_blink(now_ms)` result,
+    /// the same `BLINK_COUNT`/`BLINK_PHASE_MS` constants, no new pattern.
+    ///
+    /// Two rules want to drive one piece of hardware: "follow the screen"
+    /// (on while awake, off while asleep) and the incoming-message blink loop
+    /// (on/off pulses while asleep). Computing a single desired value here
+    /// from `screen_asleep` + `notif.poll_blink` and writing only on change is
+    /// what keeps the two rules from fighting over it — awake always wins
+    /// outright (`true`; the blink is irrelevant once awake since
+    /// `wake_screen` already stopped it), asleep defers entirely to the blink
+    /// loop's on/off/quiet schedule (`false` whenever no loop is running,
+    /// matching the old screen-follows-only behaviour).
+    ///
+    /// NOTHING is rendered here — the blink drives a backlight level, never a
+    /// frame. On the Heltec that is the whole safety property: the controller
+    /// stays `DISPOFF`+`SLPIN` with a black-filled GRAM
+    /// (`sleep_sequence`'s `ClearToBlack` step) and `render_gate` keeps
+    /// `render_if_needed` off for the entire asleep window, so a blink's "on"
+    /// phase can only ever reveal a blank black panel, never a stale UI frame.
     ///
     /// Called once per `step()`, after both the touch/keyboard wake path and
     /// the inactivity-timeout sleep path have had a chance to update
     /// `screen_asleep` for this iteration, and after `handle_event` has had a
     /// chance to start the blink loop for a just-arrived message.
-    fn sync_keyboard_backlight(&mut self, now_ms: u64) {
-        let desired = if self.screen_asleep {
+    fn sync_blink_backlights(&mut self, now_ms: u64) {
+        // Exactly ONE `poll_blink` call per tick, and only while asleep —
+        // byte-for-byte the call the keyboard-only arbiter has always made
+        // (while awake `wake_screen` has stopped the loop, so polling would
+        // be a no-op anyway, but the short-circuit keeps the schedule the
+        // blink state machine actually observes unchanged).
+        let blink_on = if self.screen_asleep {
             self.notif.poll_blink(now_ms)
         } else {
-            true
+            false
         };
-        if desired != self.kb_backlight_on {
-            if let Some(ref mut kb) = self.keyboard {
-                if let Err(e) = kb.set_backlight(desired) {
-                    log::warn!("ui: keyboard backlight sync({}) failed: {:?}", desired, e);
+        let outputs = blink_outputs(UI_BOARD, self.screen_asleep, blink_on);
+
+        // Keyboard co-processor backlight — T-Deck only: `self.keyboard` does
+        // not exist on the Heltec, and `blink_outputs` never asks for it there.
+        #[cfg(not(feature = "board-heltec-v4"))]
+        if let Some(desired) = outputs.keyboard {
+            if desired != self.kb_backlight_on {
+                if let Some(ref mut kb) = self.keyboard {
+                    if let Err(e) = kb.set_backlight(desired) {
+                        log::warn!("ui: keyboard backlight sync({}) failed: {:?}", desired, e);
+                    }
                 }
+                self.kb_backlight_on = desired;
             }
-            self.kb_backlight_on = desired;
+        }
+
+        // LCD backlight — Heltec only: the panel's digital enable line, and
+        // `blink_outputs` only ever asks for it on this board. `wake_screen`
+        // and `sleep_screen` own the awake/off transitions and keep
+        // `lcd_blink_on` in lockstep, so this arm only ever fires on a blink
+        // phase change (or on the awake re-assert right after a wake).
+        #[cfg(feature = "board-heltec-v4")]
+        if let Some(desired) = outputs.lcd {
+            if desired != self.lcd_blink_on {
+                if let Err(e) = self.display.set_backlight(desired) {
+                    log::warn!("ui: lcd backlight blink sync({}) failed: {:?}", desired, e);
+                }
+                self.lcd_blink_on = desired;
+            }
         }
     }
 
@@ -4528,7 +5665,7 @@ impl<'d> UiRuntime<'d> {
     /// so a stepper edit doesn't write the LEDC channel directly. Instead it
     /// only updates `RuntimeSettings`, and this arbiter — called once per
     /// `step()`, same "write only on change" discipline as
-    /// `sync_keyboard_backlight` — notices the change and applies it, giving
+    /// `sync_blink_backlights` — notices the change and applies it, giving
     /// the stepper live visual feedback within one tick while the admin menu
     /// (always on-screen, i.e. awake) is open. A no-op while `screen_asleep`:
     /// that state's LEDC duty is owned entirely by `wake_screen`/
@@ -4539,7 +5676,7 @@ impl<'d> UiRuntime<'d> {
     /// meshcadet-power-optimization Phase 5: folds in `self.dim_applied`
     /// (set by the screen-sleep inactivity check via `screen_idle_action`)
     /// as a SECOND desired-brightness input — same "single arbiter, write
-    /// only on change" shape `sync_keyboard_backlight` already uses to
+    /// only on change" shape `sync_blink_backlights` already uses to
     /// reconcile two writers of one piece of hardware. The dim step and a
     /// live admin-menu brightness edit can never fight over the LEDC duty
     /// because both are read HERE, in one place: `dim_brightness_pct`
@@ -4571,7 +5708,8 @@ impl<'d> UiRuntime<'d> {
 // `incoming_message_is_unread`, `roll_selection`,
 // `battery_display_fields_changed`, `notif_prefs_from_toggles`, and (Phase 5)
 // `screen_idle_action`/`dim_brightness_pct`/`render_gate`/
-// `wake_forces_full_repaint`/`next_tick_period_ms` (`idle_tick`) are all
+// `wake_forces_full_repaint`/`next_tick_period_ms`/`blink_outputs`/
+// `sleep_sequence` (`idle_tick`) are all
 // pure functions with no hardware/Slint dependency — they now live in
 // `firmware_core::ui` and its screen-named submodules (see the grouped
 // imports near the top of this file) so their tests execute under `cargo
@@ -4648,7 +5786,9 @@ fn log_stack_hwm(context: &str) {
 // is as far as this gets on host, and the runner in `.cargo/config.toml` needs
 // real hardware). Same pre-existing limitation as the other files in this
 // crate; not introduced or fixed here.
-#[cfg(test)]
+// T-Deck-only: the single test below pins an esp-idf-hal I2S config value, and
+// the I2S driver (with its HAL imports) is compiled out of the Heltec build.
+#[cfg(all(test, not(feature = "board-heltec-v4")))]
 mod tests {
     use super::*;
 

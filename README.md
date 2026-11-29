@@ -3,7 +3,8 @@
 🌐 **[Project website](https://jagoda.github.io/meshcadet/)**
 
 A polished, deliberately-limited **MeshCore-interop firmware** for the
-**LilyGo T-Deck Plus**, written in Rust (esp-idf / std, ESP32-S3 / Xtensa).
+**LilyGo T-Deck Plus** and the **Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit**,
+written in Rust (esp-idf / std, ESP32-S3 / Xtensa).
 
 MeshCadet is a fully compliant [MeshCore](https://github.com/meshcore-dev/MeshCore)
 citizen on the air — it interoperates byte-exact with an existing MeshCore mesh —
@@ -98,6 +99,97 @@ posture is detailed in [`SECURITY.md`](SECURITY.md).
 See [`docs/adr/0001-charter.md`](docs/adr/0001-charter.md) for the complete
 behavioral contract.
 
+## Supported boards
+
+MeshCadet runs on two boards from one protocol and policy layer:
+
+| | LilyGo T-Deck Plus | Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit |
+|---|---|---|
+| Shape and frame | landscape handheld, 320×240 | portrait module, 240×320; Compose is the one landscape screen |
+| Text entry | physical QWERTY, plus trackball and touch | touch only, with an on-screen QWERTY |
+| Memory | 16 MB flash, 8 MB octal PSRAM | 16 MB flash, 2 MB quad PSRAM |
+| Transmit | SX1262 directly, 22 dBm at the antenna | SX1262 driven at 9 dBm into the KCT8103L FEM PA — approximately 22 dBm at the antenna (derived from the FEM's 13 dB gain; not bench-measured) |
+| Build | default target (`cargo build`) | `--features board-heltec-v4` plus the quad-PSRAM sdkconfig overlay (`firmware/scripts/build-heltec-v4.sh`) |
+
+The two pin maps disagree about pins that would damage hardware if the
+images were mixed up (display SPI onto power-rail and FEM-control pins), so
+the images are **not interchangeable**: the build selects one board at
+compile time, and the web flasher makes you say which board you are flashing
+before it writes anything.
+
+The application is the same on both boards — the MeshCore wire protocol,
+allowlist provisioning over USB (host CLI or browser), the
+Contacts/Groups/messaging UI, room servers as a guest, pull-only telemetry,
+the PIN-gated admin menu, and the screen lock. What differs is how much of it
+has been **measured** on real hardware, which is what the caveats below
+record.
+
+### Heltec V4 R2 + TFT kit: what to expect
+
+- **No battery reporting.** The pack's ADC divider was never measured on
+  this board, so the Heltec build ships a stub that reports an unknown
+  battery status — no percentage, no charging state, no voltage — rather
+  than borrowing the T-Deck's 2:1 divider. One consequence: with no voltage
+  guard, a weak cell can brown out during a transmit.
+- **GPS is unverified here.** The shared GPS driver opens the kit's GNSS
+  UART pins on the same boot path as the T-Deck, and the portrait GPS-status
+  screen exists, but no fix has been measured on this board. Treat its
+  output as unproven until it is.
+- **No antenna-attached detection.** Nothing in the firmware can tell
+  whether an antenna is fitted, so fit one before the first transmit —
+  without it the PA dissipates the reflected power.
+- **Audible notifications need the kit's optional buzzer module.** The kit
+  has no I2S speaker, so the T-Deck's speaker does not apply here — the sound
+  comes from Heltec's buzzer module slotted into one of the expansion box's
+  five rear bays (passive piezo, ~4 kHz resonance, ≤ 5 mA at 3 V; driven as
+  LEDC PWM on the kit's buzzer line at the notification tone frequency, idle
+  low). With the module fitted, the audible events match the T-Deck's exactly
+  (incoming DM, incoming group message, PIN error, PIN success; the ack and
+  telemetry ticks stay muted by default on both boards). **Visual
+  notifications do not need it:** with the screen asleep, an incoming message
+  pulses the panel's backlight over the black fill, so a unit without the
+  module still gives a visible cue. With no module fitted nothing sounds and
+  nothing is harmed — the bay's line is a B2B slot, not a load. The firmware
+  only drives that line on the TFT-kit variant: a bare V4 leaves it alone.
+  **There is no runtime detection.** A bay with no module is electrically
+  indistinguishable from a bay whose module is simply not sounding, so the
+  firmware cannot tell which case it is looking at — a silent unit looks
+  exactly like a muted event. To check the part itself, build the
+  `diagnostics` variant (`--features board-heltec-v4,diagnostics`, the same
+  build documented under
+  [Heltec touch calibration](#heltec-touch-calibration-the-diagnostics-build)):
+  it plays one 150 ms ~4 kHz burst on the first UI tick after boot. A fitted,
+  working module gives a single short beep; that is the whole test.
+- **Transmit is approximately 22 dBm at the antenna, through the FEM — a
+  derived figure, not a bench measurement.** The SX1262 is driven at 9 dBm
+  into the KCT8103L's PA path; the ~22 dBm figure comes from adding the FEM's
+  13 dB gain, a figure not traced to a datasheet in this repository. That
+  output has not been measured on this unit, so treat it as nominal. There is
+  no bypass on this board, and driving the radio harder instead is exactly the
+  overdrive the board table refuses. It is not a higher-power radio.
+- **No published release carries a Heltec image yet.**
+  `firmware/release-container/build.sh` takes the board as an argument
+  (`tdeck-plus` or `heltec-v4`) and `.github/workflows/release.yml` runs it
+  once per board, so a release cut after that change publishes a board-named
+  image for each. Every release published so far predates it: its manifest
+  has no per-board `board` field, so the web flasher refuses it rather than
+  guessing which board an image was built for. Until one carries a Heltec
+  image, build it with `firmware/scripts/build-heltec-v4.sh`.
+- **Build it with the R2 overlay or it will refuse to start.** The repo
+  default `sdkconfig.defaults` is the T-Deck's 8 MB octal PSRAM
+  configuration, which on this quad-PSRAM part drives GPIO33-37 as an octal
+  bus (GPIO33 is the panel's MOSI). `build-heltec-v4.sh` applies
+  `sdkconfig.heltec-v4.defaults`; the firmware checks the initialised PSRAM
+  size at boot and refuses to run the UI on a mismatch.
+- **Touch calibration is a separate `diagnostics` build.** The CHSC6x
+  calibration instrumentation — the raw→logical transform per event, the
+  running raw min/max range, and the long-press summary — compiles only when
+  `board-heltec-v4` and `diagnostics` are both enabled, and that combination
+  is a compile gate in `firmware/check-all-features.sh`. The exact build +
+  flash + monitor command is in
+  [Flashing and building → Heltec touch calibration](#heltec-touch-calibration-the-diagnostics-build);
+  the numbers several touch claims rest on come from its serial output.
+
 ## Room servers (read/post client only)
 
 MeshCadet can join a [MeshCore Room Server](https://github.com/meshcore-dev/MeshCore)
@@ -140,6 +232,15 @@ CLI (`lock-config`, below). The lock PIN itself is settable only from the
 web provisioner and the host CLI (`set-lock-pin` / `reset-lock-pin`) — there
 is no on-device path to set or change it.
 
+**A lock PIN must exist before the lock can be enabled.** The lock screen
+accepts only the lock PIN, and an enable request with no PIN configured is
+refused rather than stored: the on-device menu labels the row "set PIN" and
+snaps the toggle back, and `lock-config --enable` fails with the device's
+`screen-lock PIN not set` error (`set-lock-pin` first). A device that already
+booted into the older inconsistent state (lock enabled, no PIN) now boots
+**unlocked** and logs a warning instead of presenting an unsatisfiable lock
+screen; `lock-config --disable` clears the flag and always works.
+
 - **Two distinct PINs.** The lock PIN is **not** the admin-menu PIN.
   Unlocking the screen never opens the admin menu, and the admin PIN never
   unlocks the screen. This is deliberate: a shared PIN would let anyone who
@@ -166,11 +267,14 @@ is no on-device path to set or change it.
   safety-of-life device (see the [Disclaimer](#-disclaimer--no-warranty-no-guarantee-of-safety-use-at-your-own-risk)
   above).
 - **Notifications still fire while locked.** A message received while locked
-  still chirps and bumps the lock screen's badge, but discloses a **count
-  only** — no sender name, no message preview. An in-flight Compose draft
-  survives a lock/unlock cycle, and the device boots locked whenever the lock
-  is enabled. Five consecutive wrong PINs trigger an escalating backoff
-  (30/60/120/300 s, capped); nothing about a wrong PIN is written to flash.
+  still notifies — a chirp where an audible sink exists (the T-Deck's speaker,
+  or the Heltec with its optional buzzer module fitted), plus a backlight
+  pulse while the screen is asleep — and bumps the lock screen's badge, but
+  discloses a **count only** — no sender name, no message preview. An
+  in-flight Compose draft survives a lock/unlock cycle, and the device boots
+  locked whenever the lock is enabled. Five consecutive wrong PINs trigger an
+  escalating backoff (30/60/120/300 s, capped); nothing about a wrong PIN is
+  written to flash.
 
 See [`docs/adr/0013-screen-lock-policy-layer.md`](docs/adr/0013-screen-lock-policy-layer.md)
 for the full design rationale, and
@@ -187,8 +291,8 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
   A lost or stolen device should be treated as having disclosed its keys;
   rotate channels/keys on the rest of the mesh if that happens. See
   [`SECURITY.md`](SECURITY.md) for the full threat model.
-- **Single-device project.** MeshCadet has been built and tested one T-Deck
-  Plus at a time; multi-device fleets are not a tested configuration.
+- **Single-device project.** MeshCadet has been built and tested one device
+  at a time; multi-device fleets are not a tested configuration.
 - **CI covers the host-native workspace, fmt/clippy, and a firmware build
   gate — hardware testing stays local.** `.github/workflows/ci.yml` runs
   `cargo test --workspace`, `cargo fmt --all -- --check`, and
@@ -203,10 +307,43 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
   [`CONTRIBUTING.md`](CONTRIBUTING.md#continuous-integration) for the full
   breakdown and known gaps.
 
+### Interrupt budget: 11/11 lines on core 0, zero spare (both boards)
+
+Both supported boards have **all eleven** of core 0's level-1–3 CPU interrupt
+lines (`ESP_INTR_FLAG_LOWMED`, priorities 1, 2 and 3) allocated. A new
+peripheral driver that installs an interrupt on that core therefore does not
+make the budget tight — it fails, and it fails in whichever driver asks last.
+The allocations are order-sensitive, so the symptom lands in an unrelated
+subsystem: when the radio's DIO1 GPIO ISR was moved ahead of GNSS bring-up,
+UART1 asked twelfth and boot died with
+`E intr_alloc: No free interrupt inputs for UART1 interrupt (flags 0xE)`,
+`uart_driver_install` returning `ESP_ERR_NOT_FOUND`, and the fatal
+`error in run(): ESP_ERR_NOT_FOUND`. That is why DIO1 is armed **lazily, on
+its first blocking wait**, rather than in `Radio::init`: UART1 has to get its
+line first.
+
+If a feature needs an interrupt on core 0, free one before adding it — the
+per-board ledgers in [`docs/interrupt-budget.md`](docs/interrupt-budget.md)
+name what holds each line, which allocation is marginal, and what to share.
+Core 1 is where the room is (2 of its 12 lines used on the Heltec, 3 on the
+T-Deck), at the cost of changing which core a consumer's ISR runs on. The
+budget is machine-checked in `firmware-core/src/interrupt_budget.rs`: add the
+consumer to the ledger there and `cargo test -p firmware-core --locked` fails
+if the plan stops fitting. The kit's piezo buzzer is the counter-example worth
+copying: LEDC PWM with `LEDC_INTR_DISABLE` and no fade service, so it takes no
+CPU interrupt line at all (the T-Deck's I2S speaker holds one for its DMA
+channel).
+
 ## Hardware prerequisites
+
+Either supported board (see [Supported boards](#supported-boards) for what
+works on each and the honest caveats):
 
 - A **[LilyGo T-Deck Plus](https://github.com/Xinyuan-LilyGO/T-Deck)**
   (ESP32-S3, SX1262 LoRa radio, touch display, physical keyboard, GPS module).
+- A **Heltec WiFi LoRa 32 V4 R2** (ESP32-S3, 2 MB quad PSRAM) with the
+  **TFT/touch expansion kit** fitted, and an antenna — the firmware cannot
+  check whether one is attached.
 - A USB-C cable capable of data transfer (not charge-only) — used both to
   flash the board and to run the host provisioning CLI.
 - At least one other MeshCore-speaking node (another MeshCadet, or a stock
@@ -219,7 +356,7 @@ DM / ACK / channel-message / pull-telemetry paths. Before relying on it:
 |-------|------|-------------|
 | `protocol/` | MeshCore wire port (framing, crypto, codec); byte-exact v1.15, wire-compatible through v1.18.0 (released 2026-10-15); shared | stable, host-native |
 | `firmware-core/` | Decoupled, host-testable half of firmware logic (dispatcher, PIN-menu, notifications, GPS/battery/runtime-settings parsing+codecs) — no `esp-idf-*`/Slint dep; also a `path` dep of `firmware/` (see ADR-0005) | stable, host-native |
-| `firmware/` | T-Deck device app (radio, GPS, touch UI, storage, admin menu) | `esp` toolchain, `xtensa-esp32s3-espidf` |
+| `firmware/` | Device app for both board targets (radio, GPS, UI, storage, admin menu) | `esp` toolchain, `xtensa-esp32s3-espidf` |
 | `host/` | Admin CLI (`meshcadet`): USB provisioning, history export, PIN reset | stable, host-native |
 | `xtask/` | Host-side glyph-coverage verification harness | stable, host-native |
 | `ui_sim/` | Host-sim render rig for the Slint image-asset pipeline + shared motif library (see `ui_sim/README.md`) | stable, host-native |
@@ -245,7 +382,7 @@ cargo test --workspace
 `rust-toolchain.toml` at the repo root pins stable Rust automatically via
 `rustup`; no manual toolchain step is needed for this part.
 
-### 2. Firmware (flashing a T-Deck Plus)
+### 2. Firmware (flashing a device)
 
 The firmware crate cross-compiles for `xtensa-esp32s3-espidf` and needs the
 Espressif Rust toolchain plus a couple of small helper tools.
@@ -298,6 +435,72 @@ cargo run --release -- --port /dev/ttyACM0   # or COMx on Windows, /dev/cu.usbmo
 
 At first boot an unprovisioned device shows a "connect me to an admin over
 USB" screen and accepts no messages until provisioned (see below).
+
+**Target-dir tree growth (known toolchain hazard).** The custom partition table
+is handed to esp-idf-sys through `ESP_IDF_GLOB_PARTITIONS_*` in
+`firmware/.cargo/config.toml`, whose glob is recursive over the whole
+`firmware/` tree. It therefore also re-copies every `partitions.csv` it finds
+under `firmware/target/**/out/`, recreating the `target/.../out/target/...`
+path skeleton on each rebuild. The copies are CSV files and empty directories,
+not real build artifacts, but repeated builds multiply them (observed: ~1.3 M
+files / ~15 GB, enough to exhaust filesystem inodes). It is **not** a recursive
+cargo build. `scripts/prune-nested-targets.sh` removes any `<...>/out/target`
+trees, exits 0 when there is nothing to do, and is called by the Heltec build
+scripts before every build; run it by hand if a plain `cargo build`/`cargo run`
+leaves `firmware/target` growing. An absolute `CARGO_TARGET_DIR` avoids the
+problem only if it points outside `firmware/`.
+
+#### Heltec V4 R2 + TFT kit
+
+The Heltec is a separate board target behind the `board-heltec-v4` feature,
+plus a quad-PSRAM `sdkconfig` overlay (the repo default is the T-Deck's octal
+configuration). The script applies both, and stamps which PSRAM mode the image
+was compiled with into the boot log:
+
+```sh
+cd firmware
+. "$HOME/export-esp.sh"
+bash scripts/build-heltec-v4.sh          # build only
+bash scripts/build-heltec-v4.sh --flash  # build, flash, then monitor
+```
+
+What that build does and does not do yet — battery reporting, GPS, antenna
+detection, TX power — is recorded in
+[Supported boards](#supported-boards).
+
+#### Heltec touch calibration (the `diagnostics` build)
+
+The CHSC6x calibration instrumentation only exists when `board-heltec-v4` and
+`diagnostics` are enabled together: each touch event prints its raw point, the
+raw→logical transform applied, and the running raw range, plus a long-press
+summary — see `firmware_core::ui::chsc6x`'s `format_touch_event` /
+`format_calibration_summary`. That combination has no build-script wrapper, so
+the exact command is (the two environment variables are the same R2 quad-PSRAM
+overlay and build-mode witness `build-heltec-v4.sh` sets, with `diagnostics`
+appended to the feature list):
+
+```sh
+cd firmware
+. "$HOME/export-esp.sh"
+ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.heltec-v4.defaults" \
+MESHCADET_HELTEC_V4_PSRAM_MODE=quad \
+cargo run --target xtensa-esp32s3-espidf --features board-heltec-v4,diagnostics
+```
+
+`cargo run` flashes through
+`firmware/scripts/flash-with-partition-table.sh` and leaves the serial monitor
+attached, which is where the calibration lines are printed. The same
+permutation is compiled by `firmware/check-all-features.sh` (`[7/9]`), so it
+cannot rot unnoticed between measurements.
+
+**The same build answers "is my buzzer module fitted?"** On the first UI tick
+after boot it plays one 150 ms burst at ~4 kHz (`play_diagnostic_burst` in
+`firmware/src/ui/heltec_buzzer.rs`), so the owner hears a single short beep
+from a working module without decoding a log line. Silence means either no
+module in the bay or a module that is not being driven; as the caveat above
+says, the firmware cannot distinguish those two. That self-test is
+`diagnostics`-only by construction — it is never part of a production boot —
+so the check leaves no tone in a shipped image.
 
 ### 3. Provisioning a device (the admin CLI)
 
@@ -358,11 +561,11 @@ with the complete resolved license list in
 GPLv3 — see [`LICENSE`](LICENSE). Chosen because `firmware/` reaches into
 `i-slint-core` internals (`RendererSealed` et al.), and GPL-3.0-only is the
 license Slint offers for that with no separate royalty/registration agreement.
-Upstream attribution (MeshCore, RadioLib): [`NOTICE`](NOTICE).
+Upstream attribution (MeshCore, RadioLib, Meshtastic): [`NOTICE`](NOTICE).
 
-MeshCore, MeshCadet, T-Deck, LILYGO, ESP32, Espressif, LoRa, and Semtech are
-trademarks of their respective owners; use here is nominative and implies no
-affiliation or endorsement.
+MeshCore, MeshCadet, T-Deck, LILYGO, Heltec, ESP32, Espressif, LoRa, and
+Semtech are trademarks of their respective owners; use here is nominative
+and implies no affiliation or endorsement.
 
 ## Contributing
 

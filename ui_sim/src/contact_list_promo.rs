@@ -10,11 +10,19 @@
 //! `xtensa-esp32s3-espidf` only (see `lib.rs`'s module doc for the full
 //! explanation). Unlike this crate's other narrow, single-mechanism proof
 //! rigs (`compose_send.rs`, `gps_status_rows.rs`, …), this module copies
-//! `ContactListScreenUi`'s markup VERBATIM in full — every row, the tab
-//! bar, the header icon button, the header `SignalMeter` (ADR-0010), the
-//! full-window backdrop — because the
+//! `ContactListScreenUi`'s markup VERBATIM in full — the tab bar, the header
+//! icon button, the header `SignalMeter` (ADR-0010), the full-window backdrop
+//! — because the
 //! deliverable here is a promotional screenshot of the REAL screen, not a
-//! narrow proof of one previously-unproven mechanism. Imports the REAL
+//! narrow proof of one previously-unproven mechanism. The individual ROWS are
+//! not copied at all: this rig imports the shared `ContactRow` component from
+//! `firmware/src/ui/contact_row.slint`, which is the very file
+//! `contact_list.rs` imports — strictly stronger than a copy, since the two
+//! cannot disagree about row structure. The header's signal/battery cluster
+//! is likewise the shared `StatusIndicators` from
+//! `firmware/src/ui/status_bar.slint` (the tab bar itself stays inline: it is
+//! a two-tab band, not a title bar — see that file's module doc). Imports
+//! the REAL
 //! `theme.slint` / `motifs.slint` by relative path (not forked token values
 //! or re-derived components) — single source of truth, same technique
 //! every other `ui_sim` render module uses.
@@ -40,112 +48,22 @@ pub const HEIGHT: u32 = 240;
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
+    import { ContactRow } from "../../firmware/src/ui/contact_row.slint";
     import { Starfield, CometOnNotify, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
-    import { SignalMeter } from "../../firmware/src/ui/signal_meter.slint";
-    import { BatteryIndicator } from "../../firmware/src/ui/battery_indicator.slint";
+    import { StatusIndicators } from "../../firmware/src/ui/status_bar.slint";
 
-    // Verbatim copy of `contact_list.rs`'s markup — see this file's module
-    // doc for why a copy (not an import) is used here.
+    // A single row in the Contacts or Groups list is `ContactRow` from
+    // `ui/contact_row.slint` — extracted so a portrait frame can compose the
+    // SAME row with different numbers instead of forking this markup. Every
+    // dimension it needs defaults to the value that used to be hard-coded
+    // here, so this screen still renders byte-identically (proven by the
+    // `ui_sim` golden-framebuffer gate with no golden update).
 
-    component ContactRow {
-        in property <string>  name;
-        in property <string>  initial;
-        in property <string>  preview;
-        in property <string>  time_str;
-        in property <int>     unread;
-        in property <string>  unread_str;
-        in property <bool>    selected;
-        // Mirrors `contact_list.rs`'s `ContactRow.is_room` — see this file's
-        // module doc for why a copy (not an import).
-        in property <bool>    is_room: false;
-        callback clicked;
-
-        height: 54px;
-
-        Rectangle {
-            background: selected ? Theme.surface-raised : (touch_area.has-hover ? Theme.surface : Theme.nebula-violet-deep.with-alpha(0.12));
-            border-radius: 0px;
-
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: Theme.surface-raised;
-            }
-
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 8px;
-
-                Rectangle {
-                    width: 36px;
-                    height: 36px;
-                    border-radius: 18px;
-                    background: is_room ? Theme.nebula-violet : Theme.select;
-
-                    Text {
-                        text: initial;
-                        font-size: Theme.size-title;
-                        font-weight: 700;
-                        color: Theme.brand-signal-bright;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 2px;
-                    alignment: center;
-
-                    HorizontalLayout {
-                        Text {
-                            text: name;
-                            font-size: Theme.size-body-lg;
-                            font-weight: 600;
-                            color: Theme.text-primary;
-                            horizontal-stretch: 1.0;
-                        }
-                        Text {
-                            text: time_str;
-                            font-size: Theme.size-meta;
-                            color: Theme.text-secondary;
-                        }
-                    }
-                    HorizontalLayout {
-                        Text {
-                            text: preview;
-                            font-size: Theme.size-preview;
-                            color: Theme.text-secondary;
-                            horizontal-stretch: 1.0;
-                            overflow: elide;
-                        }
-                        if unread > 0 : Rectangle {
-                            width: 20px;
-                            height: 20px;
-                            border-radius: 10px;
-                            background: Theme.brand-signal;
-                            Text {
-                                text: unread_str;
-                                font-size: Theme.size-caption;
-                                font-weight: 700;
-                                color: Theme.text-primary;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-            }
-
-            touch_area := TouchArea {
-                clicked => { root.clicked(); }
-            }
-        }
-    }
-
+    // A header icon button (gear / back).  Mirrors the proven ContactRow
+    // touch pattern: a forwarded `clicked` callback on a TouchArea that
+    // explicitly fills its parent, so the hit target is never zero-sized and
+    // the click is not swallowed by header layout/z-order.  The earlier inline
+    // raw TouchAreas in the header band did not complete their clicks.
     component HeaderIconButton {
         in property <string> icon;
         in property <color>  icon_color: Theme.text-secondary;
@@ -169,6 +87,8 @@ slint::slint! {
         }
     }
 
+    // ── Models ───────────────────────────────────────────────────────────────
+
     struct ContactEntry {
         name:    string,
         initial: string,
@@ -176,9 +96,12 @@ slint::slint! {
         time_str: string,
         unread:  int,
         unread_str: string,
-        hash:    int,
+        hash:    int,  // pub_hash (u8) stored as int
     }
 
+    // A Groups-tab entry — either a true channel or a room server unioned
+    // into the same list; `is_room` is the visual-distinction flag (see
+    // `ContactRow.is_room`'s doc, in `ui/contact_row.slint`).
     struct ChannelEntry {
         name:    string,
         initial: string,
@@ -190,52 +113,140 @@ slint::slint! {
         is_room: bool,
     }
 
-    export component ContactListPromoUi inherits Window {
-        width: 320px;
-        height: 240px;
+    // ── Root screen component ─────────────────────────────────────────────────
+
+    export component ContactListScreenUi inherits Window {
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
+        // ── One-shot screen-entry animation ──
+        // `ContactListScreen::new()` (firmware/src/ui/mod.rs::navigate_to_contact_list)
+        // constructs a FRESH `ContactListScreenUi` every time the user (re-)enters
+        // this screen, so a per-instance `init =>` fade-in fires exactly once on
+        // every visit — no Rust wiring needed (same "animate on value-change, not
+        // on declared default" mechanic as `splash.rs`'s one-shot choreography, see
+        // that module's doc, but self-contained here since this screen's render
+        // loop is already ticking continuously by the time it is shown, unlike the
+        // boot splash's deferred-start problem). Content starts hidden and fades to
+        // fully opaque; `PropertyAnimation::iteration-count` defaults to 1 (not
+        // infinite), so it plays once and holds its end state — never a cut-off loop.
         in-out property <float> content_opacity: 0;
         animate content_opacity { duration: 200ms; easing: ease-out; }
         init => { content_opacity = 1; }
 
+        // ── Comet-on-notify trigger ──
+        // Retriggerable one-shot, same `play`-property contract as every
+        // other `motifs.slint` motion helper (see `CometOnNotify`'s own
+        // doc). Rust flips this `false -> true` from `ContactListScreen::
+        // maybe_fire_notify` the first time a tab's aggregate unread count
+        // genuinely increases while this screen instance is showing; it is
+        // deliberately never reset back to `false` from Rust within one
+        // instance — `ContactListScreen::new()` builds a FRESH
+        // `ContactListScreenUi` every time the user (re-)enters this screen
+        // (same fact `content_opacity` above already relies on), so the
+        // property's declared `false` default IS the re-arm for the next
+        // visit; no explicit reset plumbing needed.
         in-out property <bool> notify_trigger: false;
 
         in property <[ContactEntry]>  contacts;
         in property <[ChannelEntry]>  channels;
-        in-out property <bool>        show_contacts: true;
+        in-out property <bool>        show_contacts: true;  // true=Contacts (DMs), false=Groups
 
+        // Aggregate unread badges for the tab bar — sum of the per-row `unread`
+        // values in `contacts`/`channels` respectively, computed Rust-side in
+        // `set_contacts`/`set_channels` so the tab reflects unread state even
+        // while the other tab is showing.
         in property <int>    contacts_unread_total;
         in property <string> contacts_unread_str;
         in property <int>    channels_unread_total;
         in property <string> channels_unread_str;
 
         // Repeater signal-meter reading (ADR-0010): 0 = direct-only,
-        // 1..=5 = bars. See `SignalMeter`'s embedding below.
+        // 1..=5 = bars. Pushed by `ContactListScreen::set_signal_level`; see
+        // `SignalMeter`'s embedding below.
         in property <int> signal_level: 0;
-        // Coarse battery-level bucket (`meshcadet-battery-glanceable-
-        // indicator`): 0 = Unknown, 1 = Charging, 2..=5 =
-        // Critical/Low/Medium/High. See `BatteryIndicator`'s embedding below.
+        // Coarse battery-level bucket (`meshcadet-battery-soc-filtering` /
+        // `meshcadet-battery-glanceable-indicator`): 0 = Unknown, 1 =
+        // Charging, 2..=4 = Low/Partial/Full. Pushed by
+        // `ContactListScreen::set_battery_level`; see `BatteryIndicator`'s
+        // embedding below.
         in property <int> battery_level: 0;
 
+        // Trackball-driven row highlight, index into whichever list
+        // (contacts/channels) `show_contacts` currently selects. `-1` = no
+        // highlight (touch taps a row directly and never sets this — see
+        // `UiRuntime::contact_list_selected`'s doc).
         in property <int> selected_index: -1;
 
-        callback contact_selected(int);
-        callback channel_selected(int);
-        callback settings_pressed;
+        // Row height, in one place. The T-Deck landscape arrangement is the
+        // only one this rig compiles (the portrait arrangement is
+        // `contact_list_portrait_promo.rs`).
+        in property <length> row_height: 54px;
 
+        callback contact_selected(int);  // emits contact hash
+        callback channel_selected(int);  // emits channel hash
+        callback settings_pressed;       // settings / PIN-menu entry
+
+        // Scroll `main_flick` so `selected_index`'s row is in view. Called
+        // from Rust right after `set_selected_index` — same "Rust drives a
+        // public function after a model/property update" pattern as
+        // `MessageViewScreenUi.scroll_to_bottom()`. The stride is this
+        // build's compiled `row_height` (the T-Deck landscape 54px); the
+        // portrait arrangement lives in `contact_list_portrait.rs`.
+        public function scroll_selected_into_view() {
+            if selected_index < 0 {
+                return;
+            }
+            main_flick.viewport-y = max(
+                min(0px, main_flick.height - main_flick.viewport-height),
+                -(selected_index * row_height),
+            );
+        }
+
+        // Touch-coordinate debug overlay text.
+        // Empty string in production; set via set_touch_debug() in --features diagnostics builds.
+        // Shows raw GT911 coords and transformed logical coords for empirical calibration.
         in property <string> touch_debug;
 
-        // `SpaceBackdrop` no longer carries a default `source` (production
-        // fan-out feeds it a Rust-shared `Image` instead — see
-        // `firmware/src/ui/backdrop_asset.rs`'s module doc); this
-        // single-consumer host-sim demo binds the literal directly, no
-        // duplication concern applies here.
-        SpaceBackdrop { source: @image-url("../../firmware/assets/space/starfield_full.png"); }
+        // Shared full-window starfield texture, set once by Rust right after
+        // construction (`ui::backdrop_asset::shared_backdrop_image()`) — see
+        // that module's doc for why this isn't a `SpaceBackdrop` default.
 
+        // Full-window dim starfield backdrop — same z-bottom placement
+        // `admin_menu.rs`'s `SpaceBackdrop` doc establishes (declared first,
+        // so Slint paints it before every other node below). The tab-bar
+        // header already washes itself at `Theme.surface.with-alpha(0.55)`
+        // and each unselected `ContactRow` already fills at
+        // `Theme.nebula-violet-deep.with-alpha(0.12)` (both predate this
+        // change), so no row/header alpha tuning was needed here — this
+        // screen already had the translucent-row treatment the settings view
+        // established; it was only missing the full-window backdrop layer
+        // underneath. The Flickable itself carries no fill, so the backdrop
+        // also shows through the blank area below the last row. `source`
+        // comes from `backdrop_image` above, not a component default — see
+        // `backdrop_asset.rs`.
+        SpaceBackdrop { source: @image-url("../../firmware/assets/space/starfield_full.png"); }
+        // ── Branded content (header + list) ───────────────────────────────────
+        // T-Deck landscape composition: 36px tab-bar header over the list.
+        // The portrait arrangement lives in `contact_list_portrait_promo.rs`.
         VerticalLayout {
+            // Screen-entry one-shot fade-in — see `content_opacity`'s doc above.
+            // Scoped to the branded content only (tab bar + list), NOT the
+            // touch-debug overlay below, which is a diagnostics affordance and
+            // should stay immediately legible regardless of the animation.
             opacity: content_opacity;
 
+            // ── Tab bar ─────────────────────────────────────────────────────
+            // Starfield header motif: baked celestial scenery from the shared motif library,
+            // sized down from its native 320x40 to this header's 36px height
+            // (components expose `width`/`height` as ordinary overridable
+            // defaults — see `motifs.slint`'s own doc). Declared first so it
+            // paints BEHIND the tab content (Slint z-orders by declaration
+            // order); the outer Rectangle's own fill is dropped to a
+            // translucent wash of the same `surface` token so the stars show
+            // through while tab-label contrast is unchanged from before.
             Rectangle {
                 height: 36px;
                 background: Theme.surface.with-alpha(0.55);
@@ -259,6 +270,9 @@ slint::slint! {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
+                        // Tab-level unread badge — mirrors the per-row ContactRow
+                        // badge styling so a nonzero DM unread count is visible
+                        // without switching tabs.
                         if contacts_unread_total > 0 : Rectangle {
                             x: parent.width - 18px;
                             y: 3px;
@@ -275,6 +289,7 @@ slint::slint! {
                                 vertical-alignment: center;
                             }
                         }
+                        // Active-tab underline (per-side borders aren't a Slint property)
                         Rectangle {
                             y: parent.height - 2px;
                             height: show_contacts ? 2px : 0px;
@@ -294,6 +309,7 @@ slint::slint! {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
+                        // Tab-level unread badge — see the Contacts tab above.
                         if channels_unread_total > 0 : Rectangle {
                             x: parent.width - 18px;
                             y: 3px;
@@ -310,6 +326,7 @@ slint::slint! {
                                 vertical-alignment: center;
                             }
                         }
+                        // Active-tab underline (per-side borders aren't a Slint property)
                         Rectangle {
                             y: parent.height - 2px;
                             height: !show_contacts ? 2px : 0px;
@@ -318,37 +335,59 @@ slint::slint! {
                         }
                         TouchArea { clicked => { show_contacts = false; } }
                     }
+                    // ── Settings / PIN-menu entry ─────────────────────────────
                     HeaderIconButton {
                         width: 44px;
                         icon: "⚙";
                         clicked => { root.settings_pressed(); }
                     }
-                    // `SignalMeter` + `BatteryIndicator` moved to AFTER the
-                    // gear — mirrors `contact_list.rs`'s real-screen header
-                    // (this module is a verbatim copy; see this file's module
-                    // doc). Slot widened 36px -> 38px, pair right-pinned with
-                    // a 6px edge inset — see `contact_list.rs`'s identical
-                    // widen for the pixel math (header-icon-edge-alignment
-                    // mission).
+                    // Shared `StatusIndicators` cluster (`ui/status_bar.slint`)
+                    // — the SAME signal-meter + battery-indicator pair every
+                    // titled screen composes inside its `StatusBar`, so this
+                    // screen no longer open-codes the pair's two `x:`
+                    // expressions. It is declared AFTER the gear button (it
+                    // previously sat before it, which read as part of the
+                    // "Groups" tab beside it) so both render as the rightmost
+                    // header elements, clear of the gear's touch target. The
+                    // two tabs' `horizontal-stretch: 1.0` simply divide
+                    // whatever width remains after the gear + this slot
+                    // evenly, so neither tab's touch target, badge, or
+                    // underline position is disturbed beyond a width
+                    // recompute.
+                    //
+                    // # Edge alignment (header-icon-edge-alignment mission)
+                    //
+                    // Slot widened 36px -> 38px (same "pin the true edge,
+                    // extend the OTHER edge to make room" technique
+                    // `message_view.rs`'s spacer already established for its
+                    // battery-indicator widen): this header has no
+                    // `padding-right` of its own, so this Rectangle's right
+                    // edge always sits exactly at the header's right edge
+                    // regardless of its declared width — widening it only
+                    // extends its LEFT edge (2px) further left, at the tabs'
+                    // expense (1px off each). The cluster is flush at the
+                    // slot's right edge minus the 6px edge-inset every other
+                    // in-scope screen uses (`slot.width - self.width - 6px`
+                    // = 38 - 32 - 6 = 0 for the pair's own 32px footprint:
+                    // 16 + 2 + 14), so nothing bleeds into the gear button's
+                    // span to its left.
                     Rectangle {
                         width: 38px; height: 36px;
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
+                        StatusIndicators {
+                            height: parent.height;
                             x: parent.width - self.width - 6px;
                             y: (parent.height - self.height) / 2;
-                        }
-                        SignalMeter {
                             signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width - 14px - 6px - 2px;
-                            y: (parent.height - self.height) / 2;
+                            battery-level: root.battery_level;
                         }
                     }
                 }
 
+                // Comet-on-notify sweep — declared last so it draws on top of the
+                // tab content, sweeping across the header's bottom 14px
+                // band. See `notify_trigger`'s doc above for the trigger
+                // contract; `ContactListScreen::maybe_fire_notify` (Rust
+                // side) flips it on a genuine new-message unread increase.
                 CometOnNotify {
                     x: 0px;
                     y: parent.height - 14px;
@@ -356,6 +395,11 @@ slint::slint! {
                 }
             }
 
+
+            // ── Contacts / Groups list ────────────────────────────────────────
+            // One shared Flickable (named so `scroll_selected_into_view` can
+            // drive it) with the two row sets as mutually-exclusive conditional
+            // children, using the verified 54px T-Deck landscape geometry.
             main_flick := Flickable {
                 vertical-stretch: 1.0;
                 VerticalLayout {
@@ -368,6 +412,11 @@ slint::slint! {
                             unread:     c.unread;
                             unread_str: c.unread_str;
                             selected:   i == root.selected_index;
+                            row-height: root.row_height;
+                            row-padding-left: 12px;
+                            row-padding-right: 12px;
+                            avatar-gap: 8px;
+                            avatar-size: 36px;
                             clicked => { root.contact_selected(c.hash); }
                         }
                     }
@@ -381,6 +430,11 @@ slint::slint! {
                             unread_str: ch.unread_str;
                             selected:   i == root.selected_index;
                             is_room:    ch.is_room;
+                            row-height: root.row_height;
+                            row-padding-left: 12px;
+                            row-padding-right: 12px;
+                            avatar-gap: 8px;
+                            avatar-size: 36px;
                             clicked => { root.channel_selected(ch.hash); }
                         }
                     }
@@ -388,11 +442,19 @@ slint::slint! {
             }
         }
 
+        // ── Touch-coordinate debug overlay ────────────────────────────────────
+        // Visible only when touch_debug is non-empty (--features diagnostics builds).
+        // Displays "raw(gx,gy) → logical(lx,ly)" in a green bar at the screen bottom.
+        // Tap each display corner and verify the logical coords match the expectations
+        // in platform.rs::dispatch_touch to confirm (or correct) the rotation transform.
         if touch_debug != "" : Rectangle {
             x: 0;
             y: root.height - 16px;
             width: root.width;
             height: 16px;
+            // Diagnostics-only overlay; reuses the frozen `ok` semantic token
+            // (success/positive) rather than a bespoke debug hex, per this
+            // screen's "no stray hex literals" theming bar.
             background: Theme.ok.with-alpha(0.12);
             Text {
                 x: 0;
@@ -407,6 +469,7 @@ slint::slint! {
             }
         }
     }
+
 }
 
 /// One seeded contact row for the promo screenshot.
@@ -455,13 +518,19 @@ impl Platform for ContactListPromoPlatform {
 /// ensure exactly one [`ContactListPromoFrame::new`] runs per process.
 pub struct ContactListPromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: ContactListPromoUi,
+    ui: ContactListScreenUi,
+    width: u32,
+    height: u32,
 }
 
 impl ContactListPromoFrame {
     pub fn new() -> Self {
+        Self::with_frame(WIDTH, HEIGHT)
+    }
+
+    fn with_frame(width: u32, height: u32) -> Self {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        window.set_size(PhysicalSize::new(WIDTH, HEIGHT));
+        window.set_size(PhysicalSize::new(width, height));
         slint::platform::set_platform(Box::new(ContactListPromoPlatform {
             window: window.clone(),
             start: Instant::now(),
@@ -469,10 +538,15 @@ impl ContactListPromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = ContactListPromoUi::new().expect("ContactListPromoUi::new");
-        ui.show().expect("ContactListPromoUi::show");
+        let ui = ContactListScreenUi::new().expect("ContactListScreenUi::new");
+        ui.show().expect("ContactListScreenUi::show");
 
-        ContactListPromoFrame { window, ui }
+        ContactListPromoFrame {
+            window,
+            ui,
+            width,
+            height,
+        }
     }
 
     /// Set the header's repeater signal-meter reading (ADR-0010): 0 =
@@ -564,9 +638,9 @@ impl ContactListPromoFrame {
         slint::platform::update_timers_and_animations();
         self.window.request_redraw();
 
-        let mut framebuffer = vec![Rgb565Pixel(0); (WIDTH * HEIGHT) as usize];
+        let mut framebuffer = vec![Rgb565Pixel(0); (self.width * self.height) as usize];
         let rendered = self.window.draw_if_needed(|renderer| {
-            renderer.render(&mut framebuffer, WIDTH as usize);
+            renderer.render(&mut framebuffer, self.width as usize);
         });
         assert!(
             rendered,

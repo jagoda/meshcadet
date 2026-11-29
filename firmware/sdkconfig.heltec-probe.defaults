@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# sdkconfig overlay for the `heltec-probe` hardware-identify build (R2 target).
+#
+# THIS FILE IS NOT APPLIED BY DEFAULT. It is passed as a second
+# `sdkconfig.defaults` file to esp-idf-sys by `scripts/build-heltec-probe.sh`:
+#
+#   ESP_IDF_SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.heltec-probe.defaults"
+#
+# esp-idf-sys resolves a `;`-separated list of defaults files in order, with
+# later files winning, so this overlay replaces exactly the settings that
+# differ from the production T-Deck defaults: the PSRAM bus mode and the
+# app-descriptor board slug. The base file enables
+# CONFIG_APP_PROJECT_VER_FROM_CONFIG and sets the slug to "tdeck-plus"; this
+# overlay keeps FROM_CONFIG enabled and changes only the value to "heltec-v4".
+#
+# Why this matters for the probe
+# ------------------------------
+# The repo's `sdkconfig.defaults` sets `CONFIG_SPIRAM_MODE_OCT=y` for the
+# T-Deck Plus (8 MB octal PSRAM). The Heltec V4 R2 is a 2 MB QUAD part; with the
+# octal mode compiled in, `esp_psram_init()` fails on an R2 and the probe would
+# report `size_mb=0`, which is indistinguishable from "the board is actually an
+# R8". Compiling this overlay in makes the PSRAM reading decisive:
+#
+#   quad mode + 2 MB initialised -> ESP32-S3R2 (R2)
+#   quad mode + 0 MB            -> not a 2 MB quad part (almost certainly the
+#                                  8 MB octal R8, which needs SPIRAM_MODE_OCT)
+#
+# Nothing else changes: flash size, console (USB-Serial-JTAG), partition table,
+# task stack, watchdogs and reproducible-build settings all still come from
+# `sdkconfig.defaults` (apart from the board slug below).
+
+# The R2 part is quad PSRAM. Kconfig treats the three `SPIRAM_MODE_*` choices as
+# one radio group, so the octal symbol is explicitly unset rather than merely
+# overridden.
+CONFIG_SPIRAM_MODE_QUAD=y
+# CONFIG_SPIRAM_MODE_OCT is not set
+
+# ── Image identity: this build's board slug ─────────────────────────────────────
+#
+# The base defaults enable CONFIG_APP_PROJECT_VER_FROM_CONFIG, so the value
+# below (not git describe) becomes esp_app_desc.version — a static board slug,
+# never a release/build identity. `xtask verify-app-desc --board heltec-probe`
+# (run by `scripts/build-heltec-probe.sh` via scripts/verify-board-image.sh)
+# checks the built probe image carries it, so an accidentally default-labelled
+# probe image fails loudly instead of reporting the wrong board over serial.
+# `xtask verify-board-slugs` additionally fails if this assignment is ever
+# dropped: sdkconfig overlays inherit, so omitting it would silently keep the
+# base file's "tdeck-plus".
+CONFIG_APP_PROJECT_VER="heltec-v4"

@@ -138,6 +138,13 @@ fn lock_screen_renders_its_four_named_states() {
 
     // ── State 2: wrong-PIN (transient reject cue — NOT the border flash) ─
     frame.set_state_wrong_pin();
+    // The rig's `PinDot` markup was synchronised with `lock.rs`, which now
+    // carries `animate background { duration: 120ms; ... }` on the reject
+    // recolor. Slint measures that transition in WALL-CLOCK time, so render
+    // only after it has settled, or this frame would capture the pre-reject
+    // color and the assertion below would flake. Same settling requirement
+    // as every other animated frame in this crate.
+    std::thread::sleep(std::time::Duration::from_millis(150));
     let fb = frame.render();
     assert!(
         range_contains(&fb, dot_row_y0, dot_row_y1, alert),

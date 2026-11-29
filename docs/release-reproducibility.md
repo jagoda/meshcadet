@@ -108,19 +108,39 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
 docker build -f firmware/release-container/Dockerfile -t meshcadet-release-builder firmware
 
 mkdir -p dist
-docker run --rm -v "$PWD:/build" meshcadet-release-builder "vX.Y.Z" "$SOURCE_DATE_EPOCH"
+for board in tdeck-plus heltec-v4; do
+  docker run --rm -v "$PWD:/build" meshcadet-release-builder \
+    "vX.Y.Z" "$SOURCE_DATE_EPOCH" "$board"
+done
 
-sha256sum "dist/meshcadet-vX.Y.Z-merged.bin" "dist/meshcadet-vX.Y.Z-app.bin"
+# build.sh writes one update-meta-<board>.json fragment per board; the release
+# workflow folds them into the published update-meta.json exactly this way.
+firmware/release-container/generate-update-meta.sh --merge dist dist/update-meta.json
+
+sha256sum \
+  "dist/meshcadet-vX.Y.Z-tdeck-plus-merged.bin" \
+  "dist/meshcadet-vX.Y.Z-tdeck-plus-app.bin" \
+  "dist/meshcadet-vX.Y.Z-heltec-v4-merged.bin" \
+  "dist/meshcadet-vX.Y.Z-heltec-v4-app.bin"
 ```
 
 Compare that `sha256sum` output against the `SHA256SUMS` file attached to the
-`vX.Y.Z` GitHub Release. They must match exactly. The same `docker run` also
-writes `dist/update-meta.json` (`layout_hash`/`upgrade_safe` — see
-`docs/adr/0008-nondestructive-update-artifacts.md`); `manifest.json` and
+`vX.Y.Z` GitHub Release. They must match exactly. The same `docker run`s also
+write `dist/update-meta-<board>.json` fragments (shared `layout_hash`/
+`upgrade_safe`, per-board `app_asset` — see
+`docs/adr/0008-nondestructive-update-artifacts.md`), which the merge command
+above turns into the published `update-meta.json`. `manifest.json` and
 `manifest-update.json` are generated separately, by `release.yml` itself,
 not by this container (they're pure text, no build output needed) — so
 there's nothing to reproduce-and-compare for those two, only to diff against
 the published copy.
+
+Tags released before `build.sh` became board-aware used its old two-argument
+invocation and the unsuffixed `meshcadet-vX.Y.Z-{merged,app}.bin` names; when
+rebuilding one of those, check out the tag first (its own script has that
+usage) and compare against that release's `SHA256SUMS`. Already-published
+assets are immutable, and the site flasher still accepts the T-Deck's
+historical unsuffixed names.
 
 **If `docker build` fails to install a pinned `libfreetype6-dev`/
 `fonts-dejavu-core` version** with `Version ... was not found`, Ubuntu has
@@ -130,8 +150,9 @@ version.
 
 ## Verifying the provenance attestation
 
-Every release is attested via `actions/attest-build-provenance` over the ten
-published assets (`meshcadet-vX.Y.Z-merged.bin`, `meshcadet-vX.Y.Z-app.bin`,
+Every release is attested via `actions/attest-build-provenance` over every
+published asset: one `meshcadet-vX.Y.Z-<board>-merged.bin` and
+`meshcadet-vX.Y.Z-<board>-app.bin` per board (`tdeck-plus`, `heltec-v4`),
 `manifest.json`, `manifest-update.json`, `update-meta.json`, `SHA256SUMS` —
 see `docs/adr/0008-nondestructive-update-artifacts.md` for the three assets
 added alongside the original merged-image/`manifest.json`/`SHA256SUMS` set
@@ -140,12 +161,14 @@ ADR-0004 §7/§8 established — plus `NOTICE`, `NotoEmoji-LICENSE.txt`,
 and `DejaVuSans-LICENSE.txt`, attached so the SIL OFL 1.1 condition-2
 obligation that already applied to the git tree also travels with the
 redistributed binaries — see `docs/licensing/DEPENDENCY-AUDIT.md` "Bundled
-font assets").
+font assets"). Pre-per-board releases (and therefore their attestations) keep
+their historical unsuffixed T-Deck names.
 Verify a downloaded asset against GitHub's
 attestation transparency log with the `gh` CLI:
 
 ```sh
-gh attestation verify meshcadet-vX.Y.Z-merged.bin --repo jagoda/meshcadet
+gh attestation verify meshcadet-vX.Y.Z-tdeck-plus-merged.bin --repo jagoda/meshcadet
+gh attestation verify meshcadet-vX.Y.Z-heltec-v4-merged.bin --repo jagoda/meshcadet
 ```
 
 A passing verification proves the file was built by the
@@ -176,9 +199,11 @@ or one whose installed layout doesn't match) will not boot correctly — see
 `firmware/scripts/flash-with-partition-table.sh`'s header comment for the
 full story on why this project's partition table can't just be passed to
 `espflash --partition-table` directly. As of
-`docs/adr/0008-nondestructive-update-artifacts.md`, the app image
-(`meshcadet-vX.Y.Z-app.bin`) is ALSO published standalone, specifically to be
-flashed alone at `0x10000` over a device that already runs a
-layout-compatible MeshCadet build (i.e. an in-place, non-destructive
+`docs/adr/0008-nondestructive-update-artifacts.md`, each board's app image
+(`meshcadet-vX.Y.Z-<board>-app.bin`) is ALSO published standalone,
+specifically to be flashed alone at `0x10000` over a device that already runs
+a layout-compatible MeshCadet build (i.e. an in-place, non-destructive
 upgrade) — that ADR is the compatibility-gate design (`layout_hash`/
-`upgrade_safe`) governing when doing so is safe.
+`upgrade_safe`, shared by both boards because the partition layout is) plus
+the per-board `builds[]` extension to `update-meta.json` governing when doing
+so is safe.

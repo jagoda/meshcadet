@@ -6,10 +6,17 @@
 //! screens/message_view.rs` cannot itself be compiled on the host (the
 //! `firmware` crate cross-compiles for `xtensa-esp32s3-espidf` only), so
 //! this module copies `MessageViewScreenUi`'s markup VERBATIM in full —
-//! every bubble, the header, the Write button — because the deliverable is
+//! the header, the Write button — because the deliverable is
 //! a promotional screenshot of the REAL screen, not a narrow proof of one
-//! mechanism. Imports the REAL `theme.slint` / `motifs.slint` by relative
-//! path (not forked token values or re-derived components).
+//! mechanism. The bubbles themselves are not copied: this rig imports the
+//! shared `MessageBubble` component from
+//! `firmware/src/ui/message_bubble.slint`, the same file `message_view.rs`
+//! imports, and the header band is the shared `StatusBar` from
+//! `firmware/src/ui/status_bar.slint` (the same file the real screen
+//! composes, which is why the header's `SignalMeter`/`BatteryIndicator`
+//! placement can no longer diverge between the two). Imports the REAL
+//! `theme.slint` / `motifs.slint` by relative path (not forked token values
+//! or re-derived components).
 //!
 //! Seeded with a tasteful, OSS-appropriate sample conversation (space
 //! theme, no PII, no internal vernacular) — see
@@ -31,265 +38,204 @@ pub const HEIGHT: u32 = 240;
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
-    import { CometOnNotify, RocketOnSend, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
-    import { SignalMeter } from "../../firmware/src/ui/signal_meter.slint";
-    import { BatteryIndicator } from "../../firmware/src/ui/battery_indicator.slint";
-
-    // Verbatim copy of `message_view.rs`'s markup — see this file's module
-    // doc for why a copy (not an import) is used here.
+    import { StatusBar } from "../../firmware/src/ui/status_bar.slint";
+    import { MessageBubble } from "../../firmware/src/ui/message_bubble.slint";
+    import { RocketOnSend, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
 
     struct MessageEntry {
-        text:         string,
-        from_name:    string,
-        time_str:     string,
-        is_ours:      bool,
+        text:           string,
+        from_name:      string,
+        time_str:       string,
+        is_ours:        bool,
         // Tri-state delivery status: 0 = Pending (grey), 1 = Acked (blue),
-        // 2 = Undelivered (red) — mirrors `message_view.rs`'s
-        // `MessageEntry.delivery_state` (see that file's doc); this rig was
-        // previously a `bool acked` field, which structurally couldn't
-        // represent the Undelivered state at all (meshcadet-dm-room-
-        // delivery-state-model landed the tri-state on the real screen
-        // without this rig being updated to match).
+        // 2 = Undelivered (red) — see `firmware_core::ui::message_view::
+        // MessageItem::delivery_state`'s doc for why this crosses the Rust/
+        // Slint boundary as a plain `int` rather than a Rust enum.
         delivery_state: int,
-        mention_tier: int,
+        mention_tier:   int,
     }
 
-    component MessageBubble {
-        in property <string>  text;
-        in property <string>  from_name;
-        in property <string>  time_str;
-        in property <bool>    is_ours;
-        in property <int>     delivery_state;
-        in property <int>     mention_tier;
+    // A single message row (bubble + ack + timestamp) is `MessageBubble`
+    // from `ui/message_bubble.slint` — extracted so a portrait frame can
+    // compose the SAME bubble with different gutters/type sizes instead of
+    // forking this markup. Every dimension it needs defaults to the value
+    // that used to be hard-coded here, so this screen still renders
+    // byte-identically (proven by the `ui_sim` golden-framebuffer gate with
+    // no golden update).
 
-        height: content.preferred-height;
-
-        content := HorizontalLayout {
-            alignment: is_ours ? end : start;
-            padding-left:  is_ours ? 48px : 8px;
-            padding-right: is_ours ? 8px  : 48px;
-
-            VerticalLayout {
-                spacing: 2px;
-
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 6px;
-
-                    Rectangle {
-                        background: mention_tier == 2
-                            ? #0d3a52
-                            : (is_ours ? Theme.nebula-violet : Theme.surface-raised);
-                        border-radius: 10px;
-                        border-width: mention_tier == 0 ? 0px : (mention_tier == 2 ? 2px : 1px);
-                        border-color: Theme.brand-signal;
-
-                        HorizontalLayout {
-                            padding-left: 20px;
-                            padding-right: 20px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-
-                            if from_name == "" : Text {
-                                text: text;
-                                font-size: Theme.size-body;
-                                color: Theme.text-primary;
-                                wrap: word-wrap;
-                            }
-                            if from_name != "" : HorizontalLayout {
-                                spacing: 4px;
-
-                                Text {
-                                    text: from_name + ":";
-                                    font-size: Theme.size-body;
-                                    font-weight: 700;
-                                    color: Theme.text-primary;
-                                }
-
-                                Text {
-                                    text: text;
-                                    font-size: Theme.size-body;
-                                    color: Theme.text-primary;
-                                    wrap: word-wrap;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                    }
-
-                    if is_ours : Text {
-                        text: "✓";
-                        font-size: Theme.size-caption;
-                        color: delivery_state == 1 ? Theme.brand-signal : (
-                            delivery_state == 2 ? Theme.alert : Theme.text-secondary
-                        );
-                        animate color { duration: 150ms; easing: ease-out; }
-                    }
-                }
-
-                Text {
-                    text: time_str;
-                    font-size: Theme.size-caption;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: right;
-                }
-            }
-        }
-    }
-
-    // See `message_view.rs`'s identical component for the edge-alignment
-    // mission's rationale (highlight hugs the glyph, touch target unchanged).
-    component HeaderIconButton {
-        in property <string> icon;
-        in property <color>  icon_color: Theme.text-secondary;
-        in property <length> icon_size: Theme.size-title;
-        callback clicked;
-
-        Rectangle {
-            x: 0px;
-            width: min(parent.width, icon_size + 12px);
-            height: parent.height;
-            background: touch.has-hover ? Theme.surface-raised : transparent;
-            animate background { duration: 120ms; easing: ease-out; }
-            Text {
-                text: icon;
-                font-size: icon_size;
-                color: icon_color;
-                horizontal-alignment: left;
-                vertical-alignment: center;
-            }
-        }
-        touch := TouchArea {
-            width: parent.width;
-            height: parent.height;
-            clicked => { root.clicked(); }
-        }
-    }
-
-    export component MessageViewPromoUi inherits Window {
-        width: 320px;
-        height: 240px;
+    export component MessageViewScreenUi inherits Window {
+        // Root WindowItem size comes from the platform-set logical frame
+        // (`MinimalSoftwareWindow::set_size`). Do not pin 320x240 here: a
+        // Window root has no `parent`, and orientation changes must reflow.
         background: Theme.bg-space;
 
+        // ── One-shot screen-entry animation ──
+        // `MessageViewScreen::new()` (`ui/mod.rs::navigate_to_message_view`)
+        // constructs a FRESH `MessageViewScreenUi` every time the user
+        // (re-)enters a thread, so this `init =>` fade-in fires exactly once
+        // per visit — same mechanism as `contact_list.rs`'s `content_opacity`
+        // (see that file's doc). `PropertyAnimation::iteration-count` defaults
+        // to 1 (not infinite), so it plays once and holds its end state.
         in-out property <float> content_opacity: 0;
         animate content_opacity { duration: 200ms; easing: ease-out; }
         init => { content_opacity = 1; }
 
+        // ── Comet-on-notify trigger ── Retriggerable one-shot, same `play`-property
+        // contract as every other `motifs.slint` motion helper. Rust flips
+        // this `false -> true` from `MessageViewScreen::set_messages` the
+        // first time this thread's received-message count genuinely
+        // increases while this screen instance is showing — see this file's
+        // module doc, "Outer-space theme" section, for the full firing rule.
+        // Deliberately never reset back to `false` from Rust within one
+        // instance: `MessageViewScreen::new()` (`ui/mod.rs::
+        // navigate_to_message_view`) builds a FRESH `MessageViewScreenUi`
+        // every time the user (re-)enters a thread (same fact
+        // `content_opacity` above already relies on), so the property's
+        // declared `false` default IS the re-arm for the next visit.
         in-out property <bool> notify_trigger: false;
+
+        // Drives the Write button's `RocketOnSend` one-shot (see module
+        // doc's "Outer-space theme" section for why this fires from Write,
+        // not a screen-local Send) — flipped `true` inline in the Write
+        // button's own `clicked` handler below, and auto-reset back to
+        // `false` by the sibling `Timer` once the fired-state animation has
+        // settled (mirrors `compose.rs`'s identical reset Timer).
         in-out property <bool> rocket_trigger: false;
 
         in property <string>          contact_name;
         in property <[MessageEntry]>  messages;
         // Repeater signal-meter reading (ADR-0010): 0 = direct-only,
-        // 1..=5 = bars. See `SignalMeter`'s embedding below.
+        // 1..=5 = bars. Pushed by `MessageViewScreen::set_signal_level`; see
+        // `SignalMeter`'s embedding below.
         in property <int>             signal_level: 0;
-        // Coarse battery-level bucket (`meshcadet-battery-glanceable-
-        // indicator`): 0 = Unknown, 1 = Charging, 2..=5 =
-        // Critical/Low/Medium/High. See `BatteryIndicator`'s embedding below.
+        // Coarse battery-level bucket (`meshcadet-battery-soc-filtering` /
+        // `meshcadet-battery-glanceable-indicator`): 0 = Unknown, 1 =
+        // Charging, 2..=4 = Low/Partial/Full. Pushed by
+        // `MessageViewScreen::set_battery_level`; see `BatteryIndicator`'s
+        // embedding below.
         in property <int>             battery_level: 0;
+        // Shared full-window starfield texture, set once by Rust right after
+        // construction (`ui::backdrop_asset::shared_backdrop_image()`) — see
+        // that module's doc for why this isn't a `SpaceBackdrop` default.
 
         callback back_pressed;
         callback compose_pressed;
 
+        // Auto-reset for `rocket_trigger` — identical mechanism and duration
+        // to `compose.rs`'s Send-button Timer (see that file's doc for the
+        // "self-disabling one-shot" rationale): `running` tracks the trigger
+        // itself, so arming it starts the timer and the instant it fires and
+        // clears the trigger back to `false`, `running` follows it back down
+        // — no separate "armed" bookkeeping needed.
         Timer {
             interval: 500ms;
             running: root.rocket_trigger;
             triggered => { root.rocket_trigger = false; }
         }
 
+        // Pin the message list to the newest entry.  `flick.viewport-height`
+        // auto-binds to the content VerticalLayout's min-height (Slint's
+        // Flickable pass), so once messages/layout have settled this clamps
+        // viewport-y to the bottom-most scroll offset.  Called from Rust right
+        // after `set_messages()` — i.e. on every new-message arrival and on
+        // view entry — so the newest message is always in view without
+        // requiring a manual scroll.
         public function scroll_to_bottom() {
             flick.viewport-y = min(0px, flick.height - flick.viewport-height);
         }
 
-        // `SpaceBackdrop` no longer carries a default `source` (production
-        // fan-out feeds it a Rust-shared `Image` instead — see
-        // `firmware/src/ui/backdrop_asset.rs`'s module doc); this
-        // single-consumer host-sim demo binds the literal directly, no
-        // duplication concern applies here.
+        // Trackball roll: nudge the viewport by `delta_px` (positive = toward
+        // the top/older messages, negative = toward the bottom/newer),
+        // clamped to the same bounds `scroll_to_bottom` respects so a roll can
+        // never scroll past either end of the thread.
+        public function scroll_by(delta_px: int) {
+            flick.viewport-y = max(
+                min(0px, flick.height - flick.viewport-height),
+                min(0px, flick.viewport-y + delta_px * 1px),
+            );
+        }
+
+        // Full-window dim starfield backdrop — same z-bottom placement
+        // `admin_menu.rs`'s `SpaceBackdrop` doc establishes, declared first
+        // so it paints behind the header, the message list, and the
+        // bottom Write-button bar below. The message list's `flick`
+        // Flickable carries no fill of its own (only individual
+        // `MessageBubble` rectangles paint), so the backdrop shows through
+        // between bubbles and in the blank area below the last message; the
+        // bottom bar's own background is switched to a translucent wash
+        // (see that Rectangle below) so the backdrop shows behind AND below
+        // the Write button too, by deliberate design. `source` comes from
+        // `backdrop_image` above, not a component default — see
+        // `backdrop_asset.rs`.
         SpaceBackdrop { source: @image-url("../../firmware/assets/space/starfield_full.png"); }
 
         VerticalLayout {
+            // Screen-entry one-shot fade-in — see `content_opacity`'s doc above.
             opacity: content_opacity;
 
-            Rectangle {
-                height: 36px;
-                background: Theme.surface;
-
-                HorizontalLayout {
-                    // See `message_view.rs`'s identical header for the
-                    // edge-alignment mission's 6px/6px convention.
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
-
-                    HeaderIconButton {
-                        // 64px (was 44px) — widened in lockstep with the
-                        // balancing spacer below; see `message_view.rs`'s
-                        // identical widen for the pixel math.
-                        width: 64px;
-                        icon: "‹";
-                        icon_size: Theme.size-display;
-                        icon_color: Theme.brand-signal;
-                        clicked => { root.back_pressed(); }
-                    }
-
-                    Text {
-                        text: contact_name;
-                        font-size: Theme.size-body-lg;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        horizontal-stretch: 1.0;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    // Right-pinned pair — see `message_view.rs`'s identical
-                    // spacer for the edge-alignment mission's rationale.
-                    Rectangle {
-                        width: 64px; height: 36px;
-                        BatteryIndicator {
-                            battery-level: root.battery_level;
-                            width: 14px;
-                            height: 9px;
-                            x: parent.width - self.width;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        SignalMeter {
-                            signal-level: root.signal_level;
-                            width: 16px;
-                            height: 14px;
-                            x: parent.width - self.width - 14px - 2px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
-
-                CometOnNotify {
-                    x: 0px;
-                    y: parent.height - 14px;
-                    play: root.notify_trigger;
-                }
+            // ── Header bar ──────────────────────────────────────────────────
+            // Shared `StatusBar` (`ui/status_bar.slint`) — extracted so a
+            // portrait frame can compose the same band with different
+            // numbers instead of forking this markup. Every value below is
+            // this screen's pre-extraction one, so the band renders
+            // byte-identically; the band/edge-alignment/balancing-spacer
+            // rationale that used to live in comments here (and the
+            // `HeaderIconButton` component it fed) now lives in that
+            // component's module doc.
+            //
+            // This screen's own choices: a 64px leading slab (widened in
+            // lockstep with the 64px trailing balance spacer so the centred
+            // title stays centred — every other band here is 44px), a
+            // hover highlight that hugs the glyph rather than the whole
+            // slab, and the notify comet. The
+            // `SignalMeter`/`BatteryIndicator` pair lives inside the
+            // trailing spacer's 64px column, pinned to its right edge,
+            // which is where it already was.
+            StatusBar {
+                title: contact_name;
+                back-width: 64px;
+                trailing-width: 64px;
+                // `message_view`'s chevron sits in a glyph-hugging box
+                // (`HeaderIconButton`'s old `min(parent.width, icon_size +
+                // 12px)`), not the full 64px slab — see that property's doc.
+                back-highlight-width: 34px;
+                back-highlight-fill: Theme.surface-raised;
+                show-comet: true;
+                comet-play: root.notify_trigger;
+                signal-level: root.signal_level;
+                battery-level: root.battery_level;
+                back_pressed => { root.back_pressed(); }
             }
 
+            // ── Message list ──────────────────────────────────────────────────
             flick := Flickable {
                 vertical-stretch: 1.0;
                 VerticalLayout {
                     padding: 4px;
                     for m[i] in messages : MessageBubble {
-                        text:         m.text;
-                        from_name:    m.from_name;
-                        time_str:     m.time_str;
-                        is_ours:      m.is_ours;
+                        text:           m.text;
+                        from_name:      m.from_name;
+                        time_str:       m.time_str;
+                        is_ours:        m.is_ours;
                         delivery_state: m.delivery_state;
-                        mention_tier: m.mention_tier;
+                        mention_tier:   m.mention_tier;
                     }
                 }
             }
 
+            // ── Compose button ────────────────────────────────────────────────
+            // Bar fill switched from opaque `Theme.bg-space` to the same
+            // translucent `Theme.surface` wash `contact_list.rs`'s header
+            // uses — so the full-window `SpaceBackdrop` above shows behind
+            // AND below the "✏ Write" button, not just in the message list
+            // above it. The button itself keeps its own opaque
+            // `brand-signal`/`brand-signal-bright` pill fill, unchanged, so
+            // tap-target contrast is unaffected.
             Rectangle {
                 height: 40px;
                 background: Theme.surface.with-alpha(0.55);
 
+                // Top separator (per-side borders aren't a Slint property)
                 Rectangle {
                     y: 0px;
                     height: 1px;
@@ -324,6 +270,10 @@ slint::slint! {
                             }
                         }
 
+                        // Floats above the button on its own explicit x/y —
+                        // does not perturb this Rectangle's fixed 120x28 size
+                        // or the action bar's HorizontalLayout flow (mirrors
+                        // `compose.rs`'s identical Send-button placement).
                         RocketOnSend {
                             x: parent.width / 2 - self.width / 2;
                             y: -20px;
@@ -379,7 +329,7 @@ impl Platform for MessageViewPromoPlatform {
 /// ensure exactly one [`MessageViewPromoFrame::new`] runs per process.
 pub struct MessageViewPromoFrame {
     window: Rc<MinimalSoftwareWindow>,
-    ui: MessageViewPromoUi,
+    ui: MessageViewScreenUi,
 }
 
 impl MessageViewPromoFrame {
@@ -393,8 +343,8 @@ impl MessageViewPromoFrame {
         .expect("Slint platform already set in this process");
         crate::register_device_font(&window);
 
-        let ui = MessageViewPromoUi::new().expect("MessageViewPromoUi::new");
-        ui.show().expect("MessageViewPromoUi::show");
+        let ui = MessageViewScreenUi::new().expect("MessageViewScreenUi::new");
+        ui.show().expect("MessageViewScreenUi::show");
 
         MessageViewPromoFrame { window, ui }
     }

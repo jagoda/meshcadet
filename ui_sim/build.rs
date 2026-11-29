@@ -247,13 +247,37 @@ fn build_emoji_font() {
 /// font instead of the full device font, to isolate a single mechanism —
 /// see each of those modules' own doc comments. **Update this list — and
 /// the checklist — whenever a new promo/host-sim screenshot rig is added.**
+///
+/// Every one of `ui_sim`'s twelve `cargo run --bin` rigs is now covered: the
+/// five promo screenshots (`contact_list_promo`, `message_view_promo`,
+/// `compose_promo`, `splash_promo`, and `groups_promo`, which reuses
+/// `contact_list_promo`'s module), the host-sim proof rigs (`lib.rs`'s
+/// `HostSimUi`, `compose_send`, `gps_status_rows`, `list_pane_backdrop`,
+/// `motif_library`/`space_backdrop`, `splash_lineart`), and `lock_screen`.
+/// This is what makes the golden-framebuffer gate
+/// (`tests/golden_framebuffers.rs`) host-independent: every gated rig
+/// resolves its text through the same real device font, never through the
+/// build host's fontconfig.
 fn lint_font_provisioning() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 
     const ENTRYPOINTS: &[&str] = &[
+        "src/lib.rs",
         "src/contact_list_promo.rs",
         "src/message_view_promo.rs",
+        "src/message_view_portrait_promo.rs",
+        "src/pin_entry_portrait_promo.rs",
+        "src/lock_portrait_promo.rs",
+        "src/gps_status_portrait_promo.rs",
+        "src/admin_menu_portrait_promo.rs",
+        "src/splash_portrait_promo.rs",
+        "src/unprovisioned_portrait_promo.rs",
         "src/compose_promo.rs",
+        "src/compose_heltec_promo.rs",
+        "src/compose_send.rs",
+        "src/gps_status_rows.rs",
+        "src/list_pane_backdrop.rs",
+        "src/motif_library.rs",
         "src/splash_promo.rs",
         "src/lock_screen.rs",
         "src/splash_lineart.rs",
@@ -270,40 +294,53 @@ fn lint_font_provisioning() {
             )
         });
 
-        let register_pos = src.find("register_device_font(");
-        let show_pos = src.find(".show().expect(");
+        // Match the CALL shape (`register_device_font(&window)`), not the
+        // function definition in `src/lib.rs` — otherwise the definition
+        // itself would satisfy the lint for that file even if a rig stopped
+        // calling it.
+        let registers: Vec<usize> = src
+            .match_indices("register_device_font(&")
+            .map(|(pos, _)| pos)
+            .collect();
+        let shows: Vec<usize> = src
+            .match_indices(".show().expect(")
+            .map(|(pos, _)| pos)
+            .collect();
 
-        match (register_pos, show_pos) {
-            (Some(r), Some(s)) if r < s => {
-                // OK: registered before the UI is shown.
+        if shows.is_empty() {
+            panic!(
+                "font-provisioning lint: {rel} calls `register_device_font` or is \
+                 supposed to, but this lint could not find an expected \
+                 `.show().expect(` render call — update `lint_font_provisioning` \
+                 in build.rs if this rig's render-call shape changed."
+            );
+        }
+
+        // One registration per shown UI, before that `.show()`. Walking both
+        // offset lists in order means a multi-frame file (`motif_library.rs`
+        // constructs both `MotifLibraryFrame` and `SpaceBackdropFrame`) must
+        // register for BOTH, not just the first — a single early call cannot
+        // configure a second window created later.
+        let mut boundary = 0usize;
+        for (index, &show_pos) in shows.iter().enumerate() {
+            let registered = registers.iter().any(|&r| r >= boundary && r < show_pos);
+            if !registered {
+                panic!(
+                    "font-provisioning lint: {rel}'s UI #{} (`.show()` at byte \
+                     offset {show_pos}) has no `register_device_font(...)` call \
+                     between the previous shown UI and this one. Without it the \
+                     rig silently relies on the SLINT_EMBED_TEXTURES \
+                     compile-time host-font bake instead of the real on-device \
+                     MeshCadetEmoji bitmap font, which can drop glyphs the \
+                     build host's fontconfig can't resolve with no error \
+                     (splash's 📻, compose's 📤, confirmed 2026-08-23). Add \
+                     `crate::register_device_font(&window);` right after \
+                     `slint::platform::set_platform(...)` and before `Ui::new()`, \
+                     mirroring firmware/src/ui/platform.rs::TDeckPlatform::install.",
+                    index + 1
+                );
             }
-            (None, _) => panic!(
-                "font-provisioning lint: {rel} does not call \
-                 `register_device_font` before rendering — it silently relies \
-                 on the SLINT_EMBED_TEXTURES compile-time host-font bake \
-                 instead of the real on-device MeshCadetEmoji bitmap font, \
-                 which can drop glyphs the build host's fontconfig can't \
-                 resolve with no error (splash's 📻, compose's 📤, confirmed \
-                 2026-08-23). Add `crate::register_device_font(&window);` \
-                 right after `slint::platform::set_platform(...)` and before \
-                 `Ui::new()`, mirroring \
-                 firmware/src/ui/platform.rs::TDeckPlatform::install."
-            ),
-            (Some(_), None) => panic!(
-                "font-provisioning lint: {rel} calls `register_device_font` \
-                 but this lint could not find the expected `.show().expect(` \
-                 render call to confirm registration happens before showing \
-                 the UI — update `lint_font_provisioning` in build.rs if this \
-                 rig's render-call shape changed."
-            ),
-            (Some(r), Some(s)) => panic!(
-                "font-provisioning lint: {rel} calls `register_device_font` \
-                 AFTER `.show()` (byte offset {r} vs {s}) — Slint resolves \
-                 fonts at component-init time, so registering the on-device \
-                 font after the UI is already shown misses text runs \
-                 resolved during init. Move the call to right after \
-                 `slint::platform::set_platform(...)`, before `Ui::new()`."
-            ),
+            boundary = show_pos;
         }
     }
 }

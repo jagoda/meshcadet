@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! GPS driver for LilyGo T-Deck Plus — Quectel L76K or u-blox M10Q GNSS module.
+//! GPS driver for the LilyGo T-Deck Plus and Heltec WiFi LoRa 32 V4 — Quectel
+//! L76K / CM121 / u-blox M10Q GNSS module.
 //!
-//! # Hardware (from LilyGo `examples/UnitTest/utilities.h` and `examples/GPSShield/`)
+//! # Hardware
+//!
+//! T-Deck Plus (from LilyGo `examples/UnitTest/utilities.h` and
+//! `examples/GPSShield/`):
 //!
 //! | Signal | GPIO | Direction |
 //! |--------|------|-----------|
@@ -9,11 +13,68 @@
 //! | GPS RX | 44   | GPS TX → ESP32-S3  |
 //! | Baud rate | 9600 (L76K), 38400 (u-blox M10Q), or 115200 (catch-all) | 8N1, no flow control, probed at boot / cached in NVS |
 //! | Module | Quectel L76K *or* u-blox M10Q | GNSS receiver — varies unit-to-unit |
+//! | Power/reset | *(none wired)* | The module sits on the always-on rail |
 //!
 //! The T-Deck Plus wires the GPS to UART1 (routed to GPIO43/44 via the GPIO
 //! matrix).  UART0 (console) is redirected to USB-Serial-JTAG via
 //! `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` in `sdkconfig.defaults` so that
 //! GPIO43/44 are exclusively available to the GPS UART.
+//!
+//! Heltec WiFi LoRa 32 V4 R2 (8-pin SH1.25 GNSS socket; pins from the board
+//! table's `Role::Gnss*` rows, levels from `firmware_core::board::
+//! GnssPowerLines`):
+//!
+//! | Signal | GPIO | Active level | Driven by |
+//! |--------|------|--------------|-----------|
+//! | GNSS TX (ESP → module RX) | 38 | — | UART1 |
+//! | GNSS RX (module TX → ESP) | 39 | — | UART1 |
+//! | GNSS enable (module VCC gate) | 34 | **LOW = powered** | `crate::gnss_power`, once at boot, held |
+//! | GNSS reset | 42 | **LOW = held in reset** | `crate::gnss_power`, boot pulse only |
+//! | GNSS standby / wake | 40 | **LOW = standby, HIGH = awake** | `crate::gnss_power`, follows the duty window |
+//! | GNSS PPS | 41 | — | *(unwired — see the module doc's PPS note)* |
+//!
+//! # Heltec V4: power model, and why it is not a power cycle
+//!
+//! The Heltec gates the module's VCC through a P-channel MOSFET on
+//! `Role::GnssEn` — OpenELAB's V4 schematic walk-through names the part
+//! (Q7, AO3401A) and the drain path to the GNSS connector's VDD pin, and
+//! Meshtastic issue #8310 documents the resulting active-LOW inversion — and
+//! adds reset and standby/wake lines. None of the three was driven before, so
+//! on that board the receiver never powered up and the UART was silent forever
+//! (`FixState::NoSignal`, GPS screen "never").
+//!
+//! Enable is asserted **once, at boot, and held**; standby is what follows the
+//! duty cycle. Cutting enable instead would drop the module's VCC and lose its
+//! aiding state (ephemeris/almanac/RTC), forcing a cold TTFF — tens of seconds
+//! to minutes — on every wake, which the 30 s/150 s window could never ride
+//! out. Standby keeps the receiver's state alive at roughly 0.5–0.6 mA instead
+//! of the ~20–30 mA of continuous tracking, so a wake is a hot start. See
+//! `firmware_core::gnss_power`'s module doc for the sources behind that.
+//!
+//! The sequence itself (reset held → enable → settle → awake → reset pulse →
+//! settle → *then* UART) is data in
+//! `firmware_core::gnss_power::bring_up_plan`, executed by
+//! `crate::gnss_power::GnssPowerControl::bring_up` from `main.rs` before UART1
+//! is even constructed.
+//!
+//! # Heltec V4: module identification
+//!
+//! The board's socket is documented for an L76K but ships with L76K- or
+//! CM121-class receivers, so this driver does **not** key the init sequence off
+//! a baud-rate guess there (the T-Deck still does, unchanged). Heltec boots
+//! listen first and send nothing when GGA/RMC is already arriving, escalating
+//! `$PCAS` (CASIC/L76K) then `$PUBX,40` (u-blox) only while the receiver is
+//! silent — see `heltec_identify_and_init`.
+//!
+//! # PPS (GPIO41 on the Heltec)
+//!
+//! Not wired, deliberately: the driver's clock story is RMC date/time plus
+//! `settimeofday`, whose accuracy need is second-scale (telemetry timestamps,
+//! history ordering). A PPS input would add a GPIO interrupt and a
+//! pulse-counting path that no current consumer needs, and would buy only
+//! sub-second absolute-time accuracy. Revisit if a timing/RTT feature appears;
+//! `Role::GnssPps` is already claimed in the board table, so wiring it later is
+//! additive.
 //!
 //! # Baud-rate probing + caching
 //!
@@ -77,6 +138,13 @@
 //! window, the UART is not read (the L76K continues emitting NMEA on its own;
 //! bytes accumulate in the ESP32-S3 UART hardware FIFO and are discarded when
 //! the window reopens).
+//!
+//! On a board that wires the module's standby line (Heltec V4 — see the
+//! hardware section), that line follows the window: asserted (module idle) for
+//! the QUIET interval and released (awake) at the start of each ACTIVE one, so
+//! the receiver stops burning acquisition current between samples without
+//! losing its ephemeris. The T-Deck has no such line and its behaviour is
+//! unchanged — `self.power` is `None` there and no GPIO is written.
 //!
 //! # Cached fix
 //!
@@ -174,6 +242,10 @@
 use esp_idf_hal::{delay::FreeRtos, uart::UartDriver, units::Hertz};
 use esp_idf_svc::nvs::{EspNvsPartition, NvsDefault};
 
+use firmware_core::gnss_power::{legacy_init_family, InitFamily};
+#[cfg(feature = "board-heltec-v4")]
+use firmware_core::gnss_power::{heltec_init_step, InitStep, NmeaPreflight};
+
 use crate::gps_baud_store;
 use crate::pm::ApbFreqMaxLock;
 
@@ -191,13 +263,13 @@ pub use firmware_core::gps::*;
 
 // ── Pin constants ─────────────────────────────────────────────────────────────
 //
-// TX/RX pin numbers are NOT expressed as constants here: esp-idf-hal exposes
-// each GPIO as a distinct compile-time type (`peripherals.pins.gpio43`, not a
-// runtime-indexable `u32`), so the wiring in `main.rs::run()` and the doc
-// example below necessarily hardcode `gpio43`/`gpio44` field names — a loose
-// `u32` constant could never be substituted there and would just be dead
-// weight. The pin table in the module doc comment above is the source of
-// truth for the numbers; `GPS_BAUD`/`GPS_BAUD_CANDIDATES` below ARE wired
+// TX/RX pin numbers are NOT expressed as constants here, and no longer
+// anywhere in `firmware/src`: the wiring is a board fact owned by
+// `firmware_core::board`'s T-Deck Plus claim table (`Role::GnssTx` /
+// `Role::GnssRx`) and bound to hardware by `crate::board_pins`. This module
+// receives the constructed `UartDriver`, never a pin (ADR-0016 D3 slice (c)).
+// The pin table in the module doc comment above is documentation of that
+// table; `GPS_BAUD`/`GPS_BAUD_CANDIDATES` below ARE wired
 // into the init call since baud rate (unlike a pin) is an ordinary runtime
 // `u32`.
 
@@ -470,6 +542,18 @@ pub struct GpsDriver<'d> {
     active: bool,
     /// Uptime ms when the current period (active or quiet) started.
     period_start_ms: u64,
+    /// The GNSS module's enable/reset/standby lines, when this board wires
+    /// them (`firmware_core::board::GnssPower::Controlled` — the Heltec V4).
+    /// `None` on the T-Deck Plus, which wires none of them and must gain no
+    /// GPIO writes; see `crate::gnss_power` and `firmware_core::gnss_power`.
+    ///
+    /// The driver owns this handle because the standby line must follow the
+    /// ACTIVE/QUIET windows below: it is de-asserted (module awake) for each
+    /// ACTIVE window and asserted (module idle) for each QUIET interval, while
+    /// the enable line stays asserted for the whole run — a VCC power-cycle
+    /// would throw away the receiver's ephemeris and force a cold TTFF on
+    /// every window.
+    power: Option<crate::gnss_power::GnssPowerControl>,
     /// `ESP_PM_APB_FREQ_MAX` lock (meshcadet-power-optimization Phase 7) —
     /// see `crate::pm`'s module doc. Held for the entire ACTIVE window
     /// (constraint P1: the GPS UART's baud divisor is APB-derived) and
@@ -477,13 +561,13 @@ pub struct GpsDriver<'d> {
     /// calls below (`poll`) are two unconditional statements, not a call
     /// through `firmware_core::gps::active_window_pm_lock_action` — that
     /// pure function only *cross-checks* them, via `debug_assert_eq!`,
-    /// against what it would decide; `firmware/Cargo.toml`'s
-    /// `[profile.release]` does not set `debug-assertions = true`, so that
-    /// cross-check compiles out of release firmware entirely. In a release
-    /// build this bracket's correctness is pinned structurally only by
+    /// against what it would decide; `firmware/Cargo.toml` sets
+    /// `debug-assertions = false` in `[profile.dev]` and release does not
+    /// enable them, so that cross-check runs in **no firmware profile**. The
+    /// bracket's correctness is pinned structurally only by
     /// `xtask::pm_apb_lock_gate`'s static guard over the source, plus the
     /// pure function's own host tests against the SAME decision table —
-    /// not by anything the release binary itself runs.
+    /// not by anything the firmware binary itself runs.
     apb_lock: ApbFreqMaxLock,
 
     // ── NMEA line accumulator ─────────────────────────────────────────────────
@@ -542,6 +626,16 @@ impl<'d> GpsDriver<'d> {
     /// any other candidate — see that method's doc and the "Module init
     /// sequences" section above `L76K_INIT_COMMANDS` for why.
     ///
+    /// # Module power/reset lines
+    ///
+    /// `power` is the already-brought-up GNSS control-line handle
+    /// (`crate::gnss_power::GnssPowerControl::bring_up`), which `main.rs` runs
+    /// **before** it opens UART1 — so by the time this constructor probes
+    /// anything, a board that gates its module has already powered it, released
+    /// it from reset and woken it. `None` means the board wires no such lines
+    /// (the T-Deck Plus) or their polarity is unsourced (fail closed); in both
+    /// cases this driver drives no GPIO for power.
+    ///
     /// The driver starts in the ACTIVE state and — per the module doc's "Duty
     /// cycle" section — STAYS active continuously until the first fix is
     /// captured, to minimize cold-start time-to-first-fix. Only after that
@@ -555,8 +649,8 @@ impl<'d> GpsDriver<'d> {
     ///
     /// let uart = UartDriver::new(
     ///     peripherals.uart1,
-    ///     peripherals.pins.gpio43,                        // TX: ESP → GPS
-    ///     peripherals.pins.gpio44,                        // RX: GPS → ESP
+    ///     board_pins::pin(Role::GnssTx),                  // TX: ESP → GPS
+    ///     board_pins::pin(Role::GnssRx),                  // RX: GPS → ESP
     ///     Option::<AnyIOPin>::None,                       // CTS unused
     ///     Option::<AnyIOPin>::None,                       // RTS unused
     ///     &UartConfig::new().baudrate(gps::GPS_BAUD.Hz()), // opened at the first candidate; `new` probes+locks from there
@@ -569,6 +663,7 @@ impl<'d> GpsDriver<'d> {
         now_ms: u64,
         nvs_partition: EspNvsPartition<NvsDefault>,
         apb_lock: ApbFreqMaxLock,
+        power: Option<crate::gnss_power::GnssPowerControl>,
     ) -> Self {
         let cached = gps_baud_store::load_cached_baud(nvs_partition.clone());
         let (detected_baud, baud_confirmed) = match cached {
@@ -607,7 +702,24 @@ impl<'d> GpsDriver<'d> {
             None => (Self::full_probe_and_persist(&uart, nvs_partition.clone()), true),
         };
 
+        // ── Module identification / init selection ───────────────────────────
+        //
+        // The two boards deliberately differ here.
+        //
+        // T-Deck Plus: byte-for-byte the previous behaviour — the init family
+        // follows the detected baud rate and the sequence is ALWAYS sent (that
+        // is the fix for the field "receiver emits zero NMEA sentences"
+        // defect: the L76K's NMEA-output config is in non-volatile storage).
+        //
+        // Heltec V4: listen first, then escalate only while silent — see
+        // `heltec_identify_and_init`. That board's 8-pin GNSS socket is
+        // documented for an L76K but ships with L76K- or CM121-class modules,
+        // so a family-specific command is only sent to a receiver that has not
+        // already identified itself by emitting what this driver parses.
+        #[cfg(not(feature = "board-heltec-v4"))]
         Self::send_init_commands(&uart, detected_baud);
+        #[cfg(feature = "board-heltec-v4")]
+        let detected_baud = Self::heltec_identify_and_init(&uart, &nvs_partition, detected_baud);
 
         // The driver starts ACTIVE (see `active: true` below) — acquire the
         // APB lock to match, per `firmware_core::gps::active_window_pm_lock_
@@ -633,6 +745,7 @@ impl<'d> GpsDriver<'d> {
             last_sat_count: 0,
             active: true,          // start active to obtain first fix quickly
             period_start_ms: now_ms,
+            power,
             apb_lock,
             line_buf: [0u8; 128],
             line_len: 0,
@@ -681,11 +794,24 @@ impl<'d> GpsDriver<'d> {
     /// non-fatal (matches this driver's existing non-fatal posture for GPS
     /// faults).
     fn send_init_commands(uart: &UartDriver, detected_baud: u32) {
-        let (label, commands) = if detected_baud == GPS_BAUD_CANDIDATES[0] {
-            ("L76K", L76K_INIT_COMMANDS)
-        } else {
-            ("u-blox", UBLOX_INIT_COMMANDS)
+        // The baud→family rule (9600 = L76K/CASIC `$PCAS`, everything else =
+        // u-blox `$PUBX`) is a pure function in `firmware_core::gnss_power`, so
+        // the T-Deck's unchanged selection is pinned by a host test rather than
+        // by this call site.
+        let family = legacy_init_family(detected_baud);
+        let label = match family {
+            InitFamily::Casic => "L76K",
+            InitFamily::Ublox => "u-blox",
         };
+        Self::send_commands(uart, label, family.commands());
+    }
+
+    /// The write/pacing loop shared by [`send_init_commands`] (T-Deck, and the
+    /// runtime baud re-probe) and the Heltec path's family-specific sequences.
+    /// Unchanged from the original `send_init_commands`: same 250 ms pacing
+    /// ([`GPS_INIT_CMD_DELAY_MS`]), same short-write/failure logging, same
+    /// non-fatal posture.
+    fn send_commands(uart: &UartDriver, label: &str, commands: &[&[u8]]) {
         for (i, cmd) in commands.iter().enumerate() {
             match uart.write(cmd) {
                 Ok(n) if n == cmd.len() => {
@@ -708,6 +834,140 @@ impl<'d> GpsDriver<'d> {
                 }
             }
             FreeRtos::delay_ms(GPS_INIT_CMD_DELAY_MS);
+        }
+    }
+
+    /// Listen on the UART for one rate-probe window and classify what arrived.
+    ///
+    /// The Heltec V4 identification path's only input: no bytes are written, so
+    /// the receiver's state cannot be changed before it has been observed.
+    #[cfg(feature = "board-heltec-v4")]
+    fn listen_preflight(uart: &UartDriver) -> NmeaPreflight {
+        let (buf, len) = collect_probe_bytes(uart, BAUD_PROBE_WINDOW_MS);
+        NmeaPreflight::from_capture(&buf[..len])
+    }
+
+    /// Heltec V4 only: identify the fitted receiver before speaking to it, then
+    /// choose the init sequence from its *response*.
+    ///
+    /// # Why not the T-Deck's baud-keyed rule
+    ///
+    /// The T-Deck sends `$PCAS` at 9600 and `$PUBX,40` at every other rate,
+    /// unconditionally. On the Heltec the fitted module is not the same
+    /// guaranteed part — Heltec's own connector is documented for a Quectel L76K
+    /// but units ship with L76K- or CM121-class receivers — so speaking a
+    /// family-specific command on a baud-rate guess is an unnecessary risk on a
+    /// receiver that may already be working.
+    ///
+    /// # What this does
+    ///
+    /// 1. **Listen first** ([`Self::listen_preflight`]): one
+    ///    [`BAUD_PROBE_WINDOW_MS`] capture at the already-resolved baud, with no
+    ///    bytes written. A complete, checksum-valid GGA/RMC sentence means the
+    ///    receiver is already emitting exactly what this driver parses, and
+    ///    `firmware_core::gnss_power::heltec_init_step` then returns
+    ///    `Nothing` — nothing is sent at all.
+    /// 2. **Escalate only while silent**: CASIC/L76K `$PCAS` at 9600 (the
+    ///    documented accessory's family), then u-blox `$PUBX,40` at 38400.
+    ///    After each sequence a fresh listen window decides whether that family
+    ///    was the right one; the identified family and the working baud are
+    ///    logged and the baud is persisted to NVS.
+    /// 3. **Give up loudly**: both families tried and still silent means the
+    ///    receiver is powered but not answering — the log says so explicitly so
+    ///    "powered but no NMEA" is not misread as a firmware bug. Falls back to
+    ///    9600 (unpersisted, like the T-Deck's fallback) and reports
+    ///    `FixState::NoSignal` through the ordinary liveness path.
+    ///
+    /// Boot cost: one extra [`BAUD_PROBE_WINDOW_MS`] window on a healthy
+    /// module (the listen), plus the init sequences and a further window each
+    /// only when the module was silent.
+    #[cfg(feature = "board-heltec-v4")]
+    fn heltec_identify_and_init(
+        uart: &UartDriver,
+        nvs_partition: &EspNvsPartition<NvsDefault>,
+        detected_baud: u32,
+    ) -> u32 {
+        let mut baud = detected_baud;
+        let mut preflight = Self::listen_preflight(uart);
+        log::info!(
+            "GNSS: preflight — {} bps for {}ms: any_nmea={} position_nmea={} (GGA/RMC)",
+            baud,
+            BAUD_PROBE_WINDOW_MS,
+            preflight.any_nmea,
+            preflight.position_nmea,
+        );
+        let mut tried: u8 = 0;
+        loop {
+            match heltec_init_step(preflight, tried) {
+                InitStep::Nothing => {
+                    log::info!(
+                        "GNSS: init — GGA/RMC already arriving at {} bps: no init sent \
+                         (an already-emitting receiver is not poked with a \
+                         family-specific command)",
+                        baud,
+                    );
+                    gps_baud_store::save_cached_baud(nvs_partition.clone(), baud);
+                    return baud;
+                }
+                InitStep::Send(family) => {
+                    let family_baud = family.baud();
+                    if family_baud != baud {
+                        if let Err(e) = uart.change_baudrate(Hertz(family_baud)) {
+                            log::warn!(
+                                "GNSS: init — failed to switch UART to {} bps for the {} \
+                                 sequence ({:?}); skipping that family",
+                                family_baud, family.as_str(), e,
+                            );
+                            tried += 1;
+                            continue;
+                        }
+                        let _ = uart.clear_rx();
+                        baud = family_baud;
+                    }
+                    log::info!(
+                        "GNSS: init — no GGA/RMC yet: sending the {} sequence at {} bps",
+                        family.as_str(),
+                        baud,
+                    );
+                    Self::send_commands(uart, family.as_str(), family.commands());
+                    preflight = Self::listen_preflight(uart);
+                    tried += 1;
+                    if preflight.position_nmea {
+                        log::info!(
+                            "GNSS: init — receiver answered the {} sequence at {} bps \
+                             → {} family identified (GGA/RMC flowing)",
+                            family.as_str(),
+                            baud,
+                            family.as_str(),
+                        );
+                        gps_baud_store::save_cached_baud(nvs_partition.clone(), baud);
+                        return baud;
+                    }
+                }
+                InitStep::GiveUp => {
+                    log::warn!(
+                        "GNSS: init — the module is POWERED but silent after both init \
+                         families (CASIC/L76K $PCAS at 9600, u-blox $PUBX at 38400). Treat \
+                         this as a module/antenna/wiring fault, NOT a firmware fault; \
+                         FixState will report NoSignal until traffic is observed.",
+                    );
+                    log::warn!(
+                        "GNSS: init — if this board's module power gate is not in fact the \
+                         sourced active level, the receiver never powered up; check the \
+                         GNSS line levels in firmware_core::board::GnssPowerLines.",
+                    );
+                    if baud != GPS_BAUD_CANDIDATES[0] {
+                        if let Err(e) = uart.change_baudrate(Hertz(GPS_BAUD_CANDIDATES[0])) {
+                            log::warn!(
+                                "GNSS: init — failed to restore fallback baud {} bps ({:?})",
+                                GPS_BAUD_CANDIDATES[0], e,
+                            );
+                        }
+                        baud = GPS_BAUD_CANDIDATES[0];
+                    }
+                    return baud;
+                }
+            }
         }
     }
 
@@ -938,6 +1198,14 @@ impl<'d> GpsDriver<'d> {
     ///   — before the first fix, the window never closes on its own).
     /// - QUIET → ACTIVE when `now_ms - period_start_ms ≥ GPS_QUIET_INTERVAL_MS`.
     ///
+    /// Each transition also moves the module's standby line, on boards that
+    /// wire one: asserted (module idle) going into QUIET, released (module
+    /// awake) coming out of it, with the UART's stale bytes and any
+    /// half-received sentence discarded at the boundary so a pre-idle sentence
+    /// cannot be reported as a fresh fix. A board with no standby line (the
+    /// T-Deck Plus) holds no power handle, so none of that runs and its
+    /// behaviour is unchanged.
+    ///
     /// Also runs the NVS-baud-cache self-heal check (see
     /// [`maybe_reprobe_stale_cached_baud`](Self::maybe_reprobe_stale_cached_baud))
     /// on every call; a no-op after the first boot or two once the cache is
@@ -987,6 +1255,22 @@ impl<'d> GpsDriver<'d> {
                 self.apb_lock.release();
                 self.active = false;
                 self.period_start_ms = now_ms;
+                // Module idle for the whole QUIET interval (Heltec only): the
+                // receiver keeps its ephemeris/RTC while in standby, so the next
+                // ACTIVE window is a hot start instead of a cold one. A board
+                // with no standby line (the T-Deck) holds `None` here and this
+                // is a no-op — no GPIO is written.
+                if let Some(power) = self.power.as_mut() {
+                    power.set_sampling(true, false);
+                }
+                if self.power.is_some() {
+                    // A half-received sentence must not survive a module that is
+                    // about to be idled: the resumed stream would append to it
+                    // and yield one merged, unparseable line. (The T-Deck keeps
+                    // its exact previous behaviour — its module is never idled
+                    // and its stream is continuous.)
+                    self.line_len = 0;
+                }
                 log::debug!("GPS: active window closed — entering quiet interval");
             }
         } else {
@@ -1000,6 +1284,19 @@ impl<'d> GpsDriver<'d> {
                 self.apb_lock.acquire();
                 self.active = true;
                 self.period_start_ms = now_ms;
+                // Wake the module (Heltec only) before the first byte of this
+                // window is read. Releasing the wake line returns the L76K to
+                // Continuous mode with its aiding state intact; the next NMEA
+                // burst follows within about a second, well inside the window.
+                if let Some(power) = self.power.as_mut() {
+                    power.set_sampling(false, true);
+                    // Drop anything received before the module was idled: those
+                    // sentences are up to a QUIET interval old, and `parse_line`
+                    // stamps whatever it parses with `now_ms` — replaying them
+                    // would report a stale fix as fresh.
+                    let _ = self.uart.clear_rx();
+                    self.line_len = 0;
+                }
                 log::debug!("GPS: quiet interval done — opening active window");
             }
         }

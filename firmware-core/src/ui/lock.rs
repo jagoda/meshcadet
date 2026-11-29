@@ -17,7 +17,10 @@
 //! - [`idle_lock_due`] — plan D1's idle→lock decision, off the same
 //!   `last_activity_ms` clock the screen-sleep check already uses.
 //! - [`boots_locked`] — plan D4's "if the lock is enabled, the device boots
-//!   locked" rule, trivial but pinned so a caller can't get it backwards.
+//!   locked" rule, now also requiring that a lock PIN exists (see its own
+//!   doc for the field lockout that made the enable flag alone unsafe), plus
+//!   [`lock_enabled_without_pin`] to name that inconsistent state for the
+//!   caller's boot warning.
 //! - [`LockAttemptState`] / [`lockout_seconds_after_failure`] /
 //!   [`unlock_attempt_allowed`] / [`attempt_unlock`] — plan D4's in-RAM-only
 //!   escalating backoff and the unlock transition itself.
@@ -59,8 +62,77 @@ pub fn idle_lock_due(
 /// (plan D4: "If the lock is enabled, the device boots locked" — no wipe,
 /// no grace window; a reboot is the anti-brute-force property this control
 /// actually has, so it must not have a silent bypass).
-pub fn boots_locked(lock_enabled: bool) -> bool {
-    lock_enabled
+///
+/// The enable flag ALONE is deliberately not enough. The lock screen verifies
+/// against the *screen-lock* PIN, and the admin PIN deliberately does not
+/// unlock it (see `lock_store`'s and `ui::mod`'s lock docs), so
+/// `lock_pin_len == 0` with the enable bit set is a state no entered PIN can
+/// ever satisfy. That combination reached a shipped device in the field: an
+/// owner enabled the lock from the admin menu without ever setting a lock
+/// PIN, and the device booted to an unsatisfiable lock screen, recoverable
+/// only over USB. Requiring both facts here means such a device (only
+/// reachable on a build predating this fence — the menu/refusal and the
+/// admin-server rejection now make it unreachable) comes up UNLOCKED; the
+/// caller logs [`lock_enabled_without_pin`] as a warning so the owner can fix
+/// the config instead of being trapped.
+pub fn boots_locked(lock_enabled: bool, lock_pin_len: u8) -> bool {
+    lock_enabled && lock_pin_len > 0
+}
+
+/// Whether the persisted lock config is the inconsistent one
+/// [`boots_locked`] must not act on: the lock is enabled, but no lock PIN
+/// exists to satisfy the lock screen.
+///
+/// Exists so the boot caller can log a WARNING naming the inconsistency
+/// rather than silently booting unlocked with the enable bit still set — the
+/// next build that trusted the flag alone would trap the owner again.
+pub fn lock_enabled_without_pin(lock_enabled: bool, lock_pin_len: u8) -> bool {
+    lock_enabled && lock_pin_len == 0
+}
+
+/// Which component owns the single shared Slint window for a given runtime
+/// lock state.
+///
+/// The screen lock is an overlay over `UiRuntime::active_screen` (plan D3),
+/// and all screens share ONE `MinimalSoftwareWindow` with exactly one
+/// current-component slot. The invariant is therefore: **`locked` alone
+/// decides the owner**, never `active_screen`, never which navigation last
+/// completed. While locked the overlay is the drawn component; the retained
+/// `active_screen` component is hidden and cannot receive input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOwner {
+    /// The lock overlay owns the window (`locked == true`).
+    LockOverlay,
+    /// The retained active screen owns the window (`locked == false`).
+    ActiveScreen,
+}
+
+/// The D3 ownership invariant as a pure function: `locked` alone selects the
+/// window owner.
+pub const fn window_owner(locked: bool) -> WindowOwner {
+    if locked {
+        WindowOwner::LockOverlay
+    } else {
+        WindowOwner::ActiveScreen
+    }
+}
+
+/// Whether a NON-INPUT dispatch (splash dismissal, pending-navigation drain,
+/// deferred post-send navigation) may construct or present a screen right
+/// now.
+///
+/// This is the gate `UiRuntime::step()` uses at every such dispatch point.
+/// It is `false` exactly while the lock overlay owns the window: constructing
+/// a screen then would run Slint's `set_component()` and steal the window
+/// from the overlay, leaving `locked == true` while a non-lock screen is
+/// drawn — the phantom-lock bug that pinned the Heltec to the lock's portrait
+/// frame and dropped OSK payloads behind the `!locked` drain gate.
+///
+/// Input paths keep their own explicit `!locked` checks (keyboard,
+/// trackball, OSK); this predicate is for the dispatcher paths that used to
+/// rely on the false "the overlay is current by construction" assumption.
+pub const fn may_construct_screen(locked: bool) -> bool {
+    matches!(window_owner(locked), WindowOwner::ActiveScreen)
 }
 
 // ── D4: escalating brute-force backoff ──────────────────────────────────────
@@ -206,8 +278,91 @@ mod tests {
 
     #[test]
     fn boots_locked_mirrors_the_enable_flag() {
-        assert!(boots_locked(true), "enabled lock must boot locked");
-        assert!(!boots_locked(false), "disabled lock must not boot locked");
+        // Lockout fix: the enable flag alone is NOT enough — the gate also
+        // requires a configured lock PIN. All four combinations are pinned
+        // here so a caller cannot get it backwards again.
+        assert!(
+            boots_locked(true, 4),
+            "enabled lock WITH a PIN must boot locked"
+        );
+        assert!(
+            !boots_locked(true, 0),
+            "enabled lock with NO PIN must boot UNLOCKED (field lockout)"
+        );
+        assert!(
+            !boots_locked(false, 4),
+            "disabled lock must not boot locked even with a PIN stored"
+        );
+        assert!(
+            !boots_locked(false, 0),
+            "disabled lock must not boot locked"
+        );
+    }
+
+    /// The exact field-incident combination: `LOCK_SCREEN_ENABLE` set,
+    /// `lock_pin_len == 0`. Must boot unlocked, never locked.
+    #[test]
+    fn boots_locked_enabled_without_a_pin_is_unlocked() {
+        assert!(!boots_locked(true, 0));
+    }
+
+    /// Enabled + any non-zero PIN length locks — the gate must not require
+    /// the 4-digit wire length specifically; it only asks whether a PIN
+    /// exists at all.
+    #[test]
+    fn boots_locked_enabled_with_a_pin_is_locked() {
+        assert!(boots_locked(true, 1));
+        assert!(boots_locked(true, 4));
+        assert!(boots_locked(true, u8::MAX));
+    }
+
+    /// Disabled never locks, whatever PIN state the store is in.
+    #[test]
+    fn boots_locked_disabled_is_never_locked() {
+        for len in [0u8, 1, 4, u8::MAX] {
+            assert!(!boots_locked(false, len), "pin_len={len}");
+        }
+    }
+
+    /// The boot warning predicate names exactly the inconsistent state the
+    /// gate now tolerates — and nothing else.
+    #[test]
+    fn lock_enabled_without_pin_names_the_inconsistency() {
+        assert!(lock_enabled_without_pin(true, 0));
+        assert!(!lock_enabled_without_pin(true, 4));
+        assert!(!lock_enabled_without_pin(false, 0));
+        assert!(!lock_enabled_without_pin(false, 4));
+    }
+
+    // ── D3 window-ownership invariant ─────────────────────────────────────
+
+    /// While locked, the drawn component is ALWAYS the lock overlay, and no
+    /// non-input dispatch may construct a screen over it. Unlocked, the
+    /// retained active screen owns the window and dispatch is allowed.
+    #[test]
+    fn lock_overlay_owns_the_window_whenever_locked() {
+        assert_eq!(window_owner(true), WindowOwner::LockOverlay);
+        assert!(
+            !may_construct_screen(true),
+            "a non-input dispatch while locked would construct a screen over the overlay,              desynchronising `locked` from what is drawn"
+        );
+
+        assert_eq!(window_owner(false), WindowOwner::ActiveScreen);
+        assert!(
+            may_construct_screen(false),
+            "normal navigation must remain allowed while unlocked"
+        );
+    }
+
+    /// Ownership is a function of `locked` alone: there is no third state in
+    /// which some other screen could legitimately own the window while the
+    /// device reports itself locked.
+    #[test]
+    fn window_ownership_has_no_third_state() {
+        for locked in [false, true] {
+            let owner = window_owner(locked);
+            assert_eq!(owner == WindowOwner::LockOverlay, locked);
+        }
     }
 
     // ── lockout_seconds_after_failure — escalation ladder ───────────────

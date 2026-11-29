@@ -130,17 +130,28 @@ pub fn encode_entry_blob(entry: &HistoryEntry, out: &mut [u8; HISTORY_ENTRY_BLOB
     out[3] = ((entry.timestamp >> 8) & 0xFF) as u8;
     out[4] = ((entry.timestamp >> 16) & 0xFF) as u8;
     out[5] = ((entry.timestamp >> 24) & 0xFF) as u8;
-    out[6] = entry.text_len;
-    let tlen = entry.text_len as usize;
+    // Clamped: `decode_entry_blob` refuses a text_len past the array, and this
+    // is the matching write-side guarantee — a `HistoryEntry` built in memory
+    // with a stale `text_len` cannot persist a slot the loader would reject.
+    out[6] = entry.text_len.min(MAX_HISTORY_TEXT_LEN as u8);
     out[7..7 + MAX_HISTORY_TEXT_LEN].copy_from_slice(&entry.text);
-    // zero-pad any tail already from copy_from_slice; reserved byte
-    let _ = tlen; // text is always MAX_HISTORY_TEXT_LEN bytes in the array
     out[71] = 0x00; // reserved
 }
 
 /// Decode a 72-byte NVS blob into a `HistoryEntry`.
 ///
-/// Returns `None` if the msg_type byte is unrecognised.
+/// Returns `None` if the msg_type byte is unrecognised, or if `text_len` is
+/// larger than the [`MAX_HISTORY_TEXT_LEN`] bytes of text the blob actually
+/// carries.
+///
+/// The `text_len` check is a storage-boundary validation, not a wire rule: a
+/// slot read back from the `mc_hist` partition is hostile input (a torn
+/// append, a partially written slot, a slot written by a different build), and
+/// every consumer slices `entry.text[..entry.text_len]`. Without this check a
+/// corrupt slot makes that slice — in the boot-time history hydrate, in the
+/// USB export encoder, or in the room-push dedup path — a bounds-check panic,
+/// i.e. a boot loop on `panic = "abort"` firmware. Refusing the entry is a
+/// clean, per-slot degradation (that one message is skipped).
 pub fn decode_entry_blob(blob: &[u8; HISTORY_ENTRY_BLOB_LEN]) -> Option<HistoryEntry> {
     let sender_hash = blob[0];
     let msg_type = HistoryMsgType::from_u8(blob[1])?;
@@ -149,6 +160,9 @@ pub fn decode_entry_blob(blob: &[u8; HISTORY_ENTRY_BLOB_LEN]) -> Option<HistoryE
         | ((blob[4] as u32) << 16)
         | ((blob[5] as u32) << 24);
     let text_len = blob[6];
+    if text_len as usize > MAX_HISTORY_TEXT_LEN {
+        return None;
+    }
     let mut text = [0u8; MAX_HISTORY_TEXT_LEN];
     text.copy_from_slice(&blob[7..7 + MAX_HISTORY_TEXT_LEN]);
     Some(HistoryEntry {
@@ -186,8 +200,12 @@ pub fn encode_rsp_history_entry(
     is_ours: bool,
     out: &mut [u8],
 ) -> usize {
-    let tlen = entry.text_len as usize;
-    let total = 9 + tlen;
+    // Clamp the stored length against the 64-byte `text` array before it is
+    // used as a slice bound on both `entry.text` and `out`: an entry decoded
+    // from a corrupt flash slot used to be able to panic here. Same clamp the
+    // boot-time hydrate applies (`main.rs`), now enforced in one place.
+    let text_len = (entry.text_len as usize).min(MAX_HISTORY_TEXT_LEN);
+    let total = 9 + text_len;
     if out.len() < total {
         return 0; // caller must provide sufficient buffer
     }
@@ -198,9 +216,9 @@ pub fn encode_rsp_history_entry(
     out[4] = ((entry.timestamp >> 8) & 0xFF) as u8;
     out[5] = ((entry.timestamp >> 16) & 0xFF) as u8;
     out[6] = ((entry.timestamp >> 24) & 0xFF) as u8;
-    out[7] = entry.text_len;
+    out[7] = text_len as u8;
     out[8] = is_ours as u8;
-    out[9..9 + tlen].copy_from_slice(&entry.text[..tlen]);
+    out[9..9 + text_len].copy_from_slice(&entry.text[..text_len]);
     total
 }
 
@@ -396,6 +414,64 @@ mod tests {
         let decoded = decode_entry_blob(&blob).unwrap();
         assert_eq!(decoded.text_len as usize, MAX_HISTORY_TEXT_LEN);
         assert_eq!(&decoded.text[..], &text[..]);
+    }
+
+    /// Storage boundary: a slot read back from the `mc_hist` partition is
+    /// hostile input. Every consumer slices `text[..text_len]`, so a corrupt
+    /// `text_len` byte must be a clean per-slot rejection — never a
+    /// bounds-check panic (a boot loop during history hydrate).
+    #[test]
+    fn blob_text_len_beyond_the_text_array_is_rejected_not_panicked() {
+        for text_len in [MAX_HISTORY_TEXT_LEN as u8 + 1, 65, 128, 0xFF] {
+            let mut blob = [0u8; HISTORY_ENTRY_BLOB_LEN];
+            blob[1] = HistoryMsgType::Dm as u8;
+            blob[6] = text_len;
+            assert!(
+                decode_entry_blob(&blob).is_none(),
+                "text_len {text_len} > {MAX_HISTORY_TEXT_LEN} must be refused"
+            );
+        }
+        // The maximum legal value still decodes.
+        let mut blob = [0u8; HISTORY_ENTRY_BLOB_LEN];
+        blob[1] = HistoryMsgType::Dm as u8;
+        blob[6] = MAX_HISTORY_TEXT_LEN as u8;
+        assert!(decode_entry_blob(&blob).is_some());
+    }
+
+    /// Every possible `text_len` byte yields either a clean rejection or an
+    /// entry whose `text[..text_len]` slice is in bounds.
+    #[test]
+    fn blob_every_text_len_byte_is_a_total_outcome() {
+        for raw in 0u8..=255 {
+            let mut blob = [0u8; HISTORY_ENTRY_BLOB_LEN];
+            blob[1] = HistoryMsgType::Dm as u8;
+            blob[6] = raw;
+            if let Some(entry) = decode_entry_blob(&blob) {
+                assert!(entry.text_len as usize <= entry.text.len());
+                let _ = &entry.text[..entry.text_len as usize];
+            }
+        }
+    }
+
+    /// Write side: an in-memory entry with a stale `text_len` must not write a
+    /// slot the loader refuses, and must not panic the export encoder.
+    #[test]
+    fn encode_clamps_a_stale_text_len_on_both_slot_and_wire_formats() {
+        let mut entry = dm(0x01, 7, b"hi");
+        entry.text_len = 0xFF;
+
+        let mut blob = [0u8; HISTORY_ENTRY_BLOB_LEN];
+        encode_entry_blob(&entry, &mut blob);
+        let decoded = decode_entry_blob(&blob).expect("clamped slot must be loadable");
+        assert_eq!(decoded.text_len as usize, MAX_HISTORY_TEXT_LEN);
+
+        let mut out = [0u8; 9 + MAX_HISTORY_TEXT_LEN];
+        let n = encode_rsp_history_entry(0, &entry, false, &mut out);
+        assert_eq!(n, 9 + MAX_HISTORY_TEXT_LEN);
+        assert_eq!(out[7] as usize, MAX_HISTORY_TEXT_LEN);
+        // And the wire payload decodes back to the clamped length.
+        let (_, round_tripped, _) = decode_rsp_history_entry(&out[..n]).expect("decodes");
+        assert_eq!(round_tripped.text_len as usize, MAX_HISTORY_TEXT_LEN);
     }
 
     // ── Wire export codec ─────────────────────────────────────────────────

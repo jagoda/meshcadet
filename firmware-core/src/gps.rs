@@ -68,6 +68,10 @@ fn hex_digit_value(b: u8) -> Option<u8> {
 /// (the practical NMEA 0183 sentence-length ceiling) and/or before a
 /// `\r`/`\n` terminator.
 ///
+/// Any sentence type counts. Callers that need a specific type use
+/// [`contains_checksum_valid_position_sentence`] or
+/// [`any_checksum_valid_sentence`] directly.
+///
 /// By deliberate design: a bare "`$`-anchored printable-ASCII
 /// span with a `*` in it" test (this function's predecessor,
 /// `looks_like_ascii_nmea`) is not a safe discriminator across three probed
@@ -81,6 +85,32 @@ fn hex_digit_value(b: u8) -> Option<u8> {
 /// has a checksum of 0 and would otherwise trivially "validate" against a
 /// checksum field of `00`.
 pub fn contains_checksum_valid_nmea(bytes: &[u8]) -> bool {
+    any_checksum_valid_sentence(bytes, |_| true)
+}
+
+/// `true` if `bytes` contains a complete, checksum-valid **GGA or RMC**
+/// sentence (the two sentence types [`parse_gga`]/[`parse_rmc_datetime`]
+/// consume), under any talker id (`$GPGGA`, `$GNGGA`, `$GPRMC`, `$GNRMC`, …).
+///
+/// Used by the Heltec V4's boot-time listen-first module identification
+/// (`firmware_core::gnss_power`): "any NMEA" proves the receiver's UART is
+/// talking, but only GGA/RMC proves it is emitting what this driver can use —
+/// a receiver emitting just GSV/GSA still needs its sentence-enable init.
+pub fn contains_checksum_valid_position_sentence(bytes: &[u8]) -> bool {
+    any_checksum_valid_sentence(bytes, is_position_sentence_body)
+}
+
+/// A sentence body (between `$` and `*`) whose 3-character sentence id is
+/// `GGA` or `RMC`. The body starts with a 2-character talker id.
+fn is_position_sentence_body(body: &[u8]) -> bool {
+    body.len() >= 5 && matches!(&body[2..5], b"GGA" | b"RMC")
+}
+
+/// The scan shared by [`contains_checksum_valid_nmea`] and
+/// [`contains_checksum_valid_position_sentence`]: walk every `$`-anchored
+/// span, validate framing + checksum, and stop at the first span whose body
+/// `accept` returns `true` for.
+fn any_checksum_valid_sentence(bytes: &[u8], mut accept: impl FnMut(&[u8]) -> bool) -> bool {
     let mut start = 0usize;
     while start < bytes.len() {
         let Some(rel) = bytes[start..].iter().position(|&b| b == b'$') else {
@@ -106,7 +136,7 @@ pub fn contains_checksum_valid_nmea(bytes: &[u8]) -> bool {
                 if let (Some(&hi), Some(&lo)) = (bytes.get(star_pos + 1), bytes.get(star_pos + 2)) {
                     if let (Some(hi_v), Some(lo_v)) = (hex_digit_value(hi), hex_digit_value(lo)) {
                         let expected = (hi_v << 4) | lo_v;
-                        if nmea_checksum(body) == expected {
+                        if nmea_checksum(body) == expected && accept(body) {
                             return true;
                         }
                     }
@@ -977,6 +1007,54 @@ mod tests {
         assert!(!contains_checksum_valid_nmea(b"$GPGGA,1*4"));
     }
 
+    // ── contains_checksum_valid_position_sentence ─────────────────────────────
+    //
+    // The Heltec V4's listen-first module identification keys off "does the
+    // receiver already emit what this driver PARSES" (GGA/RMC), not "is the
+    // UART talking at all" — a receiver emitting only GSV/GSA must still get
+    // its sentence-enable init.
+
+    #[test]
+    fn position_sentence_predicate_accepts_gga_and_rmc_under_any_talker() {
+        for line in [
+            &b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n"[..],
+            &b"$GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*59"[..],
+            &b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,010180,003.1,W*6D\r\n"[..],
+            &b"$GNRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,010180,003.1,W*73"[..],
+        ] {
+            assert!(contains_checksum_valid_position_sentence(line));
+            assert!(contains_checksum_valid_nmea(line));
+        }
+    }
+
+    #[test]
+    fn position_sentence_predicate_rejects_non_position_sentences() {
+        let gsa = b"$GPGSA,A,3,04,05,,09,12,,,24,,,,,2.5,1.3,2.1*39\r\n";
+        // Saying something is not the same as saying something useful.
+        assert!(contains_checksum_valid_nmea(gsa));
+        assert!(!contains_checksum_valid_position_sentence(gsa));
+    }
+
+    #[test]
+    fn position_sentence_predicate_requires_a_valid_checksum() {
+        assert!(!contains_checksum_valid_position_sentence(
+            b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00"
+        ));
+        assert!(!contains_checksum_valid_position_sentence(b""));
+        assert!(!contains_checksum_valid_position_sentence(b"\x80\x81"));
+    }
+
+    #[test]
+    fn position_sentence_predicate_scans_past_earlier_garbage() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x80\x00 garbage");
+        buf.extend_from_slice(b"$GPGSA,A,3,04,05,,09,12,,,24,,,,,2.5,1.3,2.1*39\r\n");
+        buf.extend_from_slice(
+            b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n",
+        );
+        assert!(contains_checksum_valid_position_sentence(&buf));
+    }
+
     // ── L76K_INIT_COMMANDS ────────────────────────────────────────────────────
     //
     // Regression guard for the no-NMEA defect: each init command must be a
@@ -1134,7 +1212,7 @@ mod tests {
 
     #[test]
     fn parse_gga_gngga_prefix_accepted() {
-        let line = b"$GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*74";
+        let line = b"$GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*59";
         assert!(parse_gga(line).is_some_and(|g| g.coords.is_some()));
     }
 
@@ -1319,7 +1397,7 @@ mod tests {
 
     #[test]
     fn parse_rmc_gnrmc_prefix_accepted() {
-        let line = b"$GNRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,010180,003.1,W*69";
+        let line = b"$GNRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,010180,003.1,W*73";
         assert!(parse_rmc_datetime(line).is_some());
     }
 
