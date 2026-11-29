@@ -138,8 +138,17 @@ record.
 - **No antenna-attached detection.** Nothing in the firmware can tell
   whether an antenna is fitted, so fit one before the first transmit —
   without it the PA dissipates the reflected power.
-- **Notifications are visual only.** The kit has no I2S speaker, so the
-  T-Deck's audible notifier has no counterpart on this board.
+- **Notifications are audible only if you fitted the kit's buzzer.** The kit
+  has no I2S speaker, so the T-Deck's speaker does not apply here — the sound
+  comes from Heltec's buzzer module slotted into one of the expansion box's
+  five rear bays (passive piezo, ~4 kHz resonance, ≤ 5 mA at 3 V; driven as
+  LEDC PWM on GPIO6 at the notification tone frequency, idle low). With the
+  module fitted, the audible events match the T-Deck's exactly (incoming DM,
+  incoming group message, PIN error, PIN success; the ack and telemetry ticks
+  stay muted by default on both boards). With no module fitted nothing sounds
+  and nothing is harmed — the bay's line is a B2B slot, not a load. The
+  firmware only drives that line on the TFT-kit variant: a bare V4 leaves
+  GPIO6 alone.
 - **Transmit is approximately 22 dBm at the antenna, through the FEM — a
   derived figure, not a bench measurement.** The SX1262 is driven at 9 dBm
   into the KCT8103L's PA path; the ~22 dBm figure comes from adding the FEM's

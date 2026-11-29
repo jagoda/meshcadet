@@ -70,8 +70,9 @@ all three in sync.
   boot failure. An on-page **"Which board do I have?"** helper (`#which-board`)
   answers it from the device itself — physical shape and screen orientation,
   keyboard presence, and whether the display was a kit the owner fitted — and
-  names the Heltec build's known gaps (no battery level, visual-only
-  notifications, unverified GPS, no antenna detection) and that no release
+  names the Heltec build's known gaps (no battery level, audible
+  notifications only with the optional kit buzzer fitted, unverified GPS, no
+  antenna detection) and that no release
   publishes a Heltec image yet, rather than leaving them for the user to
   discover after flashing. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
   not CDN-imported — see that file's own header and `flash.js`'s header for

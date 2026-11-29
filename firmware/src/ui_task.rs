@@ -111,7 +111,7 @@ use crate::ui::keyboard::KeyboardDriver;
 use crate::ui::touch::TouchDriver;
 #[cfg(not(feature = "board-heltec-v4"))]
 use crate::ui::trackball::TrackballDriver;
-use crate::ui::{BuzzerDriver, UiCommand, UiEvent, UiRuntime};
+use crate::ui::{Buzzer, UiCommand, UiEvent, UiRuntime};
 
 /// C7: wake on a message or this tick deadline — the direct analogue of the
 /// loop model's `split_ui_idle_tick` parameter (`perf_loop_model/src/
@@ -195,7 +195,7 @@ pub(crate) struct UiHardware<C: LedcChannel, D> {
     pub backlight_channel: C,
     pub backlight_timer: LedcTimerDriver<'static, C::SpeedMode>,
     pub backlight_pin: D,
-    pub buzzer: Option<BuzzerDriver<'static>>,
+    pub buzzer: Option<Buzzer<'static>>,
     /// Driver gating: present only in the T-Deck build (see `ui::trackball`'s module
     /// gating); the Heltec kit has no trackball hardware.
     #[cfg(not(feature = "board-heltec-v4"))]
@@ -323,7 +323,7 @@ fn ui_task_main<C>(
     backlight_channel: C,
     backlight_timer: LedcTimerDriver<'static, C::SpeedMode>,
     backlight_pin: impl OutputPin + Send + 'static,
-    buzzer: Option<BuzzerDriver<'static>>,
+    buzzer: Option<Buzzer<'static>>,
     #[cfg(not(feature = "board-heltec-v4"))]
     trackball: Option<TrackballDriver<'static>>,
     provisioned: bool,

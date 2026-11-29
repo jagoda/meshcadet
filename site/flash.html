@@ -137,9 +137,12 @@
           </p>
           <p class="note-box">
             What the Heltec build does not give you: no battery level (its
-            voltage divider was never measured), notifications are visual
-            only (the kit has no I2S speaker), and GPS runs on the shared
-            driver but is unverified on this board. Transmit is approximately
+            voltage divider was never measured); notifications are audible
+            only if you fitted the kit's buzzer module (there is no I2S
+            speaker — the sound comes from the piezo in one of the expansion
+            box's rear bays, driven from GPIO6, so nothing sounds without it);
+            and GPS runs on the shared driver but is unverified on this
+            board. Transmit is approximately
             22&nbsp;dBm at the antenna through the module's FEM — that figure is
             derived from the FEM's 13&nbsp;dB gain, a figure not traced to a
             datasheet in this repository, and not measured on this unit. Fit an

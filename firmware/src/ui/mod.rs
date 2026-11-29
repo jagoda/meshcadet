@@ -83,6 +83,21 @@
 //! synchronously (blocking for the duration of the sequence, ≤ ~1 s in the
 //! worst case). This is acceptable since notifications are rare; if latency
 //! becomes an issue a FreeRTOS timer can be used instead.
+//!
+//! The **pattern** those tones follow (frequencies, durations, inter-burst
+//! gaps) is not this module's any more: it lives in
+//! [`firmware_core::ui::buzzer`], where it is host-tested and where the second
+//! board's sink reads it too. [`Buzzer`] is the one enum the UI runtime holds,
+//! so `UiRuntime::step()` neither knows nor cares which board it is on:
+//!
+//! | board | `Buzzer` variant | sink | playback |
+//! |---|---|---|---|
+//! | T-Deck Plus | `I2s` | onboard speaker on I2S0 | blocking, inside `play()` |
+//! | Heltec V4 + TFT kit | `Piezo` | kit buzzer on GPIO6 via LEDC PWM | non-blocking, advanced by `poll()` each `step()` |
+//!
+//! [`heltec_buzzer`] carries the part identification (a passive piezo module,
+//! kit-only, idle low) and the reasons LEDC timer 0 / channel 0 are free on
+//! that board.
 
 pub mod backdrop_asset;
 pub mod display;
@@ -98,6 +113,11 @@ pub mod touch;
 pub mod keyboard;
 #[cfg(not(feature = "board-heltec-v4"))]
 pub mod trackball;
+// The LEDC/piezo sink is Heltec-only, and the I2S sink below is T-Deck-only:
+// gating the MODULE declarations keeps each board's unused driver (and its
+// `dead_code` surface) out of the other's image.
+#[cfg(feature = "board-heltec-v4")]
+pub mod heltec_buzzer;
 pub mod notification;
 pub mod platform;
 pub mod screens;
@@ -111,7 +131,14 @@ use touch::TouchDriver;
 use keyboard::KeyboardDriver;
 use platform::TDeckWindowAdapter;
 
+// Only the T-Deck's I2S sink names GPIO traits directly; the Heltec sink takes
+// `impl OutputPin` in its own module (which imports it there).
+#[cfg(not(feature = "board-heltec-v4"))]
 use esp_idf_hal::gpio::{AnyIOPin, InputPin, OutputPin};
+// Driver gating: the I2S sink (and its HAL types) is T-Deck-only — the Heltec
+// kit has no I2S audio path at all, so compiling the driver there would only
+// add dead bytes to its image. The symmetric case is `heltec_buzzer` below.
+#[cfg(not(feature = "board-heltec-v4"))]
 use esp_idf_hal::i2s::{
     config::{Config as I2sChannelConfig, DataBitWidth, SlotMode, StdClkConfig, StdConfig, StdGpioConfig, StdSlotConfig},
     I2s, I2sDriver, I2sTx,
@@ -168,7 +195,8 @@ use firmware_core::ui::{
 use firmware_core::ui::roll_selection;
 pub use firmware_core::ui::{DeliveryState, MessageRecord};
 use firmware_core::ui::admin_menu::{battery_display_fields_changed, notif_prefs_from_toggles};
-use firmware_core::ui::buzzer::square_wave_sample;
+#[cfg(not(feature = "board-heltec-v4"))]
+use firmware_core::ui::buzzer::{audible_steps, square_wave_sample};
 use firmware_core::ui::compose::send_nav_deferral_elapsed;
 // Driver gating: the physical-keyboard Return-to-send rule is only reachable from
 // `step()`'s keyboard block, which is T-Deck-only (the Heltec's GO key goes
@@ -598,10 +626,16 @@ pub enum UiCommand {
 /// only audio-output hardware is the onboard I2S speaker (WS=GPIO5, BCK=GPIO7,
 /// DOUT=GPIO6). Tones are produced by software-synthesizing a square wave at
 /// the requested frequency and streaming it as 16-bit mono PCM.
+///
+/// Driver gating: T-Deck-only. The Heltec kit's audio path is the piezo sink in
+/// `heltec_buzzer`, and compiling this one there would leave an unreachable
+/// copy of the whole I2S driver in that image.
+#[cfg(not(feature = "board-heltec-v4"))]
 pub struct BuzzerDriver<'d> {
     i2s: I2sDriver<'d, I2sTx>,
 }
 
+#[cfg(not(feature = "board-heltec-v4"))]
 impl<'d> BuzzerDriver<'d> {
     /// I2S sample rate for synthesized tones. 8 kHz is more than sufficient
     /// for the sub-2 kHz notification tones in `notification::tone_sequence`
@@ -610,8 +644,6 @@ impl<'d> BuzzerDriver<'d> {
     /// Peak amplitude for the synthesized square wave (16-bit signed PCM,
     /// max 32767) — matches LilyGo's reference example's moderate-volume pick.
     const AMPLITUDE: i16 = 16_384;
-    /// Silence gap between consecutive tone bursts in a sequence, in ms.
-    const GAP_MS: u32 = 30;
     /// Samples synthesized per I2S write — bounded so `play()` doesn't need a
     /// heap allocation proportional to burst duration.
     const CHUNK_SAMPLES: usize = 128;
@@ -661,11 +693,18 @@ impl<'d> BuzzerDriver<'d> {
         Ok(BuzzerDriver { i2s: driver })
     }
 
-    /// Play a sequence of tone bursts (blocking for the sequence's total duration).
+    /// Play a sequence of tone bursts (blocking for the sequence's total
+    /// duration).
+    ///
+    /// The `(frequency, duration)` stream is
+    /// [`firmware_core::ui::buzzer::audible_steps`] — the shared notification
+    /// policy, which is exactly the burst-then-gap list this loop used to build
+    /// inline (`GAP_MS` included, trailing gap included). Iterating it rather
+    /// than re-deriving it is what keeps the T-Deck's audible output identical
+    /// to the host-tested table while the Heltec sink reads the same steps.
     pub fn play(&mut self, sequence: &[ToneBurst]) {
-        for burst in sequence {
-            self.stream(burst.freq_hz, burst.dur_ms);
-            self.stream(0, Self::GAP_MS); // silence gap between bursts
+        for step in audible_steps(sequence) {
+            self.stream(step.freq_hz, step.dur_ms);
         }
     }
 
@@ -702,6 +741,56 @@ impl<'d> BuzzerDriver<'d> {
                 log::warn!("buzzer i2s write: {:?}", e);
                 return;
             }
+        }
+    }
+}
+
+// ── Board audio sink ─────────────────────────────────────────────────────────
+
+/// **The** audible-notification sink for this board — one type the UI runtime
+/// holds, one API it calls, and the board's Cargo feature decides which
+/// hardware sits behind it.
+///
+/// Both variants play the same policy
+/// ([`firmware_core::ui::buzzer`]): `play()` starts a sequence and `poll()`
+/// advances it. The difference is *where* the timing lives — the T-Deck's I2S
+/// driver blocks inside `play()` until the sequence is over (its long-standing
+/// behaviour, unchanged here), while the Heltec's piezo sink only starts the
+/// sequence and lets `poll()` move it on each UI tick, so the UI task is never
+/// stalled by a tone.
+pub enum Buzzer<'d> {
+    /// T-Deck Plus: the onboard I2S speaker (see [`BuzzerDriver`]).
+    #[cfg(not(feature = "board-heltec-v4"))]
+    I2s(BuzzerDriver<'d>),
+    /// Heltec V4 + TFT kit: the kit's passive piezo on `Role::Buzzer`, driven
+    /// by LEDC PWM (see [`heltec_buzzer::PiezoBuzzer`]).
+    #[cfg(feature = "board-heltec-v4")]
+    Piezo(heltec_buzzer::PiezoBuzzer<'d>),
+}
+
+impl Buzzer<'_> {
+    /// Start `sequence`, replacing any sequence already playing.
+    pub fn play(&mut self, sequence: &'static [ToneBurst]) {
+        match self {
+            #[cfg(not(feature = "board-heltec-v4"))]
+            Self::I2s(driver) => driver.play(sequence),
+            #[cfg(feature = "board-heltec-v4")]
+            Self::Piezo(piezo) => piezo.play(sequence),
+        }
+    }
+
+    /// Advance a non-blocking sink to `now_ms`; a no-op where the sink plays
+    /// to completion inside [`Self::play`].
+    ///
+    /// Called unconditionally once per `UiRuntime::step()`, so the Heltec
+    /// sink's tone boundaries track the UI tick (16 ms awake / 50 ms asleep)
+    /// and every tone it starts ends by this call regardless.
+    pub fn poll(&mut self, #[allow(unused_variables)] now_ms: u64) {
+        match self {
+            #[cfg(not(feature = "board-heltec-v4"))]
+            Self::I2s(_) => {}
+            #[cfg(feature = "board-heltec-v4")]
+            Self::Piezo(piezo) => piezo.poll(now_ms),
         }
     }
 }
@@ -825,10 +914,11 @@ pub struct UiRuntime<'d> {
     /// already landscape, so this is a no-op there).
     active_orientation: Orientation,
     notif: NotifDispatcher,
-    /// I2S-driven speaker "buzzer" for audible notifications. `None` when I2S
-    /// init failed at boot (UI degrades to visual-only notifications, same
-    /// graceful-degradation pattern as `keyboard`).
-    buzzer: Option<BuzzerDriver<'d>>,
+    /// This board's audible-notification sink ([`Buzzer`]). `None` when the
+    /// sink failed to initialise at boot (I2S on the T-Deck, LEDC on the
+    /// Heltec) — the UI then degrades to visual-only notifications, same
+    /// graceful-degradation pattern as `keyboard`.
+    buzzer: Option<Buzzer<'d>>,
     /// The dispatcher-bound command channel (ADR-0012 D3) — `on_send_message`
     /// and `persist_runtime_settings` `try_send` onto this directly (C2:
     /// never blocks; a full/disconnected queue surfaces a refusal to the
@@ -1477,7 +1567,7 @@ impl<'d> UiRuntime<'d> {
         // be constructed on the other board.
         #[cfg(not(feature = "board-heltec-v4"))]
         mut keyboard: Option<KeyboardDriver<'d>>,
-        buzzer: Option<BuzzerDriver<'d>>,
+        buzzer: Option<Buzzer<'d>>,
         #[cfg(not(feature = "board-heltec-v4"))]
         trackball: Option<trackball::TrackballDriver<'d>>,
         is_provisioned: bool,
@@ -2446,10 +2536,15 @@ impl<'d> UiRuntime<'d> {
         // pending-tone slot, so a sequence set by `handle_event`'s
         // `self.notif.fire(...)` calls above is played exactly once per
         // `step()` even if `step()` is re-entered before the next radio event.
-        if let Some(sequence) = self.notif.take_tones() {
-            if let Some(ref mut buzzer) = self.buzzer {
+        if let Some(ref mut buzzer) = self.buzzer {
+            if let Some(sequence) = self.notif.take_tones() {
                 buzzer.play(sequence);
             }
+            // Advance a sink whose playback is driven from this tick (the
+            // Heltec piezo). A no-op for the T-Deck's blocking I2S sink, and
+            // a no-op when nothing is playing. This is what ends every tone:
+            // see `firmware_core::ui::buzzer::Player`'s "always ends" contract.
+            buzzer.poll(now_ms);
         }
 
         // ── Poll touch ────────────────────────────────────────────────────────
@@ -5183,7 +5278,9 @@ fn log_stack_hwm(context: &str) {
 // is as far as this gets on host, and the runner in `.cargo/config.toml` needs
 // real hardware). Same pre-existing limitation as the other files in this
 // crate; not introduced or fixed here.
-#[cfg(test)]
+// T-Deck-only: the single test below pins an esp-idf-hal I2S config value, and
+// the I2S driver (with its HAL imports) is compiled out of the Heltec build.
+#[cfg(all(test, not(feature = "board-heltec-v4")))]
 mod tests {
     use super::*;
 

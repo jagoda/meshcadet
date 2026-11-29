@@ -460,6 +460,24 @@ impl BoardVariant {
         }
     }
 
+    /// Whether the expansion kit's buzzer is fitted — i.e. whether this
+    /// firmware build may drive [`Role::Buzzer`].
+    ///
+    /// The part is a **kit accessory**, not a part on the bare board (see
+    /// [`Role::Buzzer`]): it snaps into one of the expansion box's rear bays and
+    /// reaches the ESP32 over the kit's B2B bus. The bare-panel variant has no
+    /// such bus, so GPIO6 there is a header pin with an owner-chosen load and
+    /// must stay undriven. `TftKit` therefore answers `true` and `Bare`
+    /// `false`; the T-Deck has no such role at all (its audio is I2S) and also
+    /// answers `false`.
+    ///
+    /// This is the single answer to "may we drive it" — `firmware`'s
+    /// `board_pins::BUZZER_FITTED` is this function's only caller, and
+    /// `ui::heltec_buzzer` never constructs its sink otherwise.
+    pub const fn buzzer_fitted(self) -> bool {
+        matches!(self.panel(), Some(PanelVariant::TftKit))
+    }
+
     /// The Heltec panel kit, or `None` for the T-Deck.
     pub const fn panel(self) -> Option<PanelVariant> {
         match self {
@@ -683,6 +701,23 @@ pub enum Role {
     /// Bare board it moves to GPIO46 because GPIO35 is inside the octal-PSRAM
     /// range.
     StatusLed,
+    /// The expansion kit's buzzer line.
+    ///
+    /// **Kit hardware, not a part on the bare board.** Heltec's kit carries
+    /// this line on its B2B expansion bus to the buzzer module that snaps into
+    /// one of the rear slots (a *passive piezo*: ~4 kHz resonance, 12 000 pF
+    /// element capacitance, ≤ 5 mA at 3 V — see
+    /// `firmware/src/ui/heltec_buzzer.rs` for the full identification and the
+    /// citations). It is GPIO6 on the R2 kit tables (the V1 expansion kit) and
+    /// GPIO4 on the R8 TFT kit; the R8 Bare table has no such row.
+    ///
+    /// The R2 **Bare** table keeps the GPIO6 row because the non-touch
+    /// expansion board exposes the same buzzer line (Heltec's kit guide tells
+    /// those owners to set the buzzer pin to pin 6 by hand), so the pin is
+    /// still spoken for on that variant. Whether the *firmware* may drive it is
+    /// a separate, stricter question: `board_pins::BUZZER_FITTED` only allows
+    /// it for a `PanelVariant::TftKit` variant, so a genuinely bare board never
+    /// drives a pin whose load is unknown.
     Buzzer,
     /// A GPIO owned by the board with no firmware-visible peripheral role.
     /// The payload is the GPIO itself, so role lookup remains unambiguous
@@ -3161,6 +3196,43 @@ mod tests {
         for fem in ALL_FEM_KINDS {
             assert_eq!(r8_tft.active_claims(*fem).len(), 35);
         }
+    }
+
+    /// The buzzer line per variant, and the kit-only "may drive it" gate.
+    ///
+    /// Pinned because it is the policy the Heltec build's LEDC sink hangs off
+    /// (`board_pins::BUZZER_FITTED`): a wrong `true` on a bare board would
+    /// drive a pin whose load this firmware cannot know.
+    #[test]
+    fn buzzer_role_and_kit_only_gate_are_pinned() {
+        use FemKind::Kct8103L;
+
+        let r2_bare = heltec(MemoryVariant::R2, PanelVariant::Bare);
+        let r2_tft = heltec(MemoryVariant::R2, PanelVariant::TftKit);
+        let r8_bare = heltec(MemoryVariant::R8, PanelVariant::Bare);
+        let r8_tft = heltec(MemoryVariant::R8, PanelVariant::TftKit);
+
+        // The R2 expansion board's buzzer line is GPIO6 (Meshtastic's
+        // `heltec_v4` target: `PIN_BUZZER=6`; Heltec's kit guide: "Set the
+        // buzzer pin to pin6"). The R8 kit re-routed it to GPIO4.
+        assert_eq!(r2_tft.gpio_for(Role::Buzzer, Kct8103L), Some(6));
+        assert_eq!(r8_tft.gpio_for(Role::Buzzer, Kct8103L), Some(4));
+        // R2 Bare keeps the same expansion-board line (non-touch kits expose it
+        // too); R8 Bare has no such line at all.
+        assert_eq!(r2_bare.gpio_for(Role::Buzzer, Kct8103L), Some(6));
+        assert_eq!(r8_bare.gpio_for(Role::Buzzer, Kct8103L), None);
+        // The T-Deck has no `Role::Buzzer`: its audio is I2S.
+        assert_eq!(
+            BoardVariant::TDeckPlus.gpio_for(Role::Buzzer, Kct8103L),
+            None
+        );
+
+        // …but the firmware may only DRIVE it on a fitted kit.
+        assert!(r2_tft.buzzer_fitted());
+        assert!(r8_tft.buzzer_fitted());
+        assert!(!r2_bare.buzzer_fitted());
+        assert!(!r8_bare.buzzer_fitted());
+        assert!(!BoardVariant::TDeckPlus.buzzer_fitted());
     }
 
     #[test]
