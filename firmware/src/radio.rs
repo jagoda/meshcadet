@@ -689,13 +689,17 @@ impl<'d> Radio<'d> {
     ///
     /// # Brownout caveat
     ///
-    /// The Heltec's battery ADC is stubbed (the divider has not been measured),
-    /// so a voltage-based TX guard is not possible yet. High-power TX can brown
-    /// out on a weak cell — the hardware review measured ~750 mA peaks on the
-    /// 28 dBm boost path and ~400 mA at 22 dBm — and a brownout resets the SoC
-    /// mid-frame, which is also a flash write hazard. This is a known gap to
-    /// close when the battery path is brought up; no threshold is invented
-    /// here. Run the Heltec from a supply that can carry the PA until then.
+    /// High-power TX can brown out on a weak cell — the hardware review
+    /// measured ~750 mA peaks on the 28 dBm boost path and ~400 mA at 22 dBm —
+    /// and a brownout resets the SoC mid-frame, which is also a flash write
+    /// hazard. The Heltec battery path is now real (schematic 390k/100k
+    /// divider, ADC1_CH0/GPIO1, enable GPIO37), and the dispatcher loop blocks
+    /// TX below `firmware_core::battery_heltec::TX_LOW_VOLTAGE_BLOCK_MV`
+    /// (3.3 V, below the cell's knee) once the meter has boot-settled and is
+    /// not reporting external power. This is a voltage guard, not an
+    /// impedance/health measurement: a cell that is above 3.3 V but has very
+    /// high internal resistance can still sag under a PA pulse, so an antenna
+    /// and a supply that can carry the PA remain mandatory.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<u32, RadioError> {
         // 1. TX permission is checked BEFORE any SPI transaction and before
         //    CTX is raised, so a refusal never keys the PA. `FemMode::Disabled`

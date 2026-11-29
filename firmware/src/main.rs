@@ -8,7 +8,9 @@
 //!    build, derive a fixed compiled Ed25519 seed (`hil_keys.rs`).
 //! 3. Initialise SX1262 at the locked preset.
 //! 4. Initialise GPS UART1 (GPIO43/44, 9600 baud, L76K).
-//! 4.5. Initialise the battery ADC (GPIO4, `battery` module).
+//! 4.5. Initialise the battery ADC (`battery` module): GPIO4/ADC1_CH3 on the
+//!    T-Deck, GPIO1/ADC1_CH0 through the switched 390k/100k divider on the
+//!    Heltec V4 (enable GPIO37).
 //! 5. Provision a single TEST contact for M1 on-air validation.
 //! 6. Run the dispatcher loop: CAD → TX (if pending) → RX poll → dedup → decode.
 //!
@@ -37,9 +39,15 @@
 //!   non-enabled contacts' requests are silently dropped (no ACK, no log leak).
 //!
 //! # Battery status
-//! - ADC voltage divider on GPIO4 (`BOARD_BAT_ADC`) — no PMU/fuel-gauge IC on
-//!   this board; see `battery` module docs for the full hardware-feasibility
-//!   gate and the charging-state inference mechanism.
+//! - T-Deck: ADC voltage divider on GPIO4 (`BOARD_BAT_ADC`) — no PMU/fuel-gauge
+//!   IC on this board; see `battery` module docs for the full
+//!   hardware-feasibility gate and the charging-state inference mechanism.
+//! - Heltec V4: ADC1_CH0 on GPIO1 behind a switched 390k/100k divider
+//!   (`HTIT-WB32LAF_V4.3.pdf`, block "LiPo electtricity&Vext Ctrl"), enabled
+//!   by `ADC_Ctrl` GPIO37 only while sampling. The ratio (4.9) is Heltec's
+//!   published schematic value, not an upstream guess; the optional NVS
+//!   `batt_cal` factor defaults to unity, and a blocking 3.3 V TX guard is
+//!   active only on the Heltec path. See `firmware_core::battery_heltec`.
 //! - Originally two fields surfaced to the on-air telemetry RESPONSE and the
 //!   on-device admin-menu screen (charge percentage + charging state, never
 //!   raw voltage there — 2026-07-03); `raw_mv` widened into both later
@@ -286,23 +294,6 @@ static GPS_STATUS: std::sync::Mutex<gps::GpsStatus> =
 #[cfg(not(feature = "hil"))]
 static BATTERY_STATUS: std::sync::Mutex<battery::BatteryStatus> =
     std::sync::Mutex::new(battery::BatteryStatus::unknown());
-
-/// Placeholder battery source for the Heltec V4 slice (d1).
-///
-/// Battery monitoring is explicitly out of scope for this slice: the probe did
-/// not measure this board's divider ratio, and the T-Deck driver's ADC channel
-/// (`ADC1_CH3`/GPIO4) is a different pin. Reporting [`battery::BatteryStatus::unknown`]
-/// is honest; substituting the T-Deck ratio would fabricate a percentage.
-#[cfg(feature = "board-heltec-v4")]
-struct HeltecBattery;
-
-#[cfg(feature = "board-heltec-v4")]
-impl HeltecBattery {
-    fn poll(&mut self, _now_ms: u64) {}
-    fn status(&self) -> battery::BatteryStatus {
-        battery::BatteryStatus::unknown()
-    }
-}
 
 /// Latest room wall-clock provenance (`meshcadet-room-adopt-server-time`):
 /// `None` (no trusted wall clock at all), `Gps`, or `RoomServer` (adopted
@@ -1921,12 +1912,19 @@ fn run() -> anyhow::Result<()> {
         now0,
         nvs_partition.clone(),
     )?;
-    // Battery monitoring is not part of slice (d1) and the Heltec V4's divider
-    // ratio/channel were not measured by the probe. A stub keeps every
-    // dispatcher/status call site compiling and reports UNKNOWN rather than a
-    // fabricated percentage from the T-Deck's 2:1 divider.
+    // Heltec V4: ADC1_CH0 on GPIO1 through the switched 390k/100k divider
+    // (schematic HTIT-WB32LAF_V4.3, block "LiPo electtricity&Vext Ctrl"),
+    // enabled by ADC_Ctrl GPIO37 only while sampling. See
+    // `firmware_core::battery_heltec` for the ratio derivation and the
+    // optional NVS calibration factor.
     #[cfg(feature = "board-heltec-v4")]
-    let mut battery = HeltecBattery;
+    let mut battery = battery::HeltecBatteryDriver::new(
+        peripherals.adc1,
+        board_pins::battery_adc(),
+        board_pins::output(Role::AdcCtrl)?,
+        now0,
+        nvs_partition.clone(),
+    )?;
 
     // 2.7. History store init + admin USB-serial server thread (production only).
     //
@@ -3003,7 +3001,35 @@ fn run() -> anyhow::Result<()> {
         // a blocking `FreeRtos::delay_ms(backoff_ms)` here. The loop still
         // falls through to RX poll and `ui.step()` every iteration during the
         // gate instead of stalling the whole thread.
-        if txq.has_pending() && now >= cad_backoff_until_ms {
+        //
+        // Heltec only: a conservative blocking low-voltage guard. The divider
+        // ratio comes from Heltec's published schematic, so unlike the old
+        // stub this is a real measurement basis; the guard still fails open
+        // while the meter is boot-settling or external power is present. The
+        // T-Deck path is deliberately left unguarded (`battery_tx_allowed` is
+        // always true) so its behaviour is byte-for-byte unchanged.
+        #[cfg(feature = "board-heltec-v4")]
+        let battery_tx_allowed = battery::tx_voltage_allows(&battery.status());
+        #[cfg(not(feature = "board-heltec-v4"))]
+        let battery_tx_allowed = true;
+
+        #[cfg(feature = "board-heltec-v4")]
+        if !battery_tx_allowed && txq.has_pending() && now >= cad_backoff_until_ms {
+            let status = battery.status();
+            let backoff_ms = 10_000u64;
+            log::warn!(
+                "TX blocked: pack {} mV is below the {} mV low-voltage guard \
+                 (raw {} mV, {}%; frame retained, retry in {}ms)",
+                status.held_raw_mv,
+                battery::TX_LOW_VOLTAGE_BLOCK_MV,
+                status.raw_mv,
+                status.percent,
+                backoff_ms,
+            );
+            cad_backoff_until_ms = now + backoff_ms;
+        }
+
+        if txq.has_pending() && now >= cad_backoff_until_ms && battery_tx_allowed {
             // Timed narrowly around the CAD call itself (not the whole
             // `if txq.has_pending() ...` block, which also does bookkeeping
             // that isn't "CAD" and only sometimes runs at all) — see

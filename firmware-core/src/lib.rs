@@ -76,6 +76,7 @@
 
 pub mod advert;
 pub mod battery;
+pub mod battery_heltec;
 pub mod board;
 /// Boot-time board/pin-map diagnostic formatting — `diagnostics` only.
 #[cfg(feature = "diagnostics")]
