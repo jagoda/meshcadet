@@ -10,17 +10,28 @@
 //! Touch's `self.window.dispatch_touch(ev)` reaches whatever component is
 //! CURRENTLY attached to the one shared `MinimalSoftwareWindow`
 //! (`platform.rs`'s module doc: "the window's currently-set component" is
-//! singular) — while `locked` that is always the lock overlay
-//! (`trip_lock`'s `screen.show()`), never `active_screen`, so touch already
-//! cannot reach the underlying screen by construction, with no
-//! `self.locked` branch needed. The keyboard and trackball blocks are
-//! different: both branch on `self.active_screen` directly in Rust
-//! (`ActiveScreen::MessageView`/`ActiveScreen::Compose` matches for
-//! keyboard; `handle_trackball_event` for trackball), a path that bypasses
-//! Slint's routing entirely and therefore needs an explicit gate — see
-//! `ui/mod.rs`'s own comment at each of the three call sites for the full
-//! reasoning, which this scanner pins mechanically for the two that need
-//! it.
+//! singular). That is only the lock overlay while `locked` if nothing has
+//! stolen the window. `trip_lock`'s `screen.show()` does NOT re-attach a
+//! retained component, and this scanner originally assumed the overlay was
+//! current "by construction" — the phantom-lock bug that assumption hid.
+//! Two classes of code can construct a component (Slint's `set_component()`
+//! runs in every `::new()` and steals the window):
+//!
+//! 1. INPUT paths — the keyboard and trackball blocks branch on
+//!    `self.active_screen` directly in Rust (`ActiveScreen::MessageView`/
+//!    `ActiveScreen::Compose` for keyboard; `handle_trackball_event` for
+//!    trackball), bypassing Slint's routing entirely, so they carry an
+//!    explicit `self.locked` gate.
+//! 2. NON-INPUT dispatch — the boot-splash dismissal gate, the
+//!    `pending_nav` drain, and the deferred post-send navigation. These used
+//!    to run unconditionally while locked, so a splash dismissal could
+//!    construct ContactList over the overlay. They now share the same gate
+//!    (`may_construct_screen(self.locked)`); this scanner pins all three
+//!    before their first risky construction call, plus the two input gates.
+//!
+//! Touch itself needs no extra `self.locked` branch once those dispatch
+//! paths are gated: the overlay stays the window's current component for the
+//! whole locked interval.
 //!
 //! # What this pins
 //!
@@ -50,9 +61,18 @@ const TRACKBALL_ANCHOR: &str = "// ── Poll trackball";
 /// End boundary for the trackball block — the next section after it.
 const TRACKBALL_END_ANCHOR: &str = "// ── Screen-sleep inactivity check";
 
+/// Non-input dispatch section anchors (raw source, same reason as above).
+const SPLASH_ANCHOR: &str = "// ── Boot-splash dismissal gate";
+const NAV_ANCHOR: &str = "// ── Process pending navigation requests";
+const NAV_END_ANCHOR: &str = "// ── Deferred post-send navigation";
+const DEFERRED_END_ANCHOR: &str = "// ── Process a pending lock-unlock attempt";
+
 /// The call each block must not reach without `LOCK_GATE` preceding it.
 const KEYBOARD_RISKY_CALL: &str = "ActiveScreen::MessageView";
 const TRACKBALL_RISKY_CALL: &str = "self.handle_trackball_event(";
+const SPLASH_RISKY_CALL: &str = "self.dismiss_splash(";
+const NAV_RISKY_CALL: &str = "self.navigate_to_pin_entry(";
+const DEFERRED_RISKY_CALL: &str = "self.navigate_to_message_view(";
 
 /// The gate every block must contain, textually BEFORE its risky call.
 const LOCK_GATE: &str = "self.locked";
@@ -102,11 +122,101 @@ fn check_block(raw_block: &str, risky_call: &str, label: &str, violations: &mut 
     }
 }
 
+/// Same gate-precedes-risky-call check for a NON-INPUT dispatch block.
+/// Separate wording from [`check_block`] because the hazard is construction
+/// (Slint's `set_component()` in every `::new()`), not reading a retained
+/// screen's state.
+fn check_dispatch_gate(
+    raw_block: &str,
+    risky_call: &str,
+    label: &str,
+    violations: &mut Vec<String>,
+) {
+    let masked = crate::tokenize(raw_block).masked;
+    let risky_idx = masked.find(risky_call);
+    let gate_idx = masked.find(LOCK_GATE);
+    match (gate_idx, risky_idx) {
+        (_, None) => violations.push(format!(
+            "{UI_MOD_REL_PATH}: the {label} block no longer contains `{risky_call}` — this \
+             scanner needs updating"
+        )),
+        (None, Some(_)) => violations.push(format!(
+            "{UI_MOD_REL_PATH}: the {label} block can reach `{risky_call}` with no \
+             `{LOCK_GATE}` gate anywhere in the block — a non-input dispatch while locked can \
+             construct a screen over the lock overlay, desynchronising `locked` from what is \
+             drawn and pinning the panel to the lock's frame"
+        )),
+        (Some(g), Some(r)) if g > r => violations.push(format!(
+            "{UI_MOD_REL_PATH}: the {label} block checks `{LOCK_GATE}` AFTER `{risky_call}` \
+             instead of before — the screen has already been constructed over the overlay"
+        )),
+        _ => {}
+    }
+}
+
 /// Scan already-read `firmware/src/ui/mod.rs` source and return every
 /// violation of the lock-gate invariant. Empty vec == the contract holds.
 pub fn check_source(ui_mod_src: &str) -> Vec<String> {
     let mut violations = Vec::new();
 
+    // ── Non-input dispatch: cannot construct over the overlay ────────────
+    let splash_off = match find_once(ui_mod_src, SPLASH_ANCHOR) {
+        Ok(v) => v,
+        Err(e) => {
+            violations.push(e);
+            return violations;
+        }
+    };
+    let nav_off = match find_once(ui_mod_src, NAV_ANCHOR) {
+        Ok(v) => v,
+        Err(e) => {
+            violations.push(e);
+            return violations;
+        }
+    };
+    let nav_end_off = match find_once(ui_mod_src, NAV_END_ANCHOR) {
+        Ok(v) => v,
+        Err(e) => {
+            violations.push(e);
+            return violations;
+        }
+    };
+    let deferred_end_off = match find_once(ui_mod_src, DEFERRED_END_ANCHOR) {
+        Ok(v) => v,
+        Err(e) => {
+            violations.push(e);
+            return violations;
+        }
+    };
+    if !(splash_off < nav_off && nav_off < nav_end_off && nav_end_off < deferred_end_off) {
+        violations.push(format!(
+            "{UI_MOD_REL_PATH}: expected dispatch anchor order splash < pending-nav < \
+             deferred-nav < lock-unlock block (got byte offsets \
+             {splash_off}/{nav_off}/{nav_end_off}/{deferred_end_off}) — step()'s section \
+             ordering changed; this scanner needs updating"
+        ));
+        return violations;
+    }
+    check_dispatch_gate(
+        &ui_mod_src[splash_off..nav_off],
+        SPLASH_RISKY_CALL,
+        "splash-dismissal",
+        &mut violations,
+    );
+    check_dispatch_gate(
+        &ui_mod_src[nav_off..nav_end_off],
+        NAV_RISKY_CALL,
+        "pending-navigation",
+        &mut violations,
+    );
+    check_dispatch_gate(
+        &ui_mod_src[nav_end_off..deferred_end_off],
+        DEFERRED_RISKY_CALL,
+        "deferred post-send navigation",
+        &mut violations,
+    );
+
+    // ── Input paths: explicit `self.locked` gate ─────────────────────────
     let keyboard_off = match find_once(ui_mod_src, KEYBOARD_ANCHOR) {
         Ok(v) => v,
         Err(e) => {
@@ -186,6 +296,31 @@ mod tests {
     /// close enough in shape to exercise this scanner without depending on
     /// the real (large, frequently-edited) file.
     fn synthetic_step(keyboard_gated: bool, trackball_gated: bool) -> String {
+        synthetic_step_with_dispatch(true, true, true, keyboard_gated, trackball_gated)
+    }
+
+    fn synthetic_step_with_dispatch(
+        splash_gated: bool,
+        nav_gated: bool,
+        deferred_gated: bool,
+        keyboard_gated: bool,
+        trackball_gated: bool,
+    ) -> String {
+        let splash_gate = if splash_gated {
+            "&& may_construct_screen(self.locked)"
+        } else {
+            ""
+        };
+        let nav_gate = if nav_gated {
+            "if may_construct_screen(self.locked) {"
+        } else {
+            "if true {"
+        };
+        let deferred_gate = if deferred_gated {
+            "if may_construct_screen(self.locked) && elapsed {"
+        } else {
+            "if elapsed {"
+        };
         let keyboard_body = if keyboard_gated {
             r#"
             if self.locked {
@@ -214,6 +349,28 @@ mod tests {
         };
         format!(
             r#"
+            // ── Boot-splash dismissal gate ──────────────────────────────
+            if !self.splash_dismiss_attempted {splash_gate} && is_splash {{
+                self.dismiss_splash();
+            }}
+
+            // ── Process pending navigation requests ─────────────────────
+            let nav = self.pending_nav.get();
+            if nav != 0 {{
+                self.pending_nav.set(0);
+                {nav_gate}
+                    self.navigate_to_pin_entry();
+                }}
+            }}
+
+            // ── Deferred post-send navigation ───────────────────────────
+            {deferred_gate}
+                self.navigate_to_message_view(hash, false);
+            }}
+
+            // ── Process a pending lock-unlock attempt ───────────────────
+            if pending {{ }}
+
             // ── Poll physical keyboard ──────────────────────────────────
             {{
                 {keyboard_body}
@@ -304,6 +461,46 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("keyboard block calls")),
             "a comment-only mention must not satisfy the gate; got {violations:?}"
+        );
+    }
+
+    /// The phantom-lock regression: the splash gate loses its lock gate and
+    /// a boot-locked splash dismissal can construct ContactList over the
+    /// overlay.
+    #[test]
+    fn ungated_splash_dismissal_is_caught() {
+        let violations = check_source(&synthetic_step_with_dispatch(false, true, true, true, true));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("splash-dismissal") && v.contains("dismiss_splash")),
+            "expected a splash-dismissal violation, got {violations:?}"
+        );
+    }
+
+    /// The same regression through `pending_nav`: a queued navigation
+    /// constructs a screen over the lock overlay.
+    #[test]
+    fn ungated_pending_navigation_is_caught() {
+        let violations = check_source(&synthetic_step_with_dispatch(true, false, true, true, true));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("pending-navigation") && v.contains("navigate_to_pin_entry")),
+            "expected a pending-navigation violation, got {violations:?}"
+        );
+    }
+
+    /// And through the deferred post-send navigation.
+    #[test]
+    fn ungated_deferred_navigation_is_caught() {
+        let violations = check_source(&synthetic_step_with_dispatch(true, true, false, true, true));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("deferred post-send navigation")
+                    && v.contains("navigate_to_message_view")),
+            "expected a deferred-navigation violation, got {violations:?}"
         );
     }
 

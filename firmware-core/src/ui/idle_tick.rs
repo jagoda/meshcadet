@@ -126,6 +126,19 @@ pub fn wake_forces_full_repaint(was_asleep: bool) -> bool {
     was_asleep
 }
 
+/// Whether waking `board` from sleep must bypass Slint's dirty-region cache
+/// for one frame, not merely request a redraw.
+///
+/// This is [`wake_forces_full_repaint`] narrowed to the boards whose sleep
+/// sequence actually invalidates GRAM: the Heltec's `ClearToBlack` step does,
+/// so its wake needs a real full-frame repaint. The T-Deck's two-step sequence
+/// never touches GRAM, so its wake keeps the pre-existing
+/// `request_redraw()` behaviour (dirty regions only) — unchanged by the
+/// black-fill fix.
+pub fn wake_requires_full_repaint(board: UiBoard, was_asleep: bool) -> bool {
+    was_asleep && sleep_sequence(board).contains(&SleepStep::ClearToBlack)
+}
+
 // ── Per-board backlight ownership (incoming-message blink) ───────────────────
 
 /// The board identity the two screen-sleep rules below are parameterised by.
@@ -493,6 +506,27 @@ mod tests {
     fn wake_forces_full_repaint_only_on_a_real_wake() {
         assert!(wake_forces_full_repaint(true));
         assert!(!wake_forces_full_repaint(false));
+    }
+
+    /// The black-fill fix must not change the T-Deck's wake behaviour: only a
+    /// board whose sleep sequence contains `ClearToBlack` needs the one-shot
+    /// full repaint.
+    #[test]
+    fn only_the_black_filling_board_needs_a_full_wake_repaint() {
+        assert!(
+            wake_requires_full_repaint(UiBoard::HeltecV4, true),
+            "the Heltec black-fills GRAM at sleep, so its wake must repaint the whole frame"
+        );
+        assert!(
+            !wake_requires_full_repaint(UiBoard::TDeck, true),
+            "the T-Deck never touches GRAM at sleep, so its wake keeps request_redraw()"
+        );
+        for board in [UiBoard::TDeck, UiBoard::HeltecV4] {
+            assert!(
+                !wake_requires_full_repaint(board, false),
+                "an already-awake tick must never force a full repaint ({board:?})"
+            );
+        }
     }
 
     // ── blink_outputs ────────────────────────────────────────────────────
