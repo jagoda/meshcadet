@@ -801,6 +801,34 @@ impl<'d> HeltecDisplay<'d> {
         self.set_brightness(if on { Self::BRIGHTNESS_MAX_PCT } else { 0 })
     }
 
+    /// Fill the whole panel's GRAM with black, once, while the controller is
+    /// still awake.
+    ///
+    /// Called from `UiRuntime::sleep_screen`'s black-fill step
+    /// (`firmware_core::ui::idle_tick::SleepStep::ClearToBlack`), between the
+    /// backlight-off step and [`Self::sleep`]'s `DISPOFF`/`SLPIN` — so the
+    /// fill itself is never visible. It exists because this kit's panel is
+    /// wired **3-wire** (SCK/MOSI/CS, no MISO): `DISPOFF` cannot be read back
+    /// or otherwise verified, so "the controller blanked its output" is an
+    /// assumption, not an observed fact. With the GRAM already black, the
+    /// first incoming-message blink's backlight "on" phase reveals black even
+    /// if `DISPOFF` had no effect on this panel — never the stale UI frame
+    /// that was on screen when sleep began.
+    ///
+    /// Deliberately NOT part of [`Self::sleep`] and deliberately absent from
+    /// the T-Deck driver: the black-fill belongs to the Heltec's
+    /// `sleep_sequence` only, and the T-Deck's sleep path must stay free of
+    /// any extra GRAM/SPI traffic.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the GRAM fill fails.
+    pub fn clear_to_black(&mut self) -> anyhow::Result<()> {
+        self.inner
+            .clear(Rgb565::BLACK)
+            .map_err(|e| anyhow::anyhow!("ST7789 GRAM black-fill failed: {:?}", e))
+    }
+
     /// Put the ST7789 into DISPOFF + SLPIN. Same controller sequence as
     /// [`TDeckDisplay::sleep`]; the caller owns the backlight ordering.
     pub fn sleep(&mut self) -> anyhow::Result<()> {

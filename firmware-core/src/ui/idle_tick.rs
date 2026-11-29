@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Pure decision logic for `meshcadet-power-optimization` Phase 5 (the
 //! idle-screen enabler leg): the dim-before-sleep step, the render-skip/
-//! forced-repaint invariants around the sleep/wake transition, and the
-//! adaptive `ui_task` tick period.
+//! forced-repaint invariants around the sleep/wake transition, the adaptive
+//! `ui_task` tick period, and (board-parameterised) the incoming-message
+//! backlight-blink arbitration plus the sleep transition's step order.
 //!
 //! Everything here is plain data in, plain data out — no hardware, no
 //! Slint — so it runs under `cargo test --workspace`, matching the pattern
 //! `touch::touch_wake_transition` and `lock::idle_lock_due` already
-//! established for the other screen-sleep-adjacent decisions. The two real
+//! established for the other screen-sleep-adjacent decisions. The real
 //! call sites are `firmware/src/ui/mod.rs`'s `UiRuntime::step()` (the
-//! screen-sleep inactivity check, `sync_backlight_brightness`, and the
-//! render section) and `firmware/src/ui_task.rs`'s steady-state loop (the
+//! screen-sleep inactivity check, `sync_blink_backlights`,
+//! `sync_backlight_brightness`, and the render section), its
+//! `sleep_screen` (which EXECUTES [`sleep_sequence`] rather than restating
+//! the order), and `firmware/src/ui_task.rs`'s steady-state loop (the
 //! `evt_rx.recv_timeout` period).
 
 // ── Dim-before-sleep ─────────────────────────────────────────────────────────
@@ -123,6 +126,144 @@ pub fn wake_forces_full_repaint(was_asleep: bool) -> bool {
     was_asleep
 }
 
+// ── Per-board backlight ownership (incoming-message blink) ───────────────────
+
+/// The board identity the two screen-sleep rules below are parameterised by.
+///
+/// Exactly two board differences are modelled here, and only because they
+/// change WHICH HARDWARE a naive "blink the backlight" rule is allowed to
+/// touch:
+///
+/// 1. the T-Deck has a keyboard co-processor with its own backlight and a
+///    PWM (LEDC) LCD backlight, and its incoming-message blink has always
+///    driven the KEYBOARD's backlight only — the LCD is driven exclusively by
+///    `wake_screen`/`sleep_screen`/`sync_backlight_brightness`;
+/// 2. the Heltec kit has no keyboard at all and drives its LCD backlight from
+///    a plain digital GPIO, so it is the LCD backlight that the blink must
+///    drive there.
+///
+/// Everything else about a board (pins, panel geometry, drive kind) belongs to
+/// `board_pins`/`ui::display`, not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiBoard {
+    /// T-Deck Plus: the blink owns the keyboard co-processor's backlight, and
+    /// the LCD backlight is never the blink's to write.
+    TDeck,
+    /// Heltec WiFi LoRa 32 V4 + TFT kit: no keyboard; the panel's digital
+    /// backlight enable is what the blink drives.
+    HeltecV4,
+}
+
+/// The backlight writes one tick's blink arbitration wants, per board.
+///
+/// `None` means "the blink rule does not own this output on this board" —
+/// **not** "turn it off". That distinction is the whole point: on the T-Deck
+/// the LCD backlight is owned solely by the screen on/off + brightness paths,
+/// and a `Some(false)` there would mean the incoming-message blink is
+/// switching the LCD backlight off, which must never happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlinkOutputs {
+    /// Desired keyboard-co-processor backlight state, if this board has one.
+    pub keyboard: Option<bool>,
+    /// Desired LCD-backlight state, if this board's LCD backlight is the
+    /// blink's to drive.
+    pub lcd: Option<bool>,
+}
+
+/// Decide this tick's [`BlinkOutputs`] — the single rule behind both boards'
+/// incoming-message blink.
+///
+/// ONE rule, identical on both boards (same schedule, same `BLINK_COUNT`/
+/// `BLINK_PHASE_MS` constants, no per-board pattern):
+///
+/// - awake: the backlight an in-use UI is lit by is simply **on**, whatever
+///   the blink state is. The blink is irrelevant once awake — `wake_screen`
+///   has already stopped the loop, and even a stale `blink_on` must not leave
+///   an awake screen dark.
+/// - asleep: the backlight follows the blink loop's on/off/quiet schedule
+///   exactly (`blink_on` is `notif.poll_blink(now_ms)`'s result), so a quiet
+///   gap between bursts is indistinguishable from no message at all.
+///
+/// The only per-board difference is which output the rule lands on (see
+/// [`UiBoard`]): [`BlinkOutputs::keyboard`] on the T-Deck,
+/// [`BlinkOutputs::lcd`] on the Heltec. The other field is always `None`, so a
+/// caller that honours this struct structurally cannot drive the T-Deck's LCD
+/// backlight from the blink, and cannot drive a non-existent Heltec keyboard.
+pub fn blink_outputs(board: UiBoard, screen_asleep: bool, blink_on: bool) -> BlinkOutputs {
+    let level = if screen_asleep { blink_on } else { true };
+    match board {
+        UiBoard::TDeck => BlinkOutputs {
+            keyboard: Some(level),
+            lcd: None,
+        },
+        UiBoard::HeltecV4 => BlinkOutputs {
+            keyboard: None,
+            lcd: Some(level),
+        },
+    }
+}
+
+// ── Sleep-transition ordering ────────────────────────────────────────────────
+
+/// One step of the display-sleep transition, in the order it must run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepStep {
+    /// Backlight off. FIRST, so every later step happens on a panel nobody
+    /// can see, and so a blink's "on" phase is the only thing that can light
+    /// it once asleep.
+    BacklightOff,
+    /// Fill the panel's GRAM with black, while the controller is still awake
+    /// and the backlight is already off. Heltec-only (see
+    /// [`sleep_sequence`]).
+    ClearToBlack,
+    /// Put the controller itself to sleep: `DISPOFF` then `SLPIN`
+    /// (`BoardDisplay::sleep`).
+    DisplaySleep,
+}
+
+/// T-Deck: backlight off, then controller sleep. No GRAM write at all — this
+/// is byte-for-byte the pre-existing `sleep_screen` sequence.
+const TDECK_SLEEP_SEQUENCE: &[SleepStep] = &[SleepStep::BacklightOff, SleepStep::DisplaySleep];
+
+/// Heltec: backlight off, black-fill, then controller sleep — see
+/// [`sleep_sequence`] for why the fill exists on this board only.
+const HELTEC_SLEEP_SEQUENCE: &[SleepStep] = &[
+    SleepStep::BacklightOff,
+    SleepStep::ClearToBlack,
+    SleepStep::DisplaySleep,
+];
+
+/// The ordered steps `UiRuntime::sleep_screen` must run for `board`.
+///
+/// This is the single source of truth for the ordering, and the runtime
+/// executes the list rather than restating it — a documented-but-untested
+/// sequence is exactly how this project's ordering bugs happened twice
+/// already, so the order lives in data a host test can assert.
+///
+/// Why the ordering is what it is:
+///
+/// - `BacklightOff` before everything: the black-fill and the DCS commands
+///   then happen on a dark panel, so no transition is ever observable.
+/// - `ClearToBlack` before `DisplaySleep`: a GRAM fill needs the controller
+///   awake (`DISPOFF`/`SLPIN` would reject or drop the write), and it must
+///   land BEFORE the panel is declared asleep so the very first blink's "on"
+///   phase already reveals black.
+///
+/// Why only the Heltec fills: its TFT kit is wired 3-wire (SCK/MOSI/CS, no
+/// MISO), so `DISPOFF` cannot be read back — nothing can verify the
+/// controller really blanked its output stage before the blink relights the
+/// backlight. A one-shot black fill makes that unverifiable `DISPOFF`
+/// irrelevant: whatever the controller does with its output, the GRAM it
+/// would show is black. The T-Deck's sleep path is deliberately left
+/// untouched (no extra SPI traffic, no new failure mode on a panel whose
+/// sleep behaviour is already benchmarked and regression-gated elsewhere).
+pub const fn sleep_sequence(board: UiBoard) -> &'static [SleepStep] {
+    match board {
+        UiBoard::TDeck => TDECK_SLEEP_SEQUENCE,
+        UiBoard::HeltecV4 => HELTEC_SLEEP_SEQUENCE,
+    }
+}
+
 // ── Adaptive ui_task tick ─────────────────────────────────────────────────────
 
 /// `ui_task`'s asleep-and-idle (no blink burst live) `recv_timeout` period,
@@ -174,7 +315,7 @@ pub const ASLEEP_IDLE_TICK_MS: u64 = 50;
 ///
 /// Bounded by the Nyquist argument against `BLINK_PHASE_MS` (150ms,
 /// `firmware_core::notification`): sampling (i.e. rendering, via
-/// `sync_keyboard_backlight`'s `notif.poll_blink` call) an on/off phase of
+/// `sync_blink_backlights`' `notif.poll_blink` call) an on/off phase of
 /// period 150ms at a rate slower than every 75ms risks missing an entire
 /// phase. 50ms leaves comfortable margin under that 75ms ceiling.
 pub const ASLEEP_BLINK_TICK_MS: u64 = 50;
@@ -352,6 +493,160 @@ mod tests {
     fn wake_forces_full_repaint_only_on_a_real_wake() {
         assert!(wake_forces_full_repaint(true));
         assert!(!wake_forces_full_repaint(false));
+    }
+
+    // ── blink_outputs ────────────────────────────────────────────────────
+
+    #[test]
+    fn heltec_asleep_blink_on_lights_the_lcd_backlight() {
+        assert_eq!(
+            blink_outputs(UiBoard::HeltecV4, true, true),
+            BlinkOutputs {
+                keyboard: None,
+                lcd: Some(true),
+            },
+            "the Heltec has no keyboard — the blink must reach its LCD backlight"
+        );
+    }
+
+    #[test]
+    fn heltec_asleep_blink_off_is_dark() {
+        // Both the "off" half of a phase and the quiet gap between bursts
+        // arrive here as `blink_on == false` and must both mean dark.
+        assert_eq!(
+            blink_outputs(UiBoard::HeltecV4, true, false),
+            BlinkOutputs {
+                keyboard: None,
+                lcd: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn heltec_awake_lcd_backlight_is_on_regardless_of_the_blink_state() {
+        for blink_on in [false, true] {
+            assert_eq!(
+                blink_outputs(UiBoard::HeltecV4, false, blink_on),
+                BlinkOutputs {
+                    keyboard: None,
+                    lcd: Some(true),
+                },
+                "awake always wins outright (blink_on={blink_on})"
+            );
+        }
+    }
+
+    #[test]
+    fn tdeck_drives_only_the_keyboard_backlight() {
+        // The keyboard arm's pre-existing behaviour, unchanged: asleep
+        // follows the blink schedule, awake is simply on.
+        for (screen_asleep, blink_on, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                blink_outputs(UiBoard::TDeck, screen_asleep, blink_on),
+                BlinkOutputs {
+                    keyboard: Some(expected),
+                    lcd: None,
+                },
+                "screen_asleep={screen_asleep} blink_on={blink_on}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdeck_lcd_backlight_is_never_the_blinks_to_drive() {
+        // The whole T-Deck-untouched proof in one place: NO input combination
+        // makes the blink arbitration ask for a write to the LCD backlight,
+        // so `sync_blink_backlights`' cfg-gated Heltec arm can never run on
+        // the T-Deck even if its inputs go stale/contradictory.
+        for screen_asleep in [false, true] {
+            for blink_on in [false, true] {
+                assert!(
+                    blink_outputs(UiBoard::TDeck, screen_asleep, blink_on)
+                        .lcd
+                        .is_none(),
+                    "screen_asleep={screen_asleep} blink_on={blink_on}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_board_ever_asks_the_blink_to_drive_two_outputs_at_once() {
+        for board in [UiBoard::TDeck, UiBoard::HeltecV4] {
+            for screen_asleep in [false, true] {
+                for blink_on in [false, true] {
+                    let out = blink_outputs(board, screen_asleep, blink_on);
+                    assert!(
+                        !(out.keyboard.is_some() && out.lcd.is_some()),
+                        "{board:?} was asked to drive both backlights at once"
+                    );
+                    assert!(
+                        out.keyboard.is_some() || out.lcd.is_some(),
+                        "{board:?} was asked to drive nothing at all — a board's awake state must \
+                         always have a backlight owner"
+                    );
+                }
+            }
+        }
+    }
+
+    // ── sleep_sequence ───────────────────────────────────────────────────
+
+    #[test]
+    fn heltec_sleep_sequence_orders_backlight_off_then_black_fill_then_dispoff() {
+        // The ordering contract itself, asserted — not just documented:
+        // backlight off FIRST (so the fill is invisible), fill while the
+        // controller is still awake, and only then DISPOFF/SLPIN.
+        assert_eq!(
+            sleep_sequence(UiBoard::HeltecV4),
+            &[
+                SleepStep::BacklightOff,
+                SleepStep::ClearToBlack,
+                SleepStep::DisplaySleep,
+            ]
+        );
+    }
+
+    #[test]
+    fn tdeck_sleep_sequence_has_no_black_fill() {
+        assert_eq!(
+            sleep_sequence(UiBoard::TDeck),
+            &[SleepStep::BacklightOff, SleepStep::DisplaySleep],
+            "the T-Deck's sleep path must stay exactly as it was — no GRAM write at all"
+        );
+        assert!(!sleep_sequence(UiBoard::TDeck).contains(&SleepStep::ClearToBlack));
+    }
+
+    #[test]
+    fn every_sleep_sequence_goes_dark_first_and_asleep_last() {
+        for board in [UiBoard::TDeck, UiBoard::HeltecV4] {
+            let steps = sleep_sequence(board);
+            assert_eq!(
+                steps.first(),
+                Some(&SleepStep::BacklightOff),
+                "{board:?}: nothing may be visible while the panel transitions"
+            );
+            assert_eq!(
+                steps.last(),
+                Some(&SleepStep::DisplaySleep),
+                "{board:?}: DISPOFF/SLPIN must be the last step of entering sleep"
+            );
+            // A black fill is only meaningful BEFORE the controller sleeps and
+            // only AFTER the backlight is off; assert both relations rather
+            // than re-stating the whole list, so an inserted step elsewhere
+            // still cannot reorder these two.
+            if let Some(fill) = steps.iter().position(|s| *s == SleepStep::ClearToBlack) {
+                let dark = steps.iter().position(|s| *s == SleepStep::BacklightOff);
+                let sleep = steps.iter().position(|s| *s == SleepStep::DisplaySleep);
+                assert!(dark.unwrap() < fill, "{board:?}: fill before backlight-off");
+                assert!(fill < sleep.unwrap(), "{board:?}: fill after DISPOFF/SLPIN");
+            }
+        }
     }
 
     // ── next_tick_period_ms ──────────────────────────────────────────────

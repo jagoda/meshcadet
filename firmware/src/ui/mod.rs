@@ -235,12 +235,27 @@ use firmware_core::lock_store::verify as verify_lock_pin;
 // module doc. `next_tick_period_ms` is aliased to avoid shadowing this
 // module's own `UiRuntime::next_tick_period_ms` wrapper method below.
 use firmware_core::ui::idle_tick::{
-    dim_brightness_pct, next_tick_period_ms as pure_next_tick_period_ms, render_gate,
-    screen_idle_action, wake_forces_full_repaint, ScreenIdleAction, ASLEEP_BLINK_TICK_MS,
-    ASLEEP_IDLE_TICK_MS, DIM_LEAD_MS,
+    blink_outputs, dim_brightness_pct, next_tick_period_ms as pure_next_tick_period_ms, render_gate,
+    screen_idle_action, sleep_sequence, wake_forces_full_repaint, ScreenIdleAction, SleepStep,
+    UiBoard, ASLEEP_BLINK_TICK_MS, ASLEEP_IDLE_TICK_MS, DIM_LEAD_MS,
 };
 use screens::contact_list::{build_channel_items, build_contact_items};
 use screens::message_view::{build_message_items, wrap_outgoing_mentions};
+
+// ── Board identity ───────────────────────────────────────────────────────────
+
+/// Which board's backlight-blink + sleep-transition rules
+/// (`firmware_core::ui::idle_tick::{blink_outputs, sleep_sequence}`) apply.
+///
+/// A compile-time constant rather than a runtime `if cfg!`: the selected board
+/// is a build-time feature, so the per-board branches below compile out
+/// entirely (`sync_blink_backlights`' Heltec arm does not exist on a T-Deck
+/// build, and `sleep_sequence(TDeck)` never contains a black-fill step to
+/// begin with).
+#[cfg(feature = "board-heltec-v4")]
+const UI_BOARD: UiBoard = UiBoard::HeltecV4;
+#[cfg(not(feature = "board-heltec-v4"))]
+const UI_BOARD: UiBoard = UiBoard::TDeck;
 
 // ── UI events (radio → UI) ────────────────────────────────────────────────────
 
@@ -1229,7 +1244,7 @@ pub struct UiRuntime<'d> {
     /// The keyboard backlight now has two conceptual "wants": the
     /// screen-follows rule (on while awake, off while asleep) and the
     /// incoming-message blink loop (on/off pulses while asleep). Both are
-    /// routed through the single arbiter `sync_keyboard_backlight`, which
+    /// routed through the single arbiter `sync_blink_backlights`, which
     /// computes the desired state from `screen_asleep` + `notif.poll_blink`
     /// and writes only on a change from this cached value — see that
     /// function's doc. Without a single owner, the two rules would fight
@@ -1238,6 +1253,24 @@ pub struct UiRuntime<'d> {
     /// Driver gating: T-Deck-only, together with `keyboard` above.
     #[cfg(not(feature = "board-heltec-v4"))]
     kb_backlight_on: bool,
+    /// Last LCD-backlight state the blink arbiter (`sync_blink_backlights`)
+    /// wrote on the Heltec — its Heltec-side counterpart of
+    /// `kb_backlight_on` above, same write-only-on-change discipline.
+    ///
+    /// The Heltec has no keyboard, so the SAME incoming-message blink rule
+    /// (identical schedule, identical `notif.poll_blink` call) is applied to
+    /// this board's digital LCD backlight enable instead — see
+    /// `firmware_core::ui::idle_tick::blink_outputs`, which is what decides
+    /// per board that the blink owns the LCD backlight HERE and never on the
+    /// T-Deck. This field is only the cache; `wake_screen` and `sleep_screen`
+    /// re-assert the level themselves and keep this cache in lockstep, so an
+    /// awake tick's "blink wants it on" stays a no-op instead of re-writing
+    /// (and, on a PWM board, re-writing full duty over the configured
+    /// brightness).
+    ///
+    /// Driver gating: Heltec-only, opposite of `kb_backlight_on`.
+    #[cfg(feature = "board-heltec-v4")]
+    lcd_blink_on: bool,
     /// Last backlight brightness percentage actually written to the LEDC
     /// channel via `BoardDisplay::set_brightness` — the arbiter
     /// `sync_backlight_brightness` compares `RuntimeSettings.
@@ -1776,6 +1809,11 @@ impl<'d> UiRuntime<'d> {
             // redundant re-write of the same state.
             #[cfg(not(feature = "board-heltec-v4"))]
             kb_backlight_on: true,
+            // Heltec counterpart: `HeltecDisplay::new` already drove the
+            // digital backlight HIGH, so the blink arbiter's cache starts
+            // TRUE for the same "first arbiter call is a no-op" reason.
+            #[cfg(feature = "board-heltec-v4")]
+            lcd_blink_on: true,
             // Matches the boot-time `BoardDisplay::new` write (full duty),
             // so the arbiter's first `step()` call only writes a non-default
             // NVS-loaded value instead of redundantly re-writing 100 — same
@@ -2950,7 +2988,7 @@ impl<'d> UiRuntime<'d> {
         // the same `last_activity_ms` clock the sleep check already used.
         // This block only OWNS `self.dim_applied`'s value; the actual LEDC
         // write happens in `sync_backlight_brightness` below (single-arbiter
-        // discipline, same split `sync_keyboard_backlight` already uses) so
+        // discipline, same split `sync_blink_backlights` already uses) so
         // the dim step and a live admin-menu brightness edit can never race
         // within one `step()` call.
         if !self.screen_asleep {
@@ -2980,14 +3018,15 @@ impl<'d> UiRuntime<'d> {
             }
         }
 
-        // ── Keyboard-backlight arbiter ────────────────────────────────────────
+        // ── Backlight-blink arbiter ───────────────────────────────────────────
         // Runs after both the wake path (touch/keyboard poll, above) and the
         // sleep path (inactivity check, just above) have settled
         // `screen_asleep` for this iteration, and after `handle_event` (top of
         // `step()`) has had a chance to start the blink loop for a
-        // just-arrived message. See `sync_keyboard_backlight`'s doc.
-        #[cfg(not(feature = "board-heltec-v4"))]
-        self.sync_keyboard_backlight(now_ms);
+        // just-arrived message. Drives the keyboard co-processor's backlight
+        // on the T-Deck and the panel's digital backlight on the Heltec — see
+        // `sync_blink_backlights`'s doc.
+        self.sync_blink_backlights(now_ms);
 
         // ── Backlight-brightness arbiter (meshcadet-power-optimization
         // Phase 4) ───────────────────────────────────────────────────────
@@ -5030,10 +5069,14 @@ impl<'d> UiRuntime<'d> {
     /// from `step()`'s touch/keyboard poll blocks the moment a
     /// wake-triggering input is detected while asleep.
     ///
-    /// Does NOT touch the keyboard co-processor's backlight directly — that
-    /// is `sync_keyboard_backlight`'s job, the single arbiter that both this
-    /// wake transition and the blink loop feed into (see its doc and the
-    /// `kb_backlight_on` field doc for why there is exactly one writer).
+    /// Does NOT touch the backlight the blink owns directly — that is
+    /// `sync_blink_backlights`' job, the single arbiter that both this wake
+    /// transition and the blink loop feed into (see its doc and the
+    /// `kb_backlight_on`/`lcd_blink_on` field docs for why there is exactly
+    /// one writer per board). On the Heltec it does re-assert the panel's own
+    /// level (below) and keeps the arbiter's `lcd_blink_on` cache in lockstep
+    /// with that write, so the awake tick later in this same `step()` is a
+    /// no-op rather than a second write.
     ///
     /// Also unconditionally re-syncs the ContactList screen's two tab models
     /// (`refresh_contact_list_lists`) — closes the sleep→wake gap where the
@@ -5062,6 +5105,17 @@ impl<'d> UiRuntime<'d> {
     /// repaint the WHOLE window rather than whatever partial dirty-region
     /// state Slint happens to hold — see `render_gate`'s doc for why the
     /// GRAM can no longer be trusted current after any asleep window.
+    ///
+    /// ACTUAL OBSERVABLE SEQUENCE (unchanged here, stated so it is not
+    /// re-derived): `wake` = SLPOUT + 120ms settling + DISPON → backlight
+    /// `set_brightness(configured)` → `request_redraw()` → the repaint itself
+    /// runs later in the SAME `step()`'s render section (after the arbiters).
+    /// So the panel is awake before anything is lit (never a wasted repaint
+    /// into a sleeping controller) but the backlight IS lit one render-section
+    /// away from the repaint. On the Heltec the gap shows black, not stale UI:
+    /// `sleep_screen` already filled GRAM with black and the render gate kept
+    /// every in-between frame out of it. On the T-Deck the gap is unchanged
+    /// and still shows the frame that was on screen at sleep onset.
     fn wake_screen(&mut self, now_ms: u64) {
         let was_asleep = self.screen_asleep;
         if let Err(e) = self.display.wake() {
@@ -5072,6 +5126,15 @@ impl<'d> UiRuntime<'d> {
             log::warn!("ui: wake_screen backlight-on failed: {:?}", e);
         }
         self.backlight_brightness_applied = brightness;
+        // Heltec: the blink arbiter's cache must follow THIS write (the
+        // awake state is this transition's, not the blink's) — see
+        // `lcd_blink_on`'s field doc. `brightness` is never 0 in practice
+        // (`BACKLIGHT_BRIGHTNESS_MIN_PCT` is 10), but it is compared as a
+        // level so this cannot drift from what was actually written.
+        #[cfg(feature = "board-heltec-v4")]
+        {
+            self.lcd_blink_on = brightness > 0;
+        }
         self.dim_applied = false;
         self.notif.stop_blink();
         self.screen_asleep = false;
@@ -5100,24 +5163,73 @@ impl<'d> UiRuntime<'d> {
     /// back on"), which was true only while `render_if_needed` ran
     /// unconditionally; Phase 5 deliberately stops that.
     ///
-    /// Does NOT touch the keyboard co-processor's backlight directly — see
-    /// `wake_screen`'s doc; `sync_keyboard_backlight` picks up the new
-    /// `screen_asleep` state (and turns the keyboard backlight off, absent an
-    /// active blink loop) on its next call this same `step()`. Also resets
+    /// Does NOT touch the backlight the blink owns directly — see
+    /// `wake_screen`'s doc; `sync_blink_backlights` picks up the new
+    /// `screen_asleep` state (and turns that backlight off, absent an active
+    /// blink loop) on its next call this same `step()`. Also resets
     /// `dim_applied` (defensive — the caller only ever reaches this from
     /// `ScreenIdleAction::Sleep`, which its own pure-function contract never
     /// pairs with a live dim, but `screen_asleep == true` should never leave
     /// a stale `true` behind for the next wake cycle to inherit).
+    ///
+    /// **The step ORDER is data, not a comment.** The sequence comes from
+    /// `firmware_core::ui::idle_tick::sleep_sequence(UI_BOARD)` and is executed
+    /// here step by step ([`Self::apply_sleep_step`]), so a host test asserts
+    /// the exact order `sleep_screen` runs — backlight off, (Heltec) black-fill,
+    /// DISPOFF+SLPIN. That order matters twice over: the backlight is already
+    /// off when GRAM is filled and when the DCS commands go out, so no step is
+    /// ever visible; and the fill lands BEFORE `SLPIN`, while the controller
+    /// still accepts GRAM writes, so it is the last thing the panel would ever
+    /// show.
+    ///
+    /// Heltec `ClearToBlack` (absent from the T-Deck's sequence, and its
+    /// `HeltecDisplay::clear_to_black` method does not even exist on a T-Deck
+    /// build): the incoming-message blink relights this panel's backlight while
+    /// the controller is in `DISPOFF`/`SLPIN`. `DISPOFF` cannot be verified on
+    /// a 3-wire panel (no MISO), so "the controller blanked its output" is an
+    /// assumption. Filling GRAM with black once, here, makes the first blink's
+    /// "on" phase reveal black even if `DISPOFF` were ineffective — the blink
+    /// itself drives the backlight ONLY and never renders (see
+    /// `sync_blink_backlights`' doc and `render_gate`).
     fn sleep_screen(&mut self) {
-        if let Err(e) = self.display.set_backlight(false) {
-            log::warn!("ui: sleep_screen backlight-off failed: {:?}", e);
-        }
-        if let Err(e) = self.display.sleep() {
-            log::warn!("ui: sleep_screen ST7789 DISPOFF/SLPIN failed: {:?}", e);
+        for &step in sleep_sequence(UI_BOARD) {
+            self.apply_sleep_step(step);
         }
         self.screen_asleep = true;
         self.dim_applied = false;
         log::info!("ui: screen sleep (inactivity timeout)");
+    }
+
+    /// Run one [`SleepStep`] of the sleep transition — see [`Self::sleep_screen`]
+    /// for the ordering contract and why each step is where it is.
+    fn apply_sleep_step(&mut self, step: SleepStep) {
+        match step {
+            SleepStep::BacklightOff => {
+                if let Err(e) = self.display.set_backlight(false) {
+                    log::warn!("ui: sleep_screen backlight-off failed: {:?}", e);
+                }
+                // Keep the blink arbiter's cache in lockstep with this write
+                // (Heltec only — the field does not exist on a T-Deck build).
+                #[cfg(feature = "board-heltec-v4")]
+                {
+                    self.lcd_blink_on = false;
+                }
+            }
+            // Heltec-only: `sleep_sequence(TDeck)` never yields this step and
+            // `clear_to_black` exists only on `HeltecDisplay`, so the T-Deck's
+            // sleep path cannot reach a GRAM fill.
+            SleepStep::ClearToBlack => {
+                #[cfg(feature = "board-heltec-v4")]
+                if let Err(e) = self.display.clear_to_black() {
+                    log::warn!("ui: sleep_screen GRAM black-fill failed: {:?}", e);
+                }
+            }
+            SleepStep::DisplaySleep => {
+                if let Err(e) = self.display.sleep() {
+                    log::warn!("ui: sleep_screen ST7789 DISPOFF/SLPIN failed: {:?}", e);
+                }
+            }
+        }
     }
 
     /// Mirror the admin-menu's `notif_visual`/`notif_audible` master toggles
@@ -5144,38 +5256,80 @@ impl<'d> UiRuntime<'d> {
         self.notif.set_prefs(notif_prefs_from_toggles(settings.notif_visual, settings.notif_audible));
     }
 
-    /// Single arbiter for the keyboard co-processor's backlight — the ONLY
-    /// place in the runtime allowed to call `KeyboardDriver::set_backlight`.
+    /// Single arbiter for the backlight the incoming-message blink drives —
+    /// the ONLY place in the runtime allowed to call
+    /// `KeyboardDriver::set_backlight` (T-Deck) or to drive the Heltec's LCD
+    /// backlight from a notification (Heltec, while asleep).
     ///
-    /// Two rules want to drive this one piece of hardware: "follow the
-    /// screen" (on while awake, off while asleep) and the incoming-message
-    /// blink loop (on/off pulses while asleep). Computing a single desired
-    /// value here from
-    /// `screen_asleep` + `notif.poll_blink` and writing only on change is what
-    /// keeps the two rules from fighting over the wire — awake always wins outright (`true`,
-    /// blink is irrelevant once awake since `wake_screen` already stopped it),
-    /// asleep defers entirely to the blink loop's on/off/quiet schedule
-    /// (`false` whenever no loop is running, matching the old
-    /// screen-follows-only behaviour).
+    /// The rule itself is pure and host-tested
+    /// (`firmware_core::ui::idle_tick::blink_outputs`, parameterised by
+    /// `UI_BOARD`) — this method only APPLIES the decision, to the keyboard
+    /// co-processor's backlight on the T-Deck or to `HeltecDisplay::
+    /// set_backlight` (a digital GPIO) on the Heltec. The schedule is
+    /// identical on both boards: the same `notif.poll_blink(now_ms)` result,
+    /// the same `BLINK_COUNT`/`BLINK_PHASE_MS` constants, no new pattern.
+    ///
+    /// Two rules want to drive one piece of hardware: "follow the screen"
+    /// (on while awake, off while asleep) and the incoming-message blink loop
+    /// (on/off pulses while asleep). Computing a single desired value here
+    /// from `screen_asleep` + `notif.poll_blink` and writing only on change is
+    /// what keeps the two rules from fighting over it — awake always wins
+    /// outright (`true`; the blink is irrelevant once awake since
+    /// `wake_screen` already stopped it), asleep defers entirely to the blink
+    /// loop's on/off/quiet schedule (`false` whenever no loop is running,
+    /// matching the old screen-follows-only behaviour).
+    ///
+    /// NOTHING is rendered here — the blink drives a backlight level, never a
+    /// frame. On the Heltec that is the whole safety property: the controller
+    /// stays `DISPOFF`+`SLPIN` with a black-filled GRAM
+    /// (`sleep_sequence`'s `ClearToBlack` step) and `render_gate` keeps
+    /// `render_if_needed` off for the entire asleep window, so a blink's "on"
+    /// phase can only ever reveal a blank black panel, never a stale UI frame.
     ///
     /// Called once per `step()`, after both the touch/keyboard wake path and
     /// the inactivity-timeout sleep path have had a chance to update
     /// `screen_asleep` for this iteration, and after `handle_event` has had a
     /// chance to start the blink loop for a just-arrived message.
-    #[cfg(not(feature = "board-heltec-v4"))]
-    fn sync_keyboard_backlight(&mut self, now_ms: u64) {
-        let desired = if self.screen_asleep {
+    fn sync_blink_backlights(&mut self, now_ms: u64) {
+        // Exactly ONE `poll_blink` call per tick, and only while asleep —
+        // byte-for-byte the call the keyboard-only arbiter has always made
+        // (while awake `wake_screen` has stopped the loop, so polling would
+        // be a no-op anyway, but the short-circuit keeps the schedule the
+        // blink state machine actually observes unchanged).
+        let blink_on = if self.screen_asleep {
             self.notif.poll_blink(now_ms)
         } else {
-            true
+            false
         };
-        if desired != self.kb_backlight_on {
-            if let Some(ref mut kb) = self.keyboard {
-                if let Err(e) = kb.set_backlight(desired) {
-                    log::warn!("ui: keyboard backlight sync({}) failed: {:?}", desired, e);
+        let outputs = blink_outputs(UI_BOARD, self.screen_asleep, blink_on);
+
+        // Keyboard co-processor backlight — T-Deck only: `self.keyboard` does
+        // not exist on the Heltec, and `blink_outputs` never asks for it there.
+        #[cfg(not(feature = "board-heltec-v4"))]
+        if let Some(desired) = outputs.keyboard {
+            if desired != self.kb_backlight_on {
+                if let Some(ref mut kb) = self.keyboard {
+                    if let Err(e) = kb.set_backlight(desired) {
+                        log::warn!("ui: keyboard backlight sync({}) failed: {:?}", desired, e);
+                    }
                 }
+                self.kb_backlight_on = desired;
             }
-            self.kb_backlight_on = desired;
+        }
+
+        // LCD backlight — Heltec only: the panel's digital enable line, and
+        // `blink_outputs` only ever asks for it on this board. `wake_screen`
+        // and `sleep_screen` own the awake/off transitions and keep
+        // `lcd_blink_on` in lockstep, so this arm only ever fires on a blink
+        // phase change (or on the awake re-assert right after a wake).
+        #[cfg(feature = "board-heltec-v4")]
+        if let Some(desired) = outputs.lcd {
+            if desired != self.lcd_blink_on {
+                if let Err(e) = self.display.set_backlight(desired) {
+                    log::warn!("ui: lcd backlight blink sync({}) failed: {:?}", desired, e);
+                }
+                self.lcd_blink_on = desired;
+            }
         }
     }
 
@@ -5189,7 +5343,7 @@ impl<'d> UiRuntime<'d> {
     /// so a stepper edit doesn't write the LEDC channel directly. Instead it
     /// only updates `RuntimeSettings`, and this arbiter — called once per
     /// `step()`, same "write only on change" discipline as
-    /// `sync_keyboard_backlight` — notices the change and applies it, giving
+    /// `sync_blink_backlights` — notices the change and applies it, giving
     /// the stepper live visual feedback within one tick while the admin menu
     /// (always on-screen, i.e. awake) is open. A no-op while `screen_asleep`:
     /// that state's LEDC duty is owned entirely by `wake_screen`/
@@ -5200,7 +5354,7 @@ impl<'d> UiRuntime<'d> {
     /// meshcadet-power-optimization Phase 5: folds in `self.dim_applied`
     /// (set by the screen-sleep inactivity check via `screen_idle_action`)
     /// as a SECOND desired-brightness input — same "single arbiter, write
-    /// only on change" shape `sync_keyboard_backlight` already uses to
+    /// only on change" shape `sync_blink_backlights` already uses to
     /// reconcile two writers of one piece of hardware. The dim step and a
     /// live admin-menu brightness edit can never fight over the LEDC duty
     /// because both are read HERE, in one place: `dim_brightness_pct`
@@ -5232,7 +5386,8 @@ impl<'d> UiRuntime<'d> {
 // `incoming_message_is_unread`, `roll_selection`,
 // `battery_display_fields_changed`, `notif_prefs_from_toggles`, and (Phase 5)
 // `screen_idle_action`/`dim_brightness_pct`/`render_gate`/
-// `wake_forces_full_repaint`/`next_tick_period_ms` (`idle_tick`) are all
+// `wake_forces_full_repaint`/`next_tick_period_ms`/`blink_outputs`/
+// `sleep_sequence` (`idle_tick`) are all
 // pure functions with no hardware/Slint dependency — they now live in
 // `firmware_core::ui` and its screen-named submodules (see the grouped
 // imports near the top of this file) so their tests execute under `cargo
