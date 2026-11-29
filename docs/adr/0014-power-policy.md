@@ -204,8 +204,10 @@ clause below rather than inherit an implicit one from here.
    exclusion is "tied to this board's pin assignment". ADR-0017 records a
    second board — the Heltec WiFi LoRa 32 V4, whose radio DIO1 is GPIO14 and
    therefore *is* RTC-capable — where that premise does not hold, so the
-   clause's first sentence does not apply there and deep sleep is that board's
-   software "off" state (ADR-0017 D1/D2). The clause's second half is
+   clause's first sentence does not apply there and deep sleep would be that
+   board's software "off" state (ADR-0017 D1/D2), retained as a recorded
+   option and not implemented (ADR-0017's status update). The clause's second
+   half is
    unaffected and stays true on every board, including that one: deep sleep
    still destroys volatile SPI2/UART state and is still incompatible with
    P4's continuous-RX invariant, which ADR-0017 treats as a constraint on

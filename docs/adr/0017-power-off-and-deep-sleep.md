@@ -1,6 +1,7 @@
 # ADR-0017 — Power-Off and Low-Power State: A Hardware Latch on One Board, Software Deep Sleep on the Other
 
-- **Status:** Proposed (2026-11-27)
+- **Status:** Not planned (2026-11-29) — design retained as a recorded
+  option, not pending work. See §Status update.
 - **Deciders:** Maintainer design review
 - **Supersedes:** ADR-0014 §D4 clause 5 ("deep sleep is permanently out") and
   its two restatements (§D5 row 2 and the "Implementing deep sleep in any
@@ -9,7 +10,8 @@
   ADR-0014 §D4 clause 5 carries a one-paragraph note pointing here; the other
   two places are read as scoped by that note and are not edited.
 - **Implements:** ADR-0016 §D6's capability-driven-feature pattern (D7 here),
-  on ADR-0016 §D1/§D2's compile-time board-fact data model.
+  on ADR-0016 §D1/§D2's compile-time board-fact data model. **Design only:
+  no part of this ADR is implemented** — see §Status update.
 - **Depends on:** ADR-0016 slice (d) — a Heltec target has to exist before a
   Heltec-only capability can be compiled into anything. This ADR schedules no
   part of that slice and does not re-plan it.
@@ -20,8 +22,36 @@
   discarded.
 - **Code:** None. This ADR is docs-only — no firmware, `firmware-core`,
   `sdkconfig`, `firmware/src/pm.rs`, protocol or host change accompanies it. It is the
-  contract the implementing leg argues against in its own artifact, the same
+  contract an implementing leg would argue against in its own artifact, the same
   posture ADR-0014 takes toward its campaign legs.
+
+## Status update (2026-11-29)
+
+**Decided: not implemented, and not planned at this time.** The Heltec's true
+"off" is the **hardware** route — hold **PWR ~3 s**, which cuts power through
+the EC190708 one-button load switch. Firmware has no input to that part
+(§Context), so there is no firmware half of "off" to build, and the app
+relies on the hardware cut.
+
+**This design is kept as a recorded option, not as pending work.** It is the
+specification to pick up if standby current ever becomes a real requirement:
+reviewable, decision-complete, and explicitly not a queue item, a milestone or
+anything a reviewer should expect code for.
+
+**Why.** The standby win only matters on battery, the implementation carries a
+shutdown-sequencing hazard — dropping the FEM LDO while CSD is still high
+back-powers the FEM through the SoC's output drivers (D3) — and the
+battery-life case for it has not been made.
+
+**What stays true without it.** The hardware facts this record established do
+not depend on the tier existing: the EC190708 is the only true zero and is
+outside firmware's reach, D3's stop-radio → CTX-low → CSD-low → LDO-off order
+is already the contract the radio's TX exit path follows, and D4's "never hold
+GPIO0" rule is what would keep any future tier wakeable. ADR-0014 §D4 clause
+5's exclusion continues to describe shipped behaviour on **both** boards —
+neither has a software sleep. D2's scoping stays a statement about the pin
+facts (the clause's premise is board-specific), not a commitment to build the
+tier on the Heltec.
 
 ## Context
 
@@ -124,6 +154,11 @@ Two consequences follow immediately, and both are load-bearing:
 ask the device to stop. It is entered deliberately, it ends availability on
 purpose, and it is never entered by a timer, a policy, or an idle heuristic.
 
+**Not implemented (see §Status update).** No board enters this state today:
+the shipped "off" is the PWR hold. This is the specification of the tier as it
+would be built if the option were taken up, not a description of current
+behaviour.
+
 **Why that framing rather than "a very low power mode".** Deep sleep drops
 continuous RX and the SX1262 entirely: the radio's supply is on Vext, and Vext
 off means the receiver is gone — including the SX1262's own continuous-RX draw
@@ -165,6 +200,11 @@ also put the device in a reboot loop by design, paying a cold boot per cycle.
 Plus is not such a board; the Heltec V4 is. Everything else in ADR-0014 stands
 unchanged, including the light-sleep contract (§D4 clauses 1–4) and the rest
 of §D5.
+
+**Inert while unbuilt (see §Status update).** With no software sleep on either
+board, ADR-0014's clause still describes both boards' shipped behaviour; this
+section records that the clause's premise is board-specific, not that the
+Heltec now has the state.
 
 **The clause has three parts, and only one of them is general.** Reading it as
 written (`docs/adr/0014-power-policy.md:192-200`):
@@ -237,7 +277,9 @@ direction, driving CSD (and GPIO46) LOW *before* the LDO comes up, and
 `enable_vext` (`firmware/src/heltec_probe.rs:540`) applies the same discipline
 to a rail one level up, floating every Vext load pin before the rail is
 enabled. A shutdown path that does not mirror those two functions is wrong,
-whatever it measures.
+whatever it measures. No sleep path exists (§Status update); the one place the
+order runs today is the radio's TX exit path, which stops the radio (step 4)
+before dropping CTX (step 5).
 
 **The damaging inversion, spelled out because "wrong order" sounds cosmetic
 and is not.** Take the LDO down first, while CSD and CTX are still driven high:
@@ -277,7 +319,9 @@ only thing that de-asserts CTX.
 could let the surrounding network pull it to an *asserting* level**. Every pad
 that passes the test is held; every pad that fails it is not. Holding
 everything is not a safe default: holds cost leakage, and one of them costs
-the only wake path.
+the only wake path. Nothing is held today because no shutdown path exists
+(§Status update); this is the hold set a future implementation must use, not
+a description of landed code.
 
 On this board "would float high" and "would float asserting" are the same
 set: every control that matters asserts **high** (CSD, CTX, the FEM LDO's
@@ -343,6 +387,10 @@ worst kind of failure to ship because it only shows up in the field.
 
 ### D5 — User-visible behaviour: entry, indication, wake, and the true-zero hint
 
+**Not implemented (see §Status update).** There is no sleep gesture, menu row
+or indication in the shipped firmware; the entry, indication, wake and
+state-save behaviour below is the specification for the option.
+
 **Entry — two of them, both deliberate:**
 
 - **Long-press USER (GPIO0) for ~3–4 s**, with a **post-boot guard**. The
@@ -406,7 +454,9 @@ one action; they are the discoverable and the habitual path to the same one.
 
 **Decision.** The software state is called **Sleep**. The word **Off** is
 reserved for the hardware cut. No string, menu row, doc page or log line may
-describe the software state as "off", "power off" or "shut down".
+describe the software state as "off", "power off" or "shut down". No
+software-state string is shipped, because the state is not built (§Status
+update); if it is, this naming contract applies unchanged.
 
 | Concept | Wording | Where it appears |
 |---|---|---|
@@ -452,7 +502,10 @@ look like something firmware could automate.
 
 **Decision.** Deep sleep is a **board capability**, declared as data on the
 board profile and compiled in only for boards that declare it — the same shape
-ADR-0016 §D6 chose for text entry, and for the same reasons.
+ADR-0016 §D6 chose for text entry, and for the same reasons. **Not built (see
+§Status update):** `BoardProfile` has no `sleep` field today and the enum below
+is design, not code; the capability-completeness check lands with an
+implementation.
 
 ```rust
 /// Whether this board has a firmware-reachable low-power state, and what
@@ -510,7 +563,9 @@ mis-set feature is invisible until a rail is already inverted.
 ### D8 — Two tiers, and the 30 s screen timer stays where it is
 
 **Decision.** There are two distinct low-power tiers and they are not to be
-collapsed:
+collapsed. **Tier 2 is not built (see §Status update),** so tier 1 is the whole
+shipped low-power story; the separation below is the rule if the second tier
+is ever scheduled.
 
 | | Tier 1 — screen off | Tier 2 — deep sleep |
 |---|---|---|
@@ -638,8 +693,11 @@ depends on it rather than inferred from this document.
 
 ## Alternatives Considered
 
-**A1 — No software sleep on the Heltec; the PWR hold is enough.** Rejected,
-but for a narrower reason than "more power saving is better". The hardware cut
+**A1 — No software sleep on the Heltec; the PWR hold is enough.** **Status
+update (2026-11-29): this is the shipped position — see §Status update.** It
+was rejected as a *complete* answer, for the narrower reason below rather than
+"more power saving is better": the recorded design is the additive state a
+future requirement could justify. The hardware cut
 already delivers true zero, so software sleep cannot beat it on power; what it
 adds is a state the hardware cannot express — *suspended, state restored, back
 on one short button press*. Without it, "off for the afternoon" costs a full
@@ -684,7 +742,7 @@ trusted to notice a mistake.
 ## Out of scope
 
 - Any code, `sdkconfig`, `firmware/src/pm.rs` or build-file change. This
-  ADR is docs-only; the implementing leg lands separately.
+  ADR is docs-only, and no implementing leg is scheduled (§Status update).
 - The Heltec production bring-up path (FEM/Vext power-*up*). D3 states the
   forward and reverse directions are one contract, but only the down direction
   is decided here.
