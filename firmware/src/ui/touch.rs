@@ -502,12 +502,11 @@ impl<'d> Chsc6xTouchDriver<'d> {
         if !self.logged_first {
             self.logged_first = true;
             log::info!("chsc6x first frame: {report}");
-            log::info!(
-                "chsc6x transform: rotation={:?} native={:?} screen={:?}",
-                self.transform.rotation,
-                self.transform.native,
-                self.transform.screen_extent(),
-            );
+            // Formatted in `firmware_core` so the line's numbers — in
+            // particular `screen`, which must equal `screen_extent()` — are
+            // pinned by a host test rather than by this argument list.
+            let transform_line = self.transform.log_line();
+            log::info!("{transform_line}");
         }
 
         let event = self.debouncer.update(now_ms, report.sample()).or_else(|| {

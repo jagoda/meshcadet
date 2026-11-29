@@ -49,8 +49,11 @@
 //! On a bare board GPIO6 is just a header pin (the V4 datasheet lists it as
 //! `GPIO6, ADC1_CH5, TOUCH6` only), so driving it there would be driving a pin
 //! whose load is unknown — exactly the class of thing this project's board
-//! table exists to prevent. [`crate::board_pins::BUZZER_FITTED`] carries that
-//! gate (`PanelVariant::TftKit` only).
+//! table exists to prevent. The line is GPIO6 on the R2/V1 kit tables and
+//! GPIO4 on the R8 TFT kit, and [`crate::board_pins::BUZZER_FITTED`] carries
+//! the gate: it reads `BoardVariant::buzzer_fitted()` and is true only for a
+//! `PanelVariant::TftKit` build, so a bare-panel board never drives a buzzer
+//! pin whose load is unknown.
 //!
 //! # Why LEDC timer 0 / channel 0 are free on this board
 //!
@@ -416,6 +419,11 @@ impl<'d> PiezoBuzzer<'d> {
     /// observer can confirm the transducer is fitted and driven before
     /// testing the notification path. Playback still ends through the same
     /// [`Player`] terminal-silence contract as every other tone.
+    ///
+    /// Built with `--features board-heltec-v4,diagnostics` (the repository
+    /// README's Heltec diagnostics build section gives the exact command), so
+    /// "is my optional buzzer module fitted and working?" is answered by one
+    /// beep at boot rather than by listening for a notification.
     #[cfg(feature = "diagnostics")]
     pub fn play_diagnostic_burst(&mut self) {
         static BURST: [ToneBurst; 1] = [ToneBurst {

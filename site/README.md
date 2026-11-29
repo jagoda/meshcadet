@@ -71,7 +71,9 @@ all three in sync.
   answers it from the device itself — physical shape and screen orientation,
   keyboard presence, and whether the display was a kit the owner fitted — and
   names the Heltec build's known gaps (no battery level, audible
-  notifications only with the optional kit buzzer fitted, unverified GPS, no
+  notifications only with the optional kit buzzer module fitted, while visual
+  notifications pulse the panel backlight without it and the firmware cannot
+  detect whether the module is present, unverified GPS, no
   antenna detection) and that no release
   publishes a Heltec image yet, rather than leaving them for the user to
   discover after flashing. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
