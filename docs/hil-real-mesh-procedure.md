@@ -464,8 +464,44 @@ fight with §I's screen-follows rule over the same backlight.
 If the blink races with §I's screen-follows rule (backlight flickers
 erratically, or relights immediately after a blink instead of returning to
 off), suspect two writers on the keyboard backlight instead of the single
-`sync_keyboard_backlight` arbiter (`firmware/src/ui/mod.rs`) — `wake_screen`/
+`sync_blink_backlights` arbiter (`firmware/src/ui/mod.rs`; called
+`sync_keyboard_backlight` before it also took on the Heltec's LCD backlight) —
+`wake_screen`/
 `sleep_screen` must not call `KeyboardDriver::set_backlight` directly.
+
+### J2. Heltec V4: incoming-message LCD-backlight blink, on a black panel
+
+Same visual notification on the Heltec kit, which has **no keyboard**. The
+identical blink schedule runs, but it drives the panel's own (digital, GPIO)
+backlight — and the panel must show nothing but black for every pulse. The
+screen-sleep transition is backlight-off → GRAM black-fill → `DISPOFF`/`SLPIN`
+(`firmware_core::ui::idle_tick::sleep_sequence`); the blink drives the
+backlight ONLY and the render gate keeps every frame out of the panel while
+asleep.
+
+1. Flash `bash firmware/scripts/build-heltec-v4.sh --flash` and let the
+   screen sleep (§H, or set `screen_sleep_timeout_s` to its minimum in the
+   admin menu for a quick check).
+2. Send a DM. **Expected:** the LCD backlight pulses ~3 times on the same
+   ~150 ms on/off phases and ~5 s burst interval as the T-Deck (§J), and
+   during every "on" pulse the panel shows **black and nothing else** — no
+   contact list, no message text, no leftover frame from when sleep began.
+3. While the loop is still running, send a second message. **Expected:** one
+   loop on the original schedule — no restart, no faster blinking.
+4. Touch the screen. **Expected:** the panel comes back with the full current
+   UI (the forced full repaint) and the backlight solid on. `SLPOUT`+`DISPON`
+   run before the backlight is re-lit, and the repaint lands later in the same
+   `step()`, so the only content visible in that window is the black fill.
+5. Let it sleep again with no pending message. **Expected:** backlight stays
+   off — no spontaneous pulse.
+
+If the backlight pulses but the panel shows stale UI rather than black, the
+sleep-time GRAM fill did not run — check that `sleep_screen` still executes
+`sleep_sequence`'s `ClearToBlack` step before `DISPOFF`/`SLPIN`. If the
+backlight never pulses at all, check the same two things §J's closing
+paragraph lists (visual pref, and a single writer), plus that this is really a
+`board-heltec-v4` build: on the T-Deck the blink is deliberately keyboard-only
+(`blink_outputs` returns no LCD write for it).
 
 ### K. Accent colour order
 

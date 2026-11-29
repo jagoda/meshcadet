@@ -362,7 +362,10 @@ figure from ~270.7ms to ~200.7ms in turn.
 
 **Constraint P3 (notifications) — a correctness bound, not a nicety.** The
 incoming-message blink is RENDERED, not merely fired, at the tick period
-(`sync_keyboard_backlight`'s `notif.poll_blink` call). The asleep tick only
+(`sync_keyboard_backlight`'s `notif.poll_blink` call — the same arbiter, now
+named `sync_blink_backlights` because it applies that identical call to
+whichever backlight the board actually has: `firmware_core::ui::idle_tick::
+blink_outputs`). The asleep tick only
 slows to `ASLEEP_IDLE_TICK_MS` while no blink burst is live; a live burst
 forces the tick back to `ASLEEP_BLINK_TICK_MS` (50 ms), inside the Nyquist
 bound against `BLINK_PHASE_MS` (150 ms, `firmware_core::notification`) —

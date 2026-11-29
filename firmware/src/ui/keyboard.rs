@@ -57,7 +57,7 @@
 //! be the feasibility gate for a second rule — blinking the backlight for an
 //! incoming message while asleep — so
 //! [`crate::ui::UiRuntime`] now routes every write through a single
-//! `sync_keyboard_backlight` arbiter rather than writing from the
+//! `sync_blink_backlights` arbiter rather than writing from the
 //! wake/sleep transitions directly, to keep the two rules from fighting over
 //! the same wire.
 
@@ -182,7 +182,7 @@ impl<'d> KeyboardDriver<'d> {
     /// returning, matching `poll_key`'s discipline so a backlight write can
     /// never overlap a touch transaction sharing this I2C1 bus.
     ///
-    /// Called from [`crate::ui::UiRuntime`]'s `sync_keyboard_backlight`
+    /// Called from [`crate::ui::UiRuntime`]'s `sync_blink_backlights`
     /// arbiter (and once at boot) — the single place that decides the
     /// keyboard backlight's on/off state from both the screen-follows rule
     /// and the incoming-message blink loop, so the two never issue

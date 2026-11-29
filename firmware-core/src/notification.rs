@@ -476,9 +476,11 @@ impl NotifDispatcher {
     /// blink loop at `now_ms` — see [`BlinkLoop::poll`].
     ///
     /// Intended to be called exactly once per `step()`, from the single
-    /// keyboard-backlight arbiter (`UiRuntime::sync_keyboard_backlight`) —
-    /// see that function's doc for why only one place is allowed to write the
-    /// keyboard backlight at all.
+    /// backlight-blink arbiter (`UiRuntime::sync_blink_backlights`) — see
+    /// that function's doc for why only one place is allowed to write the
+    /// blink-driven backlight at all, on either board (`blink_outputs`,
+    /// `ui::idle_tick`, decides WHICH backlight that is: the T-Deck's
+    /// keyboard co-processor, the Heltec kit's digital LCD backlight).
     pub fn poll_blink(&mut self, now_ms: u64) -> bool {
         self.blink.poll(now_ms)
     }
