@@ -919,6 +919,11 @@ pub struct UiRuntime<'d> {
     /// Heltec) — the UI then degrades to visual-only notifications, same
     /// graceful-degradation pattern as `keyboard`.
     buzzer: Option<Buzzer<'d>>,
+    /// `diagnostics` (Heltec only): arm the one-shot transducer self-test
+    /// burst for the next [`Self::step`] call. See the trigger in `step()`'s
+    /// buzzer block for why it is deferred out of `new()`.
+    #[cfg(all(feature = "board-heltec-v4", feature = "diagnostics"))]
+    boot_tone_pending: bool,
     /// The dispatcher-bound command channel (ADR-0012 D3) — `on_send_message`
     /// and `persist_runtime_settings` `try_send` onto this directly (C2:
     /// never blocks; a full/disconnected queue surfaces a refusal to the
@@ -1722,6 +1727,8 @@ impl<'d> UiRuntime<'d> {
             active_orientation: Orientation::from_panel_rotation(display::PANEL.rotation),
             notif: NotifDispatcher::new(notification::NotifPrefs::default()),
             buzzer,
+            #[cfg(all(feature = "board-heltec-v4", feature = "diagnostics"))]
+            boot_tone_pending: true,
             cmd_tx,
             events: Vec::new(),
             messages: std::collections::HashMap::new(),
@@ -2567,6 +2574,22 @@ impl<'d> UiRuntime<'d> {
         // pending-tone slot, so a sequence set by `handle_event`'s
         // `self.notif.fire(...)` calls above is played exactly once per
         // `step()` even if `step()` is re-entered before the next radio event.
+        // `diagnostics` (Heltec only): one short in-band transducer self-test
+        // burst, armed at construction and fired here — from the first
+        // `step()`, not from `UiRuntime::new()` — because `Player` deadlines
+        // are absolute on the UI clock: a burst started during `new()` would
+        // sit energised through the boot splash's ~1 s dedicated ripple loop
+        // before any `poll()` could end it. `core::mem::take` makes it
+        // exactly once per boot (never repeated), and starting it before the
+        // notification slot means a real tone arriving in the same tick still
+        // wins outright, exactly as any second notification would.
+        #[cfg(all(feature = "board-heltec-v4", feature = "diagnostics"))]
+        if core::mem::take(&mut self.boot_tone_pending) {
+            if let Some(Buzzer::Piezo(ref mut piezo)) = self.buzzer {
+                piezo.play_diagnostic_burst();
+            }
+        }
+
         if let Some(ref mut buzzer) = self.buzzer {
             if let Some(sequence) = self.notif.take_tones() {
                 buzzer.play(sequence);
