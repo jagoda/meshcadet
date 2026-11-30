@@ -35,11 +35,22 @@
 #      surfaces a newly-added package for review; a stale, uninstallable, or
 #      removed required *pin* is always a hard error.
 #
+# Network handling: the Ubuntu package indexes are an external prerequisite,
+# not repository content. Each index fetch is retried with a bounded curl
+# retry/backoff and per-attempt timeout; if the archive is still unreachable,
+# the guard prints a SKIPPED warning (and a GitHub step summary) and exits 0,
+# because a temporary archive/egress outage must not block a release. A
+# reachable archive plus a stale/unknown pin remains a hard error that names
+# the pin and the versions actually available. Docker Hub token/5xx failures
+# are treated the same way (environmental warning, not a red pin check); a
+# malformed digest or Docker Hub 404 is still a hard content failure.
+#
 # Usage:
 #   scripts/check-release-container-pins.sh                 # default Dockerfile
 #   scripts/check-release-container-pins.sh path/Dockerfile
 #   scripts/check-release-container-pins.sh --self-test     # offline fixtures
 #   scripts/check-release-container-pins.sh --emit-apt-layer # throwaway build
+#   scripts/check-release-container-pins.sh --probe-archive  # exit 0 reachable, 2 outage
 #
 # `--emit-apt-layer` prints a minimal Dockerfile containing only the real
 # FROM line, ARG defaults, and apt-get install RUN (no toolchain bootstrap),
@@ -93,6 +104,18 @@ archive_host="archive.ubuntu.com"
 security_host="security.ubuntu.com"
 doc_section='docs/release-reproducibility.md, "Rebuilding a release" (the snapshot.ubuntu.com fallback paragraph)'
 
+# Bounded archive-fetch policy. A full outage must not turn this gate red:
+# each index gets at most 1 + archive_retries attempts, 5 s between attempts,
+# a 10 s connect timeout, a 30 s cap per attempt, and a 90 s total retry
+# budget. All indexes are fetched in parallel, so even when every one times
+# out the job spends ~90 s here, not the old 180 s per attempt.
+archive_connect_timeout=10
+archive_max_time=30
+archive_retries=3
+archive_retry_delay=5
+archive_retry_max_time=90
+archive_max_attempts=$((archive_retries + 1))
+
 declare -a TMPDIRS=()
 cleanup_tmpdirs() {
   local dir
@@ -132,6 +155,117 @@ warn() {
 
 note() {
   echo "check-release-container-pins: $*"
+}
+
+append_step_summary() {
+  [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
+  { printf '%s\n' "$@"; } >>"${GITHUB_STEP_SUMMARY}"
+}
+
+# Exits 0 after a loud warning when the archive itself is unavailable. A
+# red check must mean the pins/content are wrong; an egress outage or Ubuntu
+# archive outage is not evidence of that. If a local Dockerfile problem was
+# already found, keep the hard failure instead of masking it as a skip.
+archive_unreachable() {
+  local detail="$1" exit_code="${2:-0}"
+  local message="SKIPPED — archive unreachable after ${archive_max_attempts} attempts; pins were NOT verified"
+
+  if ((FAILURES > 0)); then
+    note "archive unreachable, but ${FAILURES} local Dockerfile problem(s) were already found; failing instead of reporting an environmental skip"
+    note "${FAILURES} problem(s) found"
+    exit 1
+  fi
+
+  note "${message}"
+  warn "Ubuntu archive unreachable after retrying each archive request up to ${archive_max_attempts} times. This is an ENVIRONMENTAL failure (network egress or Ubuntu archive outage), NOT a stale pin or Dockerfile error; the release-container apt pins were NOT verified. Re-run when archive.ubuntu.com and security.ubuntu.com are reachable."
+  append_step_summary \
+    "## release-container apt pins: SKIPPED (archive unreachable)" \
+    "" \
+    "**check-release-container-pins: ${message}**" \
+    "" \
+    "This is an environmental/network failure, not a stale pin or Dockerfile error. The gate does not fail on a temporary Ubuntu archive outage; re-run the job when \`archive.ubuntu.com\` and \`security.ubuntu.com\` are reachable." \
+    "" \
+    "Failed archive probes/indexes:" \
+    '```' \
+    "${detail}" \
+    '```'
+  exit "${exit_code}"
+}
+
+# Classifies a failed index fetch as environmental (archive/network outage) or
+# content/configuration (the archive answered, but not with the expected
+# index). HTTP 404/410 means the URL itself is wrong (suite/component mapping
+# or archive layout drift), not that the network is down, so it stays fatal.
+is_environmental_fetch_failure() {
+  local curl_exit="$1" http_code="${2:-000}"
+
+  case "${curl_exit}" in
+    5|6|7|8|16|18|28|35|51|52|55|56|60|86|87|92|97)
+      return 0
+      ;;
+    22)
+      case "${http_code}" in
+        404|410) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Lightweight reachability probe for CI's apt-layer job: only the archive's
+# Release files, not the full package-index set. Exit 0 = reachable, 2 =
+# environmental outage (the workflow maps that to SKIPPED), 1 = the archive
+# answered with a content/configuration error (a real red check).
+probe_archive() {
+  local release="${UBUNTU_SUITES[${expected_base_tag}]}"
+  local -a urls=(
+    "https://${archive_host}/ubuntu/dists/${release}/Release"
+    "https://${security_host}/ubuntu/dists/${release}-security/Release"
+  )
+  local -a failures=() content_failures=()
+  local url curl_exit http_code detail failure failure_list
+
+  for url in "${urls[@]}"; do
+    curl_exit=0
+    http_code="$(curl -fsSL \
+      --connect-timeout "${archive_connect_timeout}" \
+      --max-time "${archive_max_time}" \
+      --retry "${archive_retries}" \
+      --retry-delay "${archive_retry_delay}" \
+      --retry-max-time "${archive_retry_max_time}" \
+      --retry-all-errors \
+      -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null)" || curl_exit=$?
+    if ((curl_exit == 0)); then
+      continue
+    fi
+    [[ -n "${http_code}" ]] || http_code="000"
+    detail="${url} (curl exit ${curl_exit}"
+    if [[ "${http_code}" != "000" ]]; then
+      detail+=", HTTP ${http_code}"
+    fi
+    detail+=")"
+    failures+=("${detail}")
+    if ! is_environmental_fetch_failure "${curl_exit}" "${http_code}"; then
+      content_failures+=("${detail}")
+    fi
+  done
+
+  if (( ${#content_failures[@]} > 0 )); then
+    for failure in "${content_failures[@]}"; do
+      record_error "Ubuntu archive answered, but the Release probe failed: ${failure}. This is a content/configuration failure (wrong archive URL or layout change), not a transient network outage."
+    done
+    note "${FAILURES} problem(s) found"
+    exit 1
+  fi
+  if (( ${#failures[@]} > 0 )); then
+    failure_list="$(printf '%s\n' "${failures[@]}")"
+    archive_unreachable "${failure_list}" 2
+  fi
+  note "Ubuntu archive is reachable (probed ${urls[*]})"
+  exit 0
 }
 
 # Joins Dockerfile line continuations and ignores full-line comments. Each
@@ -350,16 +484,30 @@ parse_apt_installs() {
       clean="${clean//\'/}"
       # shellcheck disable=SC2206 # intentional word splitting after quote strip
       tokens=(${clean})
-      # tokens[0]=apt-get tokens[1]=install; everything after is package specs
-      # and apt flags (flags start with '-' and are skipped below).
-      local i token
-      for ((i = 2; i < ${#tokens[@]}; i++)); do
+      # Find the `install` subcommand: apt options may sit on either side of
+      # it. Everything after it is package specs and apt flags; skip flag
+      # values such as `-o Acquire::Retries=3` so they are not mistaken for
+      # package pins.
+      local i token install_index=-1
+      for ((i = 0; i < ${#tokens[@]}; i++)); do
+        if [[ "${tokens[${i}]}" == "install" ]]; then
+          install_index=${i}
+          break
+        fi
+      done
+      ((install_index >= 0)) || continue
+      for ((i = install_index + 1; i < ${#tokens[@]}; i++)); do
         token="${tokens[${i}]}"
         [[ -z "${token}" ]] && continue
+        if [[ "${token}" == "-o" || "${token}" == "--option" ]]; then
+          # The next token is the option's value, not a package name.
+          i=$((i + 1))
+          continue
+        fi
         [[ "${token}" == -* ]] && continue
         process_package_token "${token}"
       done
-    done < <(grep -oE 'apt-get[[:space:]]+install[^&;|]*' <<<"${line}" || true)
+    done < <(grep -oE 'apt-get[^&;|]*[[:space:]]install([^&;|]*)' <<<"${line}" || true)
   done < <(join_continuations "${file}")
 }
 
@@ -448,7 +596,8 @@ load_index() {
   : >"${INDEX_FILE}"
 
   local -a urls=() pids=() suites_for=() components_for=()
-  local suite component host url out i
+  local -a failures=() content_failures=()
+  local suite component host url out i curl_exit http_code detail gzip_failed failure failure_list
 
   for suite in "${ACTIVE_SUITES[@]}"; do
     host="${archive_host}"
@@ -458,8 +607,25 @@ load_index() {
     for component in "${components[@]}"; do
       url="https://${host}/ubuntu/dists/${suite}/${component}/binary-${arch}/Packages.gz"
       out="${index_dir}/${suite}-${component}.gz"
-      (curl -fsSL --retry 3 --retry-delay 2 --max-time 180 "${url}" -o "${out}" &&
-        gzip -dc "${out}" >"${out%.gz}") &
+      (
+        curl_exit=0
+        curl -fsSL \
+          --connect-timeout "${archive_connect_timeout}" \
+          --max-time "${archive_max_time}" \
+          --retry "${archive_retries}" \
+          --retry-delay "${archive_retry_delay}" \
+          --retry-max-time "${archive_retry_max_time}" \
+          --retry-all-errors \
+          "${url}" -o "${out}" -w '%{http_code}' >"${out}.http" 2>"${out}.err" || curl_exit=$?
+        printf '%s\n' "${curl_exit}" >"${out}.curl-exit"
+        if ((curl_exit != 0)); then
+          exit "${curl_exit}"
+        fi
+        gzip -dc "${out}" >"${out%.gz}" || {
+          printf '%s\n' "$?" >"${out}.gzip-exit"
+          exit 1
+        }
+      ) &
       pids+=("$!")
       urls+=("${url}")
       suites_for+=("${suite}")
@@ -468,10 +634,58 @@ load_index() {
   done
 
   for i in "${!pids[@]}"; do
-    if ! wait "${pids[${i}]}"; then
-      die "could not fetch Ubuntu package index ${urls[${i}]}. This is a network/archive failure, not a pin failure; re-run when the archive is reachable."
+    if wait "${pids[${i}]}"; then
+      continue
+    fi
+    out="${index_dir}/${suites_for[${i}]}-${components_for[${i}]}.gz"
+    curl_exit="?"
+    if [[ -f "${out}.curl-exit" ]]; then
+      curl_exit="$(<"${out}.curl-exit")"
+    fi
+    http_code="000"
+    if [[ -f "${out}.http" ]]; then
+      http_code="$(<"${out}.http")"
+      [[ -n "${http_code}" ]] || http_code="000"
+    fi
+    gzip_failed=0
+    if [[ -f "${out}.gzip-exit" ]]; then
+      gzip_failed=1
+    fi
+    detail="${urls[${i}]} (curl exit ${curl_exit}"
+    if [[ "${http_code}" != "000" ]]; then
+      detail+=", HTTP ${http_code}"
+    fi
+    detail+=")"
+    if [[ -s "${out}.err" ]]; then
+      detail+=": $(head -n 1 "${out}.err" | cut -c1-300)"
+    fi
+    if ((gzip_failed)); then
+      detail+=" [downloaded index was not valid gzip]"
+    fi
+    failures+=("${detail}")
+    if ((gzip_failed)); then
+      # A reachable mirror serving something that is not the package index is
+      # still an archive-side outage, not a Dockerfile/pin problem.
+      continue
+    fi
+    if ! is_environmental_fetch_failure "${curl_exit}" "${http_code}"; then
+      content_failures+=("${detail}")
     fi
   done
+
+  if (( ${#content_failures[@]} > 0 )); then
+    for failure in "${content_failures[@]}"; do
+      record_error "Ubuntu archive answered, but the package-index fetch failed: ${failure}. This is a content/configuration failure (wrong suite/component URL or archive layout change), not a transient network outage; the pins were NOT verified."
+    done
+    note "${#content_failures[@]} package-index fetch failure(s) are content/configuration problems, not an archive outage"
+    note "${FAILURES} problem(s) found"
+    exit 1
+  fi
+
+  if [[ "${#failures[@]}" -gt 0 ]]; then
+    failure_list="$(printf '%s\n' "${failures[@]}")"
+    archive_unreachable "${failure_list}"
+  fi
 
   for i in "${!suites_for[@]}"; do
     suite="${suites_for[${i}]}"
@@ -536,7 +750,7 @@ check_base_images() {
 
     if ! token_json="$(curl -fsSL --retry 3 --max-time 60 \
       "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull")"; then
-      record_error "could not get a Docker Hub pull token for ${repo}; cannot verify that FROM ${ref} is pullable."
+      warn "could not get a Docker Hub pull token for ${repo} (network/registry failure); skipping the pullability check for FROM ${ref}. This is an environmental failure, not a Dockerfile error."
       continue
     fi
     token="$(sed -E 's/.*"token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' <<<"${token_json}")"
@@ -548,7 +762,11 @@ check_base_images() {
       -H "Authorization: Bearer ${token}" \
       -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
       "https://registry-1.docker.io/v2/${repo}/manifests/${digest}" 2>/dev/null)"; then
-      record_error "could not query Docker Hub for ${ref}; cannot verify the digest is pullable."
+      warn "could not query Docker Hub for ${ref} (network/registry failure); skipping the digest-pullability check. This is an environmental failure, not a Dockerfile error."
+      continue
+    fi
+    if [[ "${code}" =~ ^5[0-9][0-9]$ || "${code}" == "429" || "${code}" == "401" || "${code}" == "403" || "${code}" == "408" ]]; then
+      warn "Docker Hub returned HTTP ${code} for ${repo}@${digest}; skipping the digest-pullability check (registry outage/rate limit, not a Dockerfile error)."
       continue
     fi
     if [[ "${code}" != "200" ]]; then
@@ -568,7 +786,7 @@ print_unpinned_warning() {
 }
 
 check() {
-  local dockerfile="$1" entry pkg version arg_name spec locations available rel
+  local dockerfile="$1" entry pkg version arg_name spec locations available rel required
   rel="${dockerfile#"${repo_root}/"}"
 
   note "checking ${rel}"
@@ -579,18 +797,19 @@ check() {
     record_error "no FROM line found in ${rel}."
   fi
 
-  load_index
-
   if [[ "${#PINNED[@]}" -eq 0 ]]; then
     warn "no exact apt pins found in ${rel}; every apt-get install package would be unpinned."
   fi
 
-  local required
+  # Local content checks run before the archive fetch, so an archive outage
+  # cannot mask a Dockerfile that has already lost a required pin.
   for required in "${required_pins[@]}"; do
     if ! package_is_pinned "${required}"; then
       record_error "required byte-reproducibility package '${required}' has no exact pkg=version pin in ${rel}. The Dockerfile header documents why this package must stay pinned; add '${required}=<version>' (via an ARG if appropriate). If it genuinely no longer participates in byte-reproducibility, update this script's required_pins list and the Dockerfile header together."
     fi
   done
+
+  load_index
 
   for entry in "${PINNED[@]}"; do
     IFS='|' read -r pkg version arg_name spec <<<"${entry}"
@@ -614,9 +833,17 @@ check() {
 
   if ((FAILURES > 0)); then
     note "${FAILURES} problem(s) found"
+    append_step_summary \
+      "## release-container apt pins: FAILED (stale pin or Dockerfile content)" \
+      "" \
+      "The Ubuntu archive was reachable, but ${FAILURES} pin/Dockerfile problem(s) were found. This is a content failure, not a network outage; see the job log annotations for the exact pin and available versions."
     exit 1
   fi
   note "all checks passed"
+  append_step_summary \
+    "## release-container apt pins: PASSED" \
+    "" \
+    "The Ubuntu archive was reachable and every pinned apt version resolved."
 }
 
 emit_apt_layer() {
@@ -641,7 +868,9 @@ emit_apt_layer() {
     echo "${line}"
   done
   for line in "${APT_RUN_LINES[@]}"; do
-    if [[ "${line}" == *"apt-get update"* ]]; then
+    # Match `apt-get update` even when apt options sit between the command
+    # and the subcommand (the Dockerfile wraps the fetch in Acquire options).
+    if [[ "${line}" =~ apt-get[^\&\;\|]*[[:space:]]update([[:space:]]|$) ]]; then
       has_update=1
     fi
   done
@@ -690,6 +919,7 @@ run_case() {
 
 self_test() {
   local tmp good superseded unpinned malformed missing_digest wrong_tag unresolved emitted
+  local fakebin fakebin_404 unreachable_out http404_out probe_out status pattern
   tmp="$(mktemp -d)"
   TMPDIRS+=("${tmp}")
   SELF_TEST_INDEX="${tmp}/index.tsv"
@@ -707,7 +937,8 @@ FROM ubuntu:22.04@sha256:0e0a0fc6d18feda9db1590da249ac93e8d5abfea8f4c3c0c849ce51
 ARG TARGETARCH
 ARG FREETYPE_DEV_VERSION=1.0.0
 ARG DEJAVU_CORE_VERSION=2.0.0
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && \
+    apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
       "libfreetype6-dev=${FREETYPE_DEV_VERSION}" \
       "fonts-dejavu-core=${DEJAVU_CORE_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
@@ -793,6 +1024,87 @@ EOF
   run_case "a base tag other than the expected 22.04 LTS fails" "${wrong_tag}" nonzero "expected to stay on ubuntu:22.04" "22.10"
   run_case "an apt pin referencing an undefined ARG fails" "${unresolved}" nonzero "not defined" "MISSING_VERSION"
 
+  fakebin="${tmp}/fakebin-unreachable"
+  mkdir -p "${fakebin}"
+  cat >"${fakebin}/curl" <<'EOF'
+#!/usr/bin/env bash
+# Simulate an unreachable archive: DNS/connect failure, no HTTP response.
+exit 7
+EOF
+  chmod +x "${fakebin}/curl"
+  unreachable_out="${tmp}/unreachable.out"
+  set +e
+  CHECK_RELEASE_PINS_INDEX_FILE='' \
+    CHECK_RELEASE_PINS_SKIP_REGISTRY=1 \
+    PATH="${fakebin}:${PATH}" \
+    "${script_path}" "${good}" >"${unreachable_out}" 2>&1
+  status=$?
+  set -e
+  if [[ "${status}" -ne 0 ]]; then
+    echo "FAIL: an unreachable archive should skip (exit 0), got exit ${status}" >&2
+    cat "${unreachable_out}" >&2
+    exit 1
+  fi
+  for pattern in "SKIPPED — archive unreachable" "pins were NOT verified" "ENVIRONMENTAL failure"; do
+    if ! grep -qF -- "${pattern}" "${unreachable_out}"; then
+      echo "FAIL: unreachable-archive output did not contain '${pattern}'" >&2
+      cat "${unreachable_out}" >&2
+      exit 1
+    fi
+  done
+  echo "ok: an unreachable archive skips with a warning instead of failing"
+
+  probe_out="${tmp}/probe.out"
+  set +e
+  PATH="${fakebin}:${PATH}" \
+    "${script_path}" --probe-archive >"${probe_out}" 2>&1
+  status=$?
+  set -e
+  if [[ "${status}" -ne 2 ]]; then
+    echo "FAIL: --probe-archive should signal an outage with exit 2, got exit ${status}" >&2
+    cat "${probe_out}" >&2
+    exit 1
+  fi
+  for pattern in "SKIPPED — archive unreachable" "pins were NOT verified" "ENVIRONMENTAL failure"; do
+    if ! grep -qF -- "${pattern}" "${probe_out}"; then
+      echo "FAIL: --probe-archive output did not contain '${pattern}'" >&2
+      cat "${probe_out}" >&2
+      exit 1
+    fi
+  done
+  echo "ok: --probe-archive signals an outage for the apt-layer job to skip"
+
+  fakebin_404="${tmp}/fakebin-http404"
+  mkdir -p "${fakebin_404}"
+  cat >"${fakebin_404}/curl" <<'EOF'
+#!/usr/bin/env bash
+# Simulate a reachable archive returning a wrong/removed index URL.
+printf '404'
+exit 22
+EOF
+  chmod +x "${fakebin_404}/curl"
+  http404_out="${tmp}/http404.out"
+  set +e
+  CHECK_RELEASE_PINS_INDEX_FILE='' \
+    CHECK_RELEASE_PINS_SKIP_REGISTRY=1 \
+    PATH="${fakebin_404}:${PATH}" \
+    "${script_path}" "${good}" >"${http404_out}" 2>&1
+  status=$?
+  set -e
+  if [[ "${status}" -eq 0 ]]; then
+    echo "FAIL: a reachable archive returning HTTP 404 should fail, got exit 0" >&2
+    cat "${http404_out}" >&2
+    exit 1
+  fi
+  for pattern in "HTTP 404" "content/configuration failure" "not a transient network outage"; do
+    if ! grep -qF -- "${pattern}" "${http404_out}"; then
+      echo "FAIL: HTTP-404 output did not contain '${pattern}'" >&2
+      cat "${http404_out}" >&2
+      exit 1
+    fi
+  done
+  echo "ok: a reachable archive with a missing index still fails as content/config"
+
   emitted="${tmp}/emitted.Dockerfile"
   "${script_path}" --emit-apt-layer "${good}" >"${emitted}"
   for needle in "FROM ubuntu:22.04@sha256:" "ARG FREETYPE_DEV_VERSION=1.0.0" "ARG DEJAVU_CORE_VERSION=2.0.0" "apt-get install"; do
@@ -820,6 +1132,9 @@ main() {
   if [[ "${1:-}" == "--emit-apt-layer" ]]; then
     emit_apt_layer "${2:-${default_dockerfile}}"
     return
+  fi
+  if [[ "${1:-}" == "--probe-archive" ]]; then
+    probe_archive
   fi
   check "${1:-${default_dockerfile}}"
 }
