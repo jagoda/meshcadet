@@ -17,7 +17,6 @@ import {
   formatEvent,
   formatHex,
   formatRxChunk,
-  formatSignalRequest,
   formatSignals,
   formatSignalSample,
   formatTimestamp,
@@ -91,15 +90,6 @@ test("formatSignals reports every line in a fixed order and distinguishes unknow
   );
   assert.equal(formatSignals({ dataTerminalReady: false }), "DTR=false RTS=? DSR=? CTS=? DCD=? RI=?");
   assert.equal(formatSignals(null), "DTR=? RTS=? DSR=? CTS=? DCD=? RI=?");
-});
-
-test("formatSignalRequest lists only the lines the caller actually changed", () => {
-  assert.equal(
-    formatSignalRequest({ dataTerminalReady: false, requestToSend: true }),
-    "DTR=false RTS=true"
-  );
-  assert.equal(formatSignalRequest({}), "(no lines)");
-  assert.equal(formatSignalRequest(null), "(no lines)");
 });
 
 test("formatSignalSample labels the phase the sample was taken after", () => {

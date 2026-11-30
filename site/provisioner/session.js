@@ -116,7 +116,6 @@ import {
   formatError,
   formatEvent,
   formatRxChunk,
-  formatSignalRequest,
   formatSignalSample,
   formatTxFrame,
 } from "./diag-log.js";
@@ -655,49 +654,6 @@ export class ProvisionerSession {
   }
 
   /**
-   * Change modem-control lines from the diagnostic actions only, logging the
-   * request and the `getSignals()` sample taken immediately afterwards.
-   * Deliberately NOT called anywhere in the default connect path — the three
-   * earlier rounds on post-open signal calls are documented above `connect()`
-   * and are not re-run automatically.
-   *
-   * Bounded by `UNBOUNDED_CALL_TIMEOUT_MS` like every other otherwise-
-   * unbounded Web Serial call, so a wedged signal write cannot hang the
-   * diagnostic button.
-   */
-  async diagSetSignals(signals, phase = "after setSignals()") {
-    if (this.#diagSink === null) {
-      throw new Error("diagnostic mode is not enabled");
-    }
-    if (!this.#port) {
-      throw new Error("not connected");
-    }
-    this.#diagEvent("SIGNALS", `request setSignals(${formatSignalRequest(signals)}) — ${phase}`);
-    await withTimeout(this.#port.setSignals(signals), UNBOUNDED_CALL_TIMEOUT_MS, "setSignals()");
-    await this.#diagLogSignals(phase);
-  }
-
-  /**
-   * Clear the fatal-link latch so a manual diagnostic action can make ONE more
-   * deliberate exchange on the same open port (e.g. after a suspected
-   * re-enumeration, to run "Reset into app"). Diagnostic mode only; the
-   * default page never calls this and closes the port on a fatal link error.
-   *
-   * This does not revive a dead read loop or a doubly-latched failure: if the
-   * handle is genuinely gone, the manual action fails again and the latch is
-   * set again. It only removes the "stop before writing" short-circuit for the
-   * one experiment the user explicitly asked for.
-   */
-  clearFatalLinkErrorForDiagnostics() {
-    if (this.#diagSink === null) {
-      throw new Error("diagnostic mode is not enabled");
-    }
-    this.#fatalError = null;
-    this.#reenumerationReported = false;
-    this.#diagEvent("DIAG", "fatal-link latch cleared for this manual diagnostic action");
-  }
-
-  /**
    * Prompt the user (Web Serial's native "choose a device" picker — requires
    * a user gesture, e.g. a click handler calling this directly) to select a
    * port, then open it and start the background read loop.
@@ -806,9 +762,10 @@ export class ProvisionerSession {
    *
    * This method still does exactly `open()` and nothing else. The page's
    * `#diagnostic_log` mode logs every received byte (text + hex) and the
-   * `getSignals()` sample taken immediately after `open()`, and offers manual
-   * "Reset into app"/"Release lines only" actions — see
-   * `provisioner/diag-log.js` and `provisioner.js`.
+   * `getSignals()` sample taken immediately after `open()`. No diagnostic
+   * action calls `setSignals()`; the former signal-pulse experiment was
+   * removed after hardware measurement (see
+   * `docs/provisioning-connect-verification-kit.md`).
    * That is the only new evidence this file contributes to the DTR/RTS
    * question; no signal call was added to the default path.
    */

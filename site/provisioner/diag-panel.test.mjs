@@ -12,8 +12,8 @@
 //     ZERO `createElement`/`createTextNode`/`before` calls — the executable
 //     proof that the page creates no diagnostic DOM with the flag off;
 //   * the exact `#diagnostic_log` value must build and mount the panel before
-//     the given anchor, with the log <pre>, both action buttons, and the
-//     "treat the copied log as private" warning present.
+//     the given anchor, with the log <pre> and the "treat the copied log as
+//     private" warning present — and no device-action buttons.
 //
 // The shipped provisioner.html is also statically asserted to contain no
 // `id="diag-…"` elements and no diagnostic copy, so the no-DOM property does
@@ -150,26 +150,19 @@ test("exact #diagnostic_log builds and mounts the panel before the anchor", () =
   assert.equal(log.attrs["aria-label"], "Diagnostic log");
   assert.equal(ui.log, log);
 
-  const resetButton = byId(created, "diag-reset-button");
-  const releaseLinesButton = byId(created, "diag-release-lines-button");
-  assert.notEqual(resetButton, null);
-  assert.notEqual(releaseLinesButton, null);
-  assert.equal(resetButton.textContent, "Reset into app");
-  assert.equal(releaseLinesButton.textContent, "Release lines only");
-  assert.equal(resetButton.type, "button");
-  assert.equal(releaseLinesButton.type, "button");
-  assert.equal(resetButton.disabled, true);
-  assert.equal(releaseLinesButton.disabled, true);
-  assert.equal(ui.resetButton, resetButton);
-  assert.equal(ui.releaseLinesButton, releaseLinesButton);
-
   const text = collectText(ui.panel);
   assert.match(text, /treat the copied log as private/);
   assert.match(text, /#diagnostic_log/);
   assert.doesNotMatch(text, /Enable diagnostic log/);
+  assert.doesNotMatch(text, /Reset into app/);
+  assert.doesNotMatch(text, /Release lines only/);
 
-  // There is no enable/disable control in the panel or the built tree.
+  // The panel is log-only: no diagnostic device actions, and no enable/disable
+  // control in the panel or the built tree.
+  assert.equal(created.some((node) => node.tagName === "BUTTON"), false);
   assert.equal(created.some((node) => node.tagName === "INPUT"), false);
+  assert.equal(byId(created, "diag-reset-button"), null);
+  assert.equal(byId(created, "diag-release-lines-button"), null);
   assert.equal(byId(created, "diag-enabled-checkbox"), null);
 });
 
@@ -187,5 +180,7 @@ test("provisioner.js mounts the panel only through the hash-gated helper", () =>
   assert.match(js, /if \(ui === null\) \{\s*return;\s*\}/);
   assert.doesNotMatch(js, /getElementById\("diag-/);
   assert.doesNotMatch(js, /diag-enabled-checkbox/);
+  assert.doesNotMatch(js, /handleDiag/);
+  assert.doesNotMatch(js, /diagSetSignals/);
   assert.doesNotMatch(js, /\?diag=1/);
 });

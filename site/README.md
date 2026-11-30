@@ -220,7 +220,7 @@ all three in sync.
   control. Host-tested (`provisioner/diag-flag.test.mjs`).
 - `provisioner/diag-panel.js` — builds the diagnostic panel in JavaScript and
   mounts it only when that flag is on. With the flag off the document gets no
-  panel, log, buttons, or placeholder text. Host-tested against a recording
+  panel, log, controls, or placeholder text. Host-tested against a recording
   stub (`provisioner/diag-panel.test.mjs`; this repo has no browser DOM
   harness by design).
 - `provisioner/diag-log.js` — pure formatter for the diagnostic log:
@@ -248,12 +248,13 @@ all three in sync.
   nothing until reload (deliberate: no half-applied panel/handler state).
   There is no `?diag=1` query parameter and no in-page enable control, and
   with the flag off the page creates no diagnostic DOM at all. The log records
-  every received chunk as text + hex and every frame sent, and offers manual
-  "Reset into app" / "Release lines only" actions. On a detected link failure,
-  diagnostic mode stops retrying but leaves the port open so the two actions
-  can run (click Disconnect when done); normal mode closes the port
-  immediately. Treat the copied log as private — it can contain exported
-  history text.
+  every received chunk as text + hex and every frame sent. It is log-only:
+  there are no modem-control or reset actions (a measured `setSignals()`
+  experiment did not reset the chip and stalled the write stream — see
+  `docs/provisioning-connect-verification-kit.md`). On a detected link failure,
+  automatic retries stop and the page closes the port; the status line shows
+  the cause, and recovery is unplug, wait, plug it back in, click Connect once.
+  Treat the copied log as private — it can contain exported history text.
 - `provisioner/contact-uri.js` — two contact-sharing URI formats. Format A,
   the MeshCore companion contact-add URI construction (`meshcore://contact/
   add?name=&public_key=&type=1`, `buildContactUri`), is byte-for-byte

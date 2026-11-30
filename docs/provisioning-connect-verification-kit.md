@@ -103,6 +103,20 @@ recovery action is currently known to reliably clear it, and no shipped
 message instructs one (`host/src/transport.rs`'s `HOST_WEDGE_GUIDANCE`,
 `site/provisioner/session.js`'s `HOST_WEDGE_GUIDANCE`).
 
+## Measured: `setSignals()` does not reset the ESP32-S3, and the attempt stalled the link
+
+On a Heltec V4 running firmware `ebd86e8`, the former "Reset into app"
+diagnostic action ran `setSignals({DTR:false, RTS:true})`, held 100 ms,
+`setSignals({DTR:false, RTS:false})`, waited 2 s, then sent `QUERY_STATUS`.
+It did not reset the chip: the next device log line reported `I (18659) …` —
+18.6 s of continuous uptime, not a counter restarted near zero.
+`port.getSignals()` reported `DTR=? RTS=?` (those lines are not observable on
+this platform; only DSR/CTS/DCD/RI are). Two seconds after the sequence the
+write stalled — `write stalled — writer.write() timed out after 2000ms
+(writable stream is not draining; the link is likely dead)` — and every later
+write failed. The diagnostic actions were removed rather than kept as
+controls that neither reset the device nor leave the link usable.
+
 ## Eliminated hypotheses (do not re-propose without new evidence)
 
 - **A client-side root cause for the connect wedge.** Refuted: the

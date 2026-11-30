@@ -42,9 +42,13 @@ function paragraph(doc, className, ...children) {
 }
 
 /**
- * Build the diagnostic panel and return its wiring refs. Exported separately
- * from `mountDiagnosticPanel` so a caller that already decided to enable the
- * mode can own where the panel goes.
+ * Build the diagnostic panel and return its log element. The panel is
+ * log-only by design: the former modem-control actions were removed after
+ * hardware measurement showed `setSignals()` did not reset the chip and the
+ * attempt stalled the write stream (see
+ * `docs/provisioning-connect-verification-kit.md`). Exported separately from
+ * `mountDiagnosticPanel` so a caller that already decided to enable the mode
+ * can own where the panel goes.
  */
 export function createDiagnosticPanel(doc) {
   const panel = make(doc, "div", { id: "diag-panel", className: "flash-panel" });
@@ -71,43 +75,12 @@ export function createDiagnosticPanel(doc) {
     )
   );
 
-  const resetButton = make(doc, "button", {
-    id: "diag-reset-button",
-    className: "btn btn-ghost",
-    text: "Reset into app",
-  });
-  resetButton.type = "button";
-  resetButton.disabled = true;
-
-  const releaseLinesButton = make(doc, "button", {
-    id: "diag-release-lines-button",
-    className: "btn btn-ghost",
-    text: "Release lines only",
-  });
-  releaseLinesButton.type = "button";
-  releaseLinesButton.disabled = true;
-
-  const actions = make(doc, "div", { className: "cta-row" });
-  actions.appendChild(resetButton);
-  actions.appendChild(releaseLinesButton);
-
-  const actionsNote = paragraph(
-    doc,
-    "muted footnote",
-    make(doc, "strong", { text: "Reset into app" }),
-    " holds the chip in reset with BOOT/IO0 high, releases it, waits 2 s, then sends one " +
-      "QUERY_STATUS through the normal retry path. ",
-    make(doc, "strong", { text: "Release lines only" }),
-    " just sets DTR and RTS low; click Refresh status afterwards to retry. One click each, no " +
-      "automatic retries."
-  );
-
   const failureNote = paragraph(
     doc,
     "muted footnote",
-    "If a link failure is detected, automatic retries stop. Diagnostic mode deliberately leaves the " +
-      "port open so the actions above can run — click Disconnect (or close this tab) when you are done. " +
-      "Nothing reconnects or retries on its own."
+    "If a link failure is detected, automatic retries stop and the page closes the port. " +
+      "The status line shows the cause; to recover, unplug the device, wait a few seconds, " +
+      "plug it back in, then click Connect once. Nothing reconnects or retries on its own."
   );
 
   const log = make(doc, "pre", {
@@ -128,21 +101,11 @@ export function createDiagnosticPanel(doc) {
     recoveryList.appendChild(make(doc, "li", { text: item }));
   }
 
-  for (const child of [
-    heading,
-    intro,
-    warnBox,
-    actions,
-    actionsNote,
-    failureNote,
-    log,
-    recoveryHeading,
-    recoveryList,
-  ]) {
+  for (const child of [heading, intro, warnBox, failureNote, log, recoveryHeading, recoveryList]) {
     panel.appendChild(child);
   }
 
-  return { panel, log, resetButton, releaseLinesButton };
+  return { panel, log };
 }
 
 /**
