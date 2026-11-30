@@ -138,6 +138,10 @@ enum Cmd {
     ListContacts,
 
     /// List the device's configured channels (name + channel hash + key length).
+    ///
+    /// The `primary` column is the **default channel** — the channel compose
+    /// opens on. The column header keeps the legacy flag name for script
+    /// compatibility. Every provisioned channel sends and receives.
     ListChannels,
 
     /// Add a contact to the device.
@@ -202,7 +206,8 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
 
-        /// Set this channel as the primary (default outgoing) channel.
+        /// Mark this channel as the default: the channel compose opens on.
+        /// Every provisioned channel sends and receives.
         #[arg(long, action = ArgAction::SetTrue)]
         primary: bool,
     },
