@@ -28,7 +28,8 @@
 //! [`EMOJI_CATEGORIES`] lists the 6 picker tabs, in display order. Every
 //! [`EmojiEntry::category`] value is one of these 6 strings — pinned by the
 //! `every_entry_category_is_a_known_category` test below. The firmware
-//! picker (`firmware/src/ui/screens/compose.rs`'s `EmojiPickerGrid`) shows
+//! picker (the shared `firmware/src/ui/emoji_picker.slint` `EmojiPickerGrid`,
+//! mounted by both compose screens) shows
 //! one category's ~16 entries at a time behind a tab row; there is
 //! deliberately no search UI here — the `:shortcode:` completion path
 //! ([`shortcode_completions`]) already covers that interaction (campaign
@@ -87,8 +88,9 @@ pub struct EmojiEntry {
     pub category: &'static str,
 }
 
-/// The 6 emoji-picker category tabs, in display order (`firmware/src/ui/
-/// screens/compose.rs`'s `EmojiPickerGrid` tab row reads this list). Every
+/// The 6 emoji-picker category tabs, in display order (the shared
+/// `firmware/src/ui/emoji_picker.slint` `EmojiPickerGrid` tab row reads this
+/// list). Every
 /// [`EmojiEntry::category`] in [`EMOJI_TABLE`] must be one of these strings.
 pub const EMOJI_CATEGORIES: &[&str] = &["Faces", "Gestures", "Hearts", "Nature", "Fun", "Objects"];
 

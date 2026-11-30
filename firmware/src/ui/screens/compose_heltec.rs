@@ -12,7 +12,8 @@
 //! T-Deck's, byte for byte, and its golden framebuffers are the proof. The
 //! two frames are different compositions, not different sizes (ADR-0018 D2),
 //! so the numbers are chosen twice and the structure is shared where it can
-//! be (`StatusBar`, `SpaceBackdrop`, the new `OnScreenKeyboard`).
+//! be (`StatusBar`, `SpaceBackdrop`, `OnScreenKeyboard`, and now the
+//! `EmojiPickerGrid` in `ui/emoji_picker.slint`).
 //!
 //! `screens/mod.rs` selects this module only for
 //! `feature = "board-heltec-v4"`; a default (T-Deck) build never hands this
@@ -25,7 +26,7 @@
 //! y    0 ┌──────────────────────────────────────┐
 //!         │ ‹  To: Alice              ▂▄▆ 🔋  │  StatusBar (shared)  36 px
 //!     36 ├──────────────────────────────────────┤
-//!         │  draft (2 lines, caret-following)    │  draft strip         48 px
+//!         │  draft (2 lines, caret-following) 😀 │  draft strip         48 px
 //!     84 ├──────────────────────────────────────┤
 //!         │ [q][w][e][r][t][y][u][i][o][p]       │  row 1 (39 px)
 //!         │  [a][s][d][f][g][h][j][k][l]        │  row 2 (39 px)
@@ -33,6 +34,15 @@
 //!         │ [123]     [  space  ]      [ GO ]   │  row 4 (39 px)
 //!    240 └──────────────────────────────────────┘
 //! ```
+//!
+//! The 156 px band below y = 84 is swapped, not stacked: it is the
+//! on-screen keyboard at rest and the emoji picker while `picker_open` is
+//! set. Both are exactly 156 px, so opening the picker moves nothing above
+//! it — the draft strip keeps its 48 px and the draft text stays visible.
+//! The 😀 toggle sits at the strip's trailing edge (its own 36 px lane,
+//! carved out of the draft's right padding): on the T-Deck the toggle lives
+//! in the action bar above the picker, and this is that same relationship
+//! with no action bar to hold it.
 //!
 //! **The arithmetic.** 320 px / 10 columns = 32 px of column pitch; the key
 //! face is inset 1 px each side inside that pitch, so the drawn face is
@@ -88,18 +98,26 @@
 //!   failure this layout exists to avoid. The shortcode *text* still works
 //!   (it expands on send); only the suggestion strip is not ported.
 //!   `refresh_completions` is a documented no-op for the shared wrapper API.
-//! * **No emoji picker overlay.** `EmojiPickerGrid` currently lives inside
-//!   `compose.rs`'s `slint!{}` block; porting it here would duplicate ~180
-//!   lines of picker markup in firmware. Extracting it into a shared
-//!   component (ADR-0018 D4) is its own change, and this one deliberately
-//!   does not duplicate it. Emoji still enter the draft by shortcode text.
+//! * **The emoji picker is the shared component**, not a second copy:
+//!   `ui/emoji_picker.slint`'s `EmojiPickerGrid` (extracted out of
+//!   `compose.rs` under ADR-0018 D4) is mounted here in the OSK's 156 px
+//!   band with `picker-height: 156px`. Cells render in full colour
+//!   (`color-cells: true`) — the `board-heltec-v4` build now feeds
+//!   `EmojiCell.emoji_image` from `ui/emoji_color.rs`, the same generated
+//!   atlas the T-Deck uses, so the two boards have real picker parity
+//!   rather than a mono-text fallback. Tapping a cell appends its codepoint
+//!   and closes the picker (`root.draft += cp; field.move-cursor-to-end();
+//!   root.picker_open = false;`); tapping the 😀 toggle closes it again
+//!   without touching the draft. The `:shortcode:` completion strip is
+//!   still not ported (reason above) — the picker is a separate entry path.
 //! * **No `RocketOnSend`.** There is no Send pill to launch from; the GO key
 //!   is the send affordance and the screen swap is the confirmation.
 //!   `trigger_rocket` stays as a documented no-op for the shared API.
 //!
 //! What *is* carried over from `compose.rs`: the read-only gate (banner +
 //! non-editable draft + no sending), `move_cursor_to_end` for keypress-seeded
-//! drafts, the full-window starfield backdrop, and the shared `StatusBar`.
+//! drafts, the full-window starfield backdrop, the shared `StatusBar`, and
+//! now the shared emoji picker.
 //!
 //! # The send affordance: one shared convention, no second latch
 //!
@@ -146,6 +164,7 @@ pub const TEXT_ENTRY: firmware_core::board::TextEntry = firmware_core::board::Te
 
 slint::slint! {
     import { Theme } from "../theme.slint";
+    import { EmojiCell, EmojiPickerGrid } from "../emoji_picker.slint";
     import { SpaceBackdrop } from "../motifs.slint";
     import { StatusBar } from "../status_bar.slint";
     import { OnScreenKeyboard } from "../osk.slint";
@@ -235,6 +254,23 @@ slint::slint! {
         in property <string> to_name;
         in property <int> signal_level: 0;
         in property <int> battery_level: 0;
+        // ── Emoji picker data (shared `EmojiPickerGrid`) ────────────────
+        // The same six per-category models and tab labels the T-Deck's
+        // composition carries, built by `ui/emoji_picker.rs::picker_models`
+        // in `ComposeScreen::new` below. `emoji_image` is the generated
+        // colour atlas (`ui/emoji_color.rs`) on both boards.
+        in property <[EmojiCell]> faces_cells;
+        in property <[EmojiCell]> gestures_cells;
+        in property <[EmojiCell]> hearts_cells;
+        in property <[EmojiCell]> nature_cells;
+        in property <[EmojiCell]> fun_cells;
+        in property <[EmojiCell]> objects_cells;
+        in property <[string]> category_names;
+        // The picker's open/closed state. Purely Slint-local, like the
+        // T-Deck's: opening or closing swaps the 156 px child in the
+        // `VerticalLayout` below and touches nothing else — the draft is an
+        // `in-out` property bound to the field, so it survives the swap.
+        in-out property <bool> picker_open: false;
         // Shared full-window starfield texture, set once by Rust right after
         // construction (`ui::backdrop_asset::shared_backdrop_image()`).
         in property <image> backdrop_image;
@@ -297,13 +333,21 @@ slint::slint! {
                 back_pressed => { root.back_pressed(); }
             }
 
-            // ── Draft strip (48 px, stretches only when the keyboard is gone)
+            // ── Draft strip (48 px, stretches only when the sheet is gone)
             Rectangle {
                 vertical-stretch: 1.0;
                 background: Theme.surface.with-alpha(0.55);
 
                 VerticalLayout {
-                    padding: 6px;
+                    // The right padding is the emoji toggle's lane (36 px +
+                    // 4 px gap, on top of the strip's 6 px edge padding), so
+                    // a wrapped draft line can never run under the button.
+                    // A read-only room has no toggle, so it keeps the
+                    // pre-picker full-width draft.
+                    padding-left: 6px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    padding-right: read_only ? 6px : 46px;
                     spacing: 2px;
 
                     // Read-only indicator — same 11 px/warn token as
@@ -321,13 +365,76 @@ slint::slint! {
                         read-only: root.read_only;
                     }
                 }
+
+                // ── Emoji picker toggle ────────────────────────────────
+                // The T-Deck's action-bar 😀 button, re-seated for this
+                // frame: there is no action bar here (GO is the send
+                // affordance), so the toggle sits at the draft strip's
+                // trailing edge and the picker swaps the 156 px band BELOW
+                // it — the same "toggle above the picker" relation the
+                // T-Deck's action bar has to its overlay. Same 36x28 px
+                // pill, same fills, same 18 px `Theme.icon-sm` glyph and
+                // `star-gold` ink as `compose.rs`, so the affordance reads
+                // identically on both devices. Hidden for read-only rooms,
+                // like the keyboard: there is nothing that could be inserted
+                // or sent, and the draft keeps its full 204 px.
+                if !read_only : Rectangle {
+                    x: parent.width - 6px - 36px;
+                    y: (parent.height - 28px) / 2;
+                    width: 36px; height: 28px;
+                    background: picker_open ? Theme.brand-signal : Theme.surface-raised;
+                    animate background { duration: 120ms; easing: ease-out; }
+                    border-radius: 8px;
+                    Text {
+                        text: "😀";
+                        font-size: Theme.icon-sm; // 18px
+                        color: Theme.star-gold;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    picker_touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        clicked => { root.picker_open = !root.picker_open; }
+                    }
+                }
+            }
+
+            // ── Swapped 156 px band: emoji picker OR on-screen keyboard ────
+            // Both children are exactly 156 px, so the draft strip above is
+            // 48 px in both states (240 − 36 − 156) and the swap never
+            // reflows the draft. The picker is the shared component from
+            // `ui/emoji_picker.slint` (ADR-0018 D4) at this composition's
+            // own height; `color-cells: true` because the `board-heltec-v4`
+            // build carries the same generated colour atlas the T-Deck does.
+            if !read_only && picker_open : EmojiPickerGrid {
+                faces_cells: faces_cells;
+                gestures_cells: gestures_cells;
+                hearts_cells: hearts_cells;
+                nature_cells: nature_cells;
+                fun_cells: fun_cells;
+                objects_cells: objects_cells;
+                category_names: category_names;
+                picker-height: 156px;
+                color-cells: true;
+                emoji_selected(cp) => {
+                    // Same insert-then-close contract as `compose.rs`:
+                    // `+=` always appends at the end of the draft (there is
+                    // no mid-draft insertion path here), and assigning
+                    // `draft` programmatically does not move the
+                    // `TextInput`'s caret, so the field is told explicitly
+                    // to put it after the inserted codepoint.
+                    root.draft += cp;
+                    field.move-cursor-to-end();
+                    root.picker_open = false;
+                }
             }
 
             // ── On-screen keyboard (156 px = 4 x 39 px rows) ───────────────
-            // Hidden for read-only rooms: there is nothing that can be typed
-            // and no way to send, so the draft gets the full remaining
-            // height instead.
-            if !read_only : OnScreenKeyboard {
+            // Hidden for read-only rooms (nothing can be typed and there is
+            // no way to send, so the draft gets the full remaining height)
+            // and swapped out while the picker is open.
+            if !read_only && !picker_open : OnScreenKeyboard {
                 height: 156px;
                 // The GO key's entire enabled/visual state, and nothing else:
                 // the T-Deck Send pill's `draft != ""` convention, so the key
@@ -378,6 +485,28 @@ impl ComposeScreen {
         let component = self::ComposeScreenUi::new()
             .map_err(|e| anyhow::anyhow!("slint component init: {:?}", e))?;
         component.set_backdrop_image(crate::ui::backdrop_asset::shared_backdrop_image());
+
+        // Populate the shared emoji picker exactly as the T-Deck composition
+        // does — one fixed model per category plus the tab labels, through
+        // `ui/emoji_picker.rs`'s table walk so the category ordering cannot
+        // drift between the two boards. `image_for_codepoint` is what makes
+        // the `board-heltec-v4` image carry the generated colour atlas: before
+        // this screen referenced it, `EMOJI_COLOR_GLYPHS` was unreferenced
+        // data on this board and the linker dropped it (see
+        // `ui/emoji_color.rs`'s module doc).
+        let models = crate::ui::emoji_picker::picker_models(|entry| EmojiCell {
+            codepoint_str: entry.codepoint.to_string().into(),
+            label: entry.label.into(),
+            emoji_image: crate::ui::emoji_color::image_for_codepoint(entry.codepoint),
+        });
+        component.set_faces_cells(models.faces);
+        component.set_gestures_cells(models.gestures);
+        component.set_hearts_cells(models.hearts);
+        component.set_nature_cells(models.nature);
+        component.set_fun_cells(models.fun);
+        component.set_objects_cells(models.objects);
+        component.set_category_names(models.category_names);
+
         component
             .show()
             .map_err(|e| anyhow::anyhow!("slint window show: {:?}", e))?;

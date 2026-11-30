@@ -279,10 +279,11 @@ pub mod emoji_blank_cell_probe;
 /// doc; the integration test lives in `tests/golden_framebuffers.rs`.
 pub mod golden;
 
-/// Host-sim render rig for `compose.rs`'s `EmojiPickerGrid` — proves the
-/// 96-entry/6-category-tab picker's touch reachability on a REAL Slint
+/// Host-sim render rig for `EmojiPickerGrid` (the shared
+/// `firmware/src/ui/emoji_picker.slint`, which `compose.rs` mounts) — proves
+/// the 96-entry/6-category-tab picker's touch reachability on a REAL Slint
 /// render (`meshcadet-emoji-picker-expansion`). See that module's own doc
-/// for why it's a narrower single-mechanism copy, not the full-screen
+/// for why it's a narrower single-mechanism rig, not the full-screen
 /// `compose_promo` mirror (which never opens the picker overlay).
 pub mod compose_picker_probe;
 

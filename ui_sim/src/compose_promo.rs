@@ -6,14 +6,14 @@
 //! screens/compose.rs` cannot itself be compiled on the host, so this
 //! module copies `ComposeScreenUi`'s markup VERBATIM in full — header,
 //! draft text area, action bar, Send button + `RocketOnSend` — because the
-//! deliverable is a promotional screenshot of the REAL screen. The emoji
-//! picker overlay and autocomplete bar markup are copied too (referenced by
-//! the root component) but are never opened for this screenshot — a clean,
-//! populated draft-in-progress is the compelling shot, not the picker
-//! overlay. Imports the REAL `theme.slint` / `motifs.slint` by relative
-//! path (not forked token values or re-derived components), and the header
-//! band is the shared `StatusBar` from `firmware/src/ui/status_bar.slint` —
-//! the same file `compose.rs` composes.
+//! deliverable is a promotional screenshot of the REAL screen. The
+//! autocomplete bar markup is copied too (referenced by the root component)
+//! but is never opened for this screenshot — a clean, populated
+//! draft-in-progress is the compelling shot, not the picker overlay.
+//! Imports the REAL `theme.slint` / `motifs.slint` / `emoji_picker.slint` by
+//! relative path (not forked token values or re-derived components), and the
+//! header band is the shared `StatusBar` from
+//! `firmware/src/ui/status_bar.slint` — the same file `compose.rs` composes.
 //!
 //! Captures the Send button ARMED (star-gold, draft populated) with the
 //! rocket mid-flight — same "capture mid-flight so the render shows
@@ -25,25 +25,21 @@
 //! render entry point must never run in the same process as any other
 //! `ui_sim` render rig.
 //!
-//! # Known, deliberate residual drift (site-screenshot-refresh audit,
-//! 2026-08-23)
+//! # The picker is a shared import now, not a copied component
 //!
-//! `EmojiPickerGrid`'s cells still render `cell.codepoint_str` as bitmap-font
-//! `Text`, whereas the real screen's cells (`meshcadet-emoji-picker-color-
-//! cells`) render a decoded color `Image` (`EmojiCell.emoji_image`, built
-//! from `firmware/build_emoji_color.rs`'s TTF-parse + NeuQuant-quantize
-//! pipeline, `include!`-d via `firmware/src/ui/emoji_color.rs`). That
-//! pipeline is firmware-build-only (ESP-IDF build script, TTF asset,
-//! palette-quantization host tool) with no path onto this host-native
-//! `ui_sim` crate today, and porting it is a body of work in its own right
-//! — out of scope for a screenshot-fidelity pass. It does not affect this
-//! rig's actual screenshot output: the picker is never opened for this
-//! capture (`picker_open` stays `false` — see below), so the divergent cell
-//! markup is never rendered into the PNG. Flagged here as a still-open
-//! `ui_sim::contact_list_promo`-style "verbatim copy" gap for a future,
-//! dedicated mission; the `read_only` (Phase B) property/banner/Send-button
-//! gating below WAS reconciled this pass (was previously missing from this
-//! file entirely).
+//! `EmojiPickerGrid` used to be copied into this file (and the drift guard
+//! carried two substitutions for the colour-cell divergence). ADR-0018 D4's
+//! extraction moved it to `firmware/src/ui/emoji_picker.slint`; this rig now
+//! imports the same file the screen does, so the picker body has nothing left
+//! to drift and the guard's `COMPOSE_EMOJI_*` substitutions are gone. The
+//! mount below binds `color-cells: true`, exactly as `compose.rs` does: the
+//! rig never opens the picker (`picker_open` stays `false` and the six cell
+//! models are empty — see `ComposePromoFrame::new`), so no cell is
+//! instantiated and the firmware-only colour atlas
+//! (`firmware/build_emoji_color.rs` -> `firmware/src/ui/emoji_color.rs`) is
+//! never exercised here. The mono fallback branch that `color-cells: false`
+//! selects IS exercised, by `ui_sim::compose_picker_probe`'s reachability
+//! test — a host rig cannot decode the atlas, and that probe documents why.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -57,178 +53,9 @@ pub const HEIGHT: u32 = 240;
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
+    import { EmojiCell, EmojiPickerGrid } from "../../firmware/src/ui/emoji_picker.slint";
     import { RocketOnSend, SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
     import { StatusBar } from "../../firmware/src/ui/status_bar.slint";
-
-    // ── Emoji picker overlay ──────────────────────────────────────────────────
-
-    struct EmojiCell {
-        codepoint_str: string,  // UTF-8 char as string — inserted into the draft on tap
-        label:         string,
-        // Color raster for this cell (`ui/emoji_color.rs`'s build-time-
-        // generated, palette-indexed picker art — see
-        // `meshcadet-emoji-picker-color-cells`). Cells render this `Image`
-        // now, not `codepoint_str` as `Text`; `codepoint_str` is unchanged
-        // and still what gets inserted into the draft on tap — this is a
-        // presentation-only swap, no wire-format change.
-    }
-
-    // ── Category tabs (meshcadet-emoji-picker-expansion) ───────────────────
-    //
-    // `protocol::emoji::EMOJI_TABLE` grew from 40 to 96 entries (6
-    // categories x 16 — campaign D1). Rather than filter a single flat
-    // array in Slint (which has no array-filter primitive that would keep
-    // the GridLayout's `col`/`row` indices contiguous for a subset), Rust
-    // splits `EMOJI_TABLE` into 6 fixed per-category models ONCE at
-    // construction (`ComposeScreen::new`, below) and hands each its own
-    // property. Which one is shown is then PURE Slint-local state
-    // (`active_category`, exactly like this screen's existing
-    // `picker_open` toggle) — no Rust round-trip needed on tab tap.
-    component EmojiPickerGrid {
-        in property <[EmojiCell]> faces_cells;
-        in property <[EmojiCell]> gestures_cells;
-        in property <[EmojiCell]> hearts_cells;
-        in property <[EmojiCell]> nature_cells;
-        in property <[EmojiCell]> fun_cells;
-        in property <[EmojiCell]> objects_cells;
-        // Tab labels, in the same order as the 6 properties above —
-        // populated once from `protocol::emoji::EMOJI_CATEGORIES` so the
-        // tab row's text never hand-duplicates that list.
-        in property <[string]> category_names;
-        in-out property <int> active_category: 0;
-        callback emoji_selected(string);
-
-        width:  320px;
-        height: 164px;
-
-        // One-shot reveal fade — the overlay's own "screen entry" per the
-        // theme's animation language (module: `theme.slint`'s doc).
-        // `reveal_opacity` is declared at its
-        // hidden (0) default; `init` fires exactly once per mount (this
-        // component is created/destroyed by the `if picker_open` conditional
-        // in `ComposeScreenUi` below, so it re-fires — and re-fades-in — every
-        // time the picker opens) and writes the settled (1.0) value, which is
-        // the change that triggers `animate` below. Same deferred-write
-        // mechanism as `splash.rs`'s `start_animation`, but self-contained in
-        // Slint since there is no boot-bring-up gap here to defer past: the
-        // dispatcher's `step()` loop is already ticking every frame by the
-        // time a screen is interactively navigated to.
-        in-out property <float> reveal_opacity: 0;
-        animate reveal_opacity { duration: 200ms; easing: ease-out; }
-        init => { self.reveal_opacity = 1.0; }
-        opacity: reveal_opacity;
-
-        // Opaque backdrop (background isn't a property of the implicit root)
-        Rectangle { background: Theme.surface; }
-
-        // The active category's cells — a ternary chain over the 6 fixed
-        // properties above, keyed by `active_category` (0..=5, matching
-        // `category_names`'/`EMOJI_CATEGORIES`' order).
-        property <[EmojiCell]> active_cells:
-            active_category == 0 ? faces_cells :
-            active_category == 1 ? gestures_cells :
-            active_category == 2 ? hearts_cells :
-            active_category == 3 ? nature_cells :
-            active_category == 4 ? fun_cells :
-            objects_cells;
-
-        // Category tab row — fixed 24px strip along the top (matching this
-        // screen's other fixed-height chrome strips: autocomplete bar
-        // 32px, action bar 40px). Purely local state: tapping a tab only
-        // ever changes `active_category`, which `active_cells` above
-        // reacts to — same "Slint owns UI-only state" pattern as
-        // `picker_open`.
-        Rectangle {
-            x: 0px; y: 0px;
-            width: parent.width;
-            height: 24px;
-            HorizontalLayout {
-                padding: 2px;
-                spacing: 2px;
-                for name[i] in category_names : Rectangle {
-                    horizontal-stretch: 1.0;
-                    background: (i == root.active_category) ? Theme.brand-signal : Theme.surface-raised;
-                    animate background { duration: 100ms; easing: ease-out; }
-                    border-radius: 4px;
-                    Text {
-                        text: name;
-                        font-size: Theme.size-meta; // 10px
-                        color: (i == root.active_category) ? Theme.bg-space : Theme.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    tab_touch := TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        clicked => { root.active_category = i; }
-                    }
-                }
-            }
-        }
-
-        // Cell grid for the active category. 5 columns; up to 16 cells (4
-        // rows) per category — natural content height 4*36 + 3*2 + 2*4 =
-        // 158px, taller than the 140px visible under the 24px tab strip
-        // (164px - 24px), so the SAME Flickable-wrapped-GridLayout
-        // technique the pre-tabs 40-cell/8-row picker used remains
-        // necessary and is kept unchanged: an EXPLICIT width/height on the
-        // Flickable (rather than leaving it to default-fill, which the
-        // compiler's `flickable` pass would instead resolve by growing the
-        // Flickable itself to the content's preferred size — see
-        // i-slint-compiler's `passes/flickable.rs::fixup_geometry`, which
-        // only forwards a content-driven height when the Flickable has no
-        // explicit height binding of its own) keeps the *visible* viewport
-        // pinned at 140px, while `viewport-height` auto-binds to the active
-        // category's own full natural content height — so every one of its
-        // cells stays reachable by touch-scroll, same guarantee the
-        // original BUG FIX (see this file's module doc) established for
-        // the flat 40-cell grid, re-verified for the 96-entry/6-tab shape
-        // (not just assumed to scale) by
-        // `ui_sim/tests/compose_picker_categories.rs`.
-        Flickable {
-            x: 0px; y: 24px;
-            width: parent.width;
-            height: parent.height - 24px;
-
-            GridLayout {
-                padding: 4px;
-                spacing: 2px;
-
-                for cell[i] in active_cells : Rectangle {
-                    col: mod(i, 5);
-                    row: floor(i / 5);
-                    width: 58px;
-                    height: 36px;
-                    background: emoji_touch.has-hover ? Theme.select : transparent;
-                    animate background { duration: 100ms; easing: ease-out; }
-                    border-radius: 6px;
-
-                    // Color raster (`meshcadet-emoji-picker-color-cells`) —
-                    // replaces the mono bitmap-font `Text` this cell used to
-                    // render. `width`/`height` match the font-rendered
-                    // predecessor's `Theme.icon-lg` (20px) box exactly, so
-                    // this is a same-footprint swap within the unchanged
-                    // 58x36 cell, not a re-layout. `image-fit: contain`
-                    // rather than `fill`: every source raster is generated
-                    // square (`build_emoji_color.rs`'s `CELL_PX`x`CELL_PX`),
-                    // so `contain` is a no-op for aspect ratio today, but
-                    // guards against distortion if that ever changes.
-                    Text {
-                        text: cell.codepoint_str;
-                        font-size: Theme.icon-lg;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    emoji_touch := TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        clicked => { root.emoji_selected(cell.codepoint_str); }
-                    }
-                }
-            }
-        }
-    }
 
     // ── Shortcode autocomplete bar ─────────────────────────────────────────────
 
@@ -613,7 +440,8 @@ slint::slint! {
                 fun_cells: fun_cells;
                 objects_cells: objects_cells;
                 category_names: category_names;
-                height: 164px;
+                picker-height: 164px;
+                color-cells: true;
                 emoji_selected(cp) => {
                     // `root.draft += cp` assigns `draft`/the two-way-bound
                     // `draft_input.text` programmatically — same mechanism as

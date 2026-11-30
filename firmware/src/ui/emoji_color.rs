@@ -2,12 +2,30 @@
 //! Runtime decode of the build-time-generated color-emoji picker-cell
 //! rasters (`build_emoji_color.rs`) into `slint::Image`s.
 //!
-//! Only `ui/screens/compose.rs`'s `EmojiPickerGrid` cells use this path —
-//! every other emoji call site (message bodies, the picker's own toggle
-//! button, the draft field) keeps rendering through `platform.rs`'s bitmap
-//! font, unchanged — color is only reachable through `Image` elements, and
-//! the picker grid is the one place that swap is cheap (see
+//! Both compose screens' picker cells use this path — the T-Deck's
+//! `screens/compose.rs` and the Heltec's `screens/compose_heltec.rs`, both
+//! mounting the shared `ui/emoji_picker.slint` `EmojiPickerGrid` — and every
+//! other emoji call site (message bodies, the picker's own toggle button, the
+//! draft field) keeps rendering through `platform.rs`'s bitmap font,
+//! unchanged: color is only reachable through `Image` elements, and the
+//! picker grid is the one place that swap is cheap (see
 //! `build_emoji_color.rs`'s doc for the full rationale).
+//!
+//! # How this asset is "gated" (there is no `cfg` and no board gate)
+//!
+//! `firmware/build.rs` always runs `build_emoji_color::generate` and
+//! `ui/mod.rs` always declares this module, for every board target — the
+//! generated `EMOJI_COLOR_GLYPHS` array is compiled into the crate graph
+//! unconditionally. What kept it out of the Heltec image before the picker
+//! parity change was the *consumer* side: only `screens/compose.rs` called
+//! [`image_for_codepoint`], so on `board-heltec-v4` the whole 22 KB const was
+//! unreferenced `rodata` that the linker's `--gc-sections` (plus LTO) dropped.
+//! `screens/compose_heltec.rs` now builds its picker cells through
+//! `ui/emoji_picker.rs::picker_models` with the same call, which references
+//! the atlas on that board too. That is the entire enabling mechanism: a
+//! consumer, not a build flag — the measured cost is the same atlas
+//! (+26,720 B total: 22,656 B of rasters + 4,064 B of decode plumbing, the
+//! figure the emoji scoping brief recorded for the T-Deck).
 
 include!(concat!(env!("OUT_DIR"), "/emoji_color.rs"));
 
@@ -19,7 +37,8 @@ use std::collections::HashMap;
 /// # Panics
 /// If `codepoint` isn't one of the 96 curated `protocol::emoji::EMOJI_TABLE`
 /// entries `build_emoji_color.rs` covers. Every call site here
-/// (`cells_for_category` in `ui/screens/compose.rs`) only ever passes an
+/// (`ui/emoji_picker.rs`'s cell-model builder, which feeds both compose
+/// screens) only ever passes an
 /// `EmojiEntry::codepoint` drawn straight from that same table, and the
 /// build-time generator hard-fails if any such codepoint lacks a raster —
 /// so reaching this panic at runtime would mean the two have drifted apart

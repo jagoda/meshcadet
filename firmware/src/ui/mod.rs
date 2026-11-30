@@ -102,6 +102,12 @@
 pub mod backdrop_asset;
 pub mod display;
 pub mod emoji_color;
+// Rust half of the shared emoji-picker component (`ui/emoji_picker.slint`):
+// both compose compositions (T-Deck and Heltec) build the same six
+// per-category cell models from `protocol::emoji::EMOJI_TABLE`. See the
+// module doc for why the generated `EmojiCell` type is a parameter rather
+// than something this module can name.
+pub mod emoji_picker;
 pub mod touch;
 // Driver gating: the physical keyboard co-processor and the trackball are T-Deck-only
 // drivers — the Heltec V4 TFT kit has neither (touch-only, with the on-screen

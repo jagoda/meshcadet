@@ -189,56 +189,27 @@ const PORTRAIT_BACKDROP_SUBS: &[&Substitution] =
     &[&BACKDROP_PROPERTY_OMITTED, &PORTRAIT_BACKDROP_LITERAL_BOUND];
 
 // ── compose.rs -> compose_promo.rs ───────────────────────────────────────
-
-/// `meshcadet-emoji-picker-color-cells` swapped the real screen's
-/// bitmap-font `Text` cell for a decoded colour `Image` built by
-/// `firmware/build_emoji_color.rs` (an ESP-IDF build-script + TTF
-/// quantisation pipeline with no host-native `ui_sim` path yet). The promo
-/// rig keeps the pre-swap `Text` rendering. Both halves of the divergence
-/// are listed so the surrounding `EmojiPickerGrid` markup is still
-/// compared literally.
-const COMPOSE_EMOJI_IMAGE_FIELD: Substitution = Substitution {
-    why: "colour-emoji raster pipeline is firmware-build-only; see \
-          ui_sim::compose_promo's \"Known, deliberate residual drift\" doc",
-    firmware: &["emoji_image: image,"],
-    rig: &[],
-};
-
-const COMPOSE_EMOJI_CELL: Substitution = Substitution {
-    why: "colour-emoji raster pipeline is firmware-build-only; the rig keeps the \
-          previous bitmap-font Text cell (never opened in the promo capture)",
-    firmware: &[
-        "Image {",
-        "source: cell.emoji_image;",
-        "width: 20px;",
-        "height: 20px;",
-        "image-fit: contain;",
-        "}",
-    ],
-    rig: &[
-        "Text {",
-        "text: cell.codepoint_str;",
-        "font-size: Theme.icon-lg;",
-        "horizontal-alignment: center;",
-        "vertical-alignment: center;",
-        "}",
-    ],
-};
-
-const COMPOSE_SUBS: &[&Substitution] = &[
-    &BACKDROP_PROPERTY_OMITTED,
-    &BACKDROP_LITERAL_BOUND,
-    &COMPOSE_EMOJI_IMAGE_FIELD,
-    &COMPOSE_EMOJI_CELL,
-];
+//
+// Only the shared backdrop binding differs. The emoji picker used to be a
+// copied component in this pair, with two substitutions for the colour-cell
+// divergence (`COMPOSE_EMOJI_IMAGE_FIELD`, `COMPOSE_EMOJI_CELL`); ADR-0018
+// D4's extraction moved `EmojiPickerGrid` to
+// `firmware/src/ui/emoji_picker.slint`, which the screen and the rig now
+// `import` identically, so there is nothing left for the guard to exempt —
+// the shared component body left the comparison entirely (ADR-0018 D4's
+// deliberate reduction of this guard's surface).
+const COMPOSE_SUBS: &[&Substitution] = &[&BACKDROP_PROPERTY_OMITTED, &BACKDROP_LITERAL_BOUND];
 
 // ── compose_heltec.rs -> compose_heltec_promo.rs ─────────────────────────
 //
 // The Heltec composition imports `OnScreenKeyboard` from the real
-// `firmware/src/ui/osk.slint` (so the key grid has one implementation, not a
-// rig copy), and otherwise differs only in the shared backdrop binding every
-// full-copy rig makes. No picker exemption is needed: this composition has no
-// emoji-picker overlay (see the screen's own module doc).
+// `firmware/src/ui/osk.slint` and `EmojiPickerGrid` from the real
+// `firmware/src/ui/emoji_picker.slint`, so neither the key grid nor the
+// picker has a second implementation in the rig; the picker's shared mount
+// block (including `picker-height: 156px` / `color-cells: true`) is compared
+// literally, and the mono/colour choice is a property of the shared
+// component rather than a markup difference. That leaves only the shared
+// backdrop binding every full-copy rig makes.
 const COMPOSE_HELTEC_SUBS: &[&Substitution] =
     &[&BACKDROP_PROPERTY_OMITTED, &BACKDROP_LITERAL_BOUND];
 

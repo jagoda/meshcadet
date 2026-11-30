@@ -14,7 +14,9 @@
 //! exactly two documented substitutions — the backdrop `Image` property and
 //! its `@image-url` literal binding — the same two every full-copy rig makes.
 //! `OnScreenKeyboard` is `import`ed from the real `firmware/src/ui/osk.slint`,
-//! not copied, so the key grid has no second implementation to rot.
+//! and `EmojiPickerGrid` from the real `firmware/src/ui/emoji_picker.slint`
+//! (ADR-0018 D4), so neither the key grid nor the picker has a second
+//! implementation to rot.
 //!
 //! **This rig is deliberately NOT one of the golden gate's `RIGS`.** The
 //! committed `ui_sim/tests/golden/framebuffers.golden` is the T-Deck's
@@ -31,6 +33,21 @@
 //! colour, draft painted in its strip, caret-following scroll) and
 //! `ui_sim/tests/compose_heltec_go.rs` (the GO key's enabled state and send
 //! sequencing) rather than in a whole-frame hash.
+//!
+//! # The emoji picker
+//!
+//! The shared `EmojiPickerGrid` swaps into the same 156 px band the on-screen
+//! keyboard occupies (`picker-height: 156px`), exactly as the firmware
+//! mounts it, and the 😀 toggle sits at the draft strip's trailing edge. The
+//! rig feeds the six per-category models with the REAL
+//! `protocol::emoji::EMOJI_TABLE` codepoints/shortcodes, so a tap on a cell
+//! inserts the same string the device would — but each cell's 20x20 raster is
+//! a synthetic per-codepoint colour swatch, not the firmware's Noto atlas
+//! (`firmware/build_emoji_color.rs` -> `firmware/src/ui/emoji_color.rs`), for
+//! the same reason `compose_picker_probe.rs`'s doc gives: that pipeline is
+//! firmware-build-only. The swatches only ever appear in the opt-in
+//! picker-open probe (`ui_sim/tests/compose_heltec_picker.rs`); the committed
+//! `docs/renders/compose-heltec-osk.png` keeps the picker closed.
 //!
 //! # The emulated runtime, and why it uses the real pure decisions
 //!
@@ -72,6 +89,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use firmware_core::ui::compose::{osk_key_action, ComposeSendLatch, OskKeyAction};
+use protocol::emoji::{EMOJI_CATEGORIES, EMOJI_TABLE};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{LogicalPosition, PhysicalSize};
@@ -120,6 +138,87 @@ pub fn space_x() -> f32 {
     48.0 + 208.0 / 2.0
 }
 
+// ── Emoji picker geometry (the shared `EmojiPickerGrid`, 156 px band) ────
+
+/// The picker's 156 px band starts where the keyboard sheet does.
+pub const PICKER_TOP: f32 = KEYBOARD_TOP;
+/// Tab strip height inside the picker (unchanged from the T-Deck overlay).
+pub const PICKER_TAB_HEIGHT: f32 = 24.0;
+/// Grid padding/spacing and cell size — `EmojiPickerGrid`'s constants.
+pub const PICKER_GRID_PADDING: f32 = 4.0;
+pub const PICKER_CELL_W: f32 = 58.0;
+pub const PICKER_CELL_H: f32 = 36.0;
+pub const PICKER_CELL_PITCH_X: f32 = PICKER_CELL_W + 2.0;
+pub const PICKER_CELL_PITCH_Y: f32 = PICKER_CELL_H + 2.0;
+
+/// Centre-y (window-local) of picker grid row `row` (0..=3) at the given
+/// Flickable `viewport_y` shift (0 = scrolled to top).
+pub fn picker_row_center_y(row: i32, viewport_y_shift: f32) -> f32 {
+    PICKER_TOP
+        + PICKER_TAB_HEIGHT
+        + PICKER_GRID_PADDING
+        + row as f32 * PICKER_CELL_PITCH_Y
+        + PICKER_CELL_H / 2.0
+        + viewport_y_shift
+}
+
+/// Centre-x of picker grid column `col` (0..=4).
+pub fn picker_col_center_x(col: i32) -> f32 {
+    PICKER_GRID_PADDING + col as f32 * PICKER_CELL_PITCH_X + PICKER_CELL_W / 2.0
+}
+
+/// The 😀 toggle's centre, in the draft strip's 36 px trailing lane
+/// (`x: parent.width - 6px - 36px`, `y: (parent.height - 28px) / 2`).
+pub fn picker_toggle_center() -> (f32, f32) {
+    let x = 320.0 - 6.0 - 36.0 + 18.0;
+    // Header 36 px + (48 px strip - 28 px button) / 2 + half the button.
+    let y = 36.0 + (48.0 - 28.0) / 2.0 + 14.0;
+    (x, y)
+}
+
+/// One cell raster for this rig: a deterministic per-codepoint colour swatch
+/// in the real 20x20 box, standing in for the firmware's decoded Noto atlas
+/// (see this file's module doc). A darker rim makes the cell's footprint
+/// visible in the opt-in probe render.
+fn synthetic_emoji_image(codepoint: char) -> slint::Image {
+    const PX: u32 = 20;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(PX, PX);
+    let seed = codepoint as u32;
+    let body = [
+        (60 + (seed * 37) % 180) as u8,
+        (60 + (seed * 71) % 180) as u8,
+        (60 + (seed * 113) % 180) as u8,
+    ];
+    for (i, px) in buffer.make_mut_slice().iter_mut().enumerate() {
+        let x = (i as u32) % PX;
+        let y = (i as u32) / PX;
+        let rim = x == 0 || y == 0 || x == PX - 1 || y == PX - 1;
+        *px = slint::Rgba8Pixel {
+            r: if rim { 32 } else { body[0] },
+            g: if rim { 32 } else { body[1] },
+            b: if rim { 32 } else { body[2] },
+            a: 255,
+        };
+    }
+    slint::Image::from_rgba8(buffer)
+}
+
+/// Build one category's cells from the REAL `protocol::emoji::EMOJI_TABLE` —
+/// the same filter `ui/emoji_picker.rs::cells_for_category` performs in the
+/// firmware crate (unreachable from a host crate; see this file's module
+/// doc), with the synthetic raster above in place of the firmware atlas.
+fn rig_cells_for_category(category: &'static str) -> slint::ModelRc<EmojiCell> {
+    let cells: slint::VecModel<EmojiCell> = slint::VecModel::default();
+    for entry in EMOJI_TABLE.iter().filter(|e| e.category == category) {
+        cells.push(EmojiCell {
+            codepoint_str: entry.codepoint.to_string().into(),
+            label: entry.label.into(),
+            emoji_image: synthetic_emoji_image(entry.codepoint),
+        });
+    }
+    slint::ModelRc::new(cells)
+}
+
 struct ComposeHeltecPromoPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -137,6 +236,7 @@ impl Platform for ComposeHeltecPromoPlatform {
 
 slint::slint! {
     import { Theme } from "../../firmware/src/ui/theme.slint";
+    import { EmojiCell, EmojiPickerGrid } from "../../firmware/src/ui/emoji_picker.slint";
     import { SpaceBackdrop } from "../../firmware/src/ui/motifs.slint";
     import { StatusBar } from "../../firmware/src/ui/status_bar.slint";
     import { OnScreenKeyboard } from "../../firmware/src/ui/osk.slint";
@@ -226,6 +326,23 @@ slint::slint! {
         in property <string> to_name;
         in property <int> signal_level: 0;
         in property <int> battery_level: 0;
+        // ── Emoji picker data (shared `EmojiPickerGrid`) ────────────────
+        // The same six per-category models and tab labels the T-Deck's
+        // composition carries, built by `ui/emoji_picker.rs::picker_models`
+        // in `ComposeScreen::new` below. `emoji_image` is the generated
+        // colour atlas (`ui/emoji_color.rs`) on both boards.
+        in property <[EmojiCell]> faces_cells;
+        in property <[EmojiCell]> gestures_cells;
+        in property <[EmojiCell]> hearts_cells;
+        in property <[EmojiCell]> nature_cells;
+        in property <[EmojiCell]> fun_cells;
+        in property <[EmojiCell]> objects_cells;
+        in property <[string]> category_names;
+        // The picker's open/closed state. Purely Slint-local, like the
+        // T-Deck's: opening or closing swaps the 156 px child in the
+        // `VerticalLayout` below and touches nothing else — the draft is an
+        // `in-out` property bound to the field, so it survives the swap.
+        in-out property <bool> picker_open: false;
         // Shared full-window starfield texture, set once by Rust right after
         // construction (`ui::backdrop_asset::shared_backdrop_image()`).
         // Phase B: a room this session cannot post to renders a banner, a
@@ -287,13 +404,21 @@ slint::slint! {
                 back_pressed => { root.back_pressed(); }
             }
 
-            // ── Draft strip (48 px, stretches only when the keyboard is gone)
+            // ── Draft strip (48 px, stretches only when the sheet is gone)
             Rectangle {
                 vertical-stretch: 1.0;
                 background: Theme.surface.with-alpha(0.55);
 
                 VerticalLayout {
-                    padding: 6px;
+                    // The right padding is the emoji toggle's lane (36 px +
+                    // 4 px gap, on top of the strip's 6 px edge padding), so
+                    // a wrapped draft line can never run under the button.
+                    // A read-only room has no toggle, so it keeps the
+                    // pre-picker full-width draft.
+                    padding-left: 6px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    padding-right: read_only ? 6px : 46px;
                     spacing: 2px;
 
                     // Read-only indicator — same 11 px/warn token as
@@ -311,13 +436,76 @@ slint::slint! {
                         read-only: root.read_only;
                     }
                 }
+
+                // ── Emoji picker toggle ────────────────────────────────
+                // The T-Deck's action-bar 😀 button, re-seated for this
+                // frame: there is no action bar here (GO is the send
+                // affordance), so the toggle sits at the draft strip's
+                // trailing edge and the picker swaps the 156 px band BELOW
+                // it — the same "toggle above the picker" relation the
+                // T-Deck's action bar has to its overlay. Same 36x28 px
+                // pill, same fills, same 18 px `Theme.icon-sm` glyph and
+                // `star-gold` ink as `compose.rs`, so the affordance reads
+                // identically on both devices. Hidden for read-only rooms,
+                // like the keyboard: there is nothing that could be inserted
+                // or sent, and the draft keeps its full 204 px.
+                if !read_only : Rectangle {
+                    x: parent.width - 6px - 36px;
+                    y: (parent.height - 28px) / 2;
+                    width: 36px; height: 28px;
+                    background: picker_open ? Theme.brand-signal : Theme.surface-raised;
+                    animate background { duration: 120ms; easing: ease-out; }
+                    border-radius: 8px;
+                    Text {
+                        text: "😀";
+                        font-size: Theme.icon-sm; // 18px
+                        color: Theme.star-gold;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    picker_touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        clicked => { root.picker_open = !root.picker_open; }
+                    }
+                }
+            }
+
+            // ── Swapped 156 px band: emoji picker OR on-screen keyboard ────
+            // Both children are exactly 156 px, so the draft strip above is
+            // 48 px in both states (240 − 36 − 156) and the swap never
+            // reflows the draft. The picker is the shared component from
+            // `ui/emoji_picker.slint` (ADR-0018 D4) at this composition's
+            // own height; `color-cells: true` because the `board-heltec-v4`
+            // build carries the same generated colour atlas the T-Deck does.
+            if !read_only && picker_open : EmojiPickerGrid {
+                faces_cells: faces_cells;
+                gestures_cells: gestures_cells;
+                hearts_cells: hearts_cells;
+                nature_cells: nature_cells;
+                fun_cells: fun_cells;
+                objects_cells: objects_cells;
+                category_names: category_names;
+                picker-height: 156px;
+                color-cells: true;
+                emoji_selected(cp) => {
+                    // Same insert-then-close contract as `compose.rs`:
+                    // `+=` always appends at the end of the draft (there is
+                    // no mid-draft insertion path here), and assigning
+                    // `draft` programmatically does not move the
+                    // `TextInput`'s caret, so the field is told explicitly
+                    // to put it after the inserted codepoint.
+                    root.draft += cp;
+                    field.move-cursor-to-end();
+                    root.picker_open = false;
+                }
             }
 
             // ── On-screen keyboard (156 px = 4 x 39 px rows) ───────────────
-            // Hidden for read-only rooms: there is nothing that can be typed
-            // and no way to send, so the draft gets the full remaining
-            // height instead.
-            if !read_only : OnScreenKeyboard {
+            // Hidden for read-only rooms (nothing can be typed and there is
+            // no way to send, so the draft gets the full remaining height)
+            // and swapped out while the picker is open.
+            if !read_only && !picker_open : OnScreenKeyboard {
                 height: 156px;
                 // The GO key's entire enabled/visual state, and nothing else:
                 // the T-Deck Send pill's `draft != ""` convention, so the key
@@ -394,6 +582,23 @@ impl ComposeHeltecPromoFrame {
         register_device_font(&window);
 
         let ui = ComposeScreenUi::new().expect("ComposeScreenUi::new");
+
+        // Populate the shared picker's six per-category models and tab
+        // labels before the first frame, as `ComposeScreen::new` does on the
+        // device. The codepoints/labels are the real `EMOJI_TABLE` rows; the
+        // rasters are this rig's synthetic swatches (see the module doc).
+        ui.set_faces_cells(rig_cells_for_category(EMOJI_CATEGORIES[0]));
+        ui.set_gestures_cells(rig_cells_for_category(EMOJI_CATEGORIES[1]));
+        ui.set_hearts_cells(rig_cells_for_category(EMOJI_CATEGORIES[2]));
+        ui.set_nature_cells(rig_cells_for_category(EMOJI_CATEGORIES[3]));
+        ui.set_fun_cells(rig_cells_for_category(EMOJI_CATEGORIES[4]));
+        ui.set_objects_cells(rig_cells_for_category(EMOJI_CATEGORIES[5]));
+        let names: slint::VecModel<slint::SharedString> = slint::VecModel::default();
+        for &category in EMOJI_CATEGORIES {
+            names.push(category.into());
+        }
+        ui.set_category_names(slint::ModelRc::new(names));
+
         ui.show().expect("ComposeScreenUi::show");
 
         // Emulate the firmware's routing (`UiRuntime::handle_osk_key`) so the
@@ -430,6 +635,13 @@ impl ComposeHeltecPromoFrame {
 
     pub fn set_to_name(&self, name: &str) {
         self.ui.set_to_name(name.into());
+    }
+
+    /// Is the picker overlay showing? Purely Slint-local state (the 😀 toggle
+    /// flips it; a cell tap clears it), exposed so the picker tests can
+    /// assert it without poking pixels.
+    pub fn picker_open(&self) -> bool {
+        self.ui.get_picker_open()
     }
 
     pub fn set_draft(&self, text: &str) {
