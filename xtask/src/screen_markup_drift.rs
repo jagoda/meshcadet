@@ -267,6 +267,11 @@ const SPLASH_PROMO_SUBS: &[&Substitution] = &[&BACKDROP_PROPERTY_OMITTED, &BACKD
 /// rather than tracking the release version — the geometry proof does not
 /// care which characters the version line holds, and a pinned value keeps
 /// that rig's output independent of a `CARGO_PKG_VERSION` bump.
+///
+/// The pin is a MARKUP DEFAULT only. No committed PNG may show it:
+/// `splash_lineart_render` overrides it with the workspace release version,
+/// and `ui_sim/tests/site_asset_splash_lineart.rs` (via
+/// `ui_sim::asset_guard`) fails if the committed render stops matching that.
 const SPLASH_LINEART_VERSION_PINNED: Substitution = Substitution {
     why: "splash_lineart pins a fixed version string so its geometry proof does \
           not track the release/Cargo version",

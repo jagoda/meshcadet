@@ -228,13 +228,28 @@ fn main() {
         }
         "splash" => {
             let frame = SplashPortraitPromoFrame::new();
-            // Deliberately LONGER than any real payload the boot path can
-            // pass `set_version`: dev builds pass a bare short SHA
-            // (`21c8b09`) and a release passes `MESHCADET_RELEASE_VERSION`
-            // (e.g. `0.9.0`). Showing a worst case here makes the reviewed
-            // frame the tightest the version line can be. Rendered as the
-            // "static-complete" first frame — see the rig's doc.
-            frame.set_version("v1.2.3 (a1b2c3d)");
+            // The real release-build version line, sourced from the workspace
+            // version at compile time — the SAME seam and the same shape
+            // `splash_promo_render.rs` (the landscape promo) uses, so the two
+            // boards' gallery images agree and this render tracks the current
+            // release instead of re-staling at the next one. On the device
+            // this is exactly what a release build prints: `release.yml` sets
+            // `MESHCADET_RELEASE_VERSION` to the `vX.Y.Z` release tag and
+            // `firmware/build.rs::emit_build_version` emits it verbatim
+            // (dev builds pass a bare short SHA instead, no "v", no semver).
+            //
+            // Deliberately NOT a hand-written placeholder: this PNG is
+            // user-facing (site/assets/heltec-splash.png), and a
+            // `"v<semver> (<short-sha>)"` literal is a shape the boot path
+            // cannot produce at all (no build emits semver-plus-hash). The
+            // long-payload case such a literal was standing in for is still
+            // covered, where it belongs: `ui_sim/tests/portrait_splash.rs` pins
+            // a 16-character width-stress fixture and asserts the version
+            // line's width, centring and clearance against it, so the layout
+            // bound is tested without a fabricated string landing in a shipped
+            // image. Rendered as the "static-complete" first frame — see the
+            // rig's doc.
+            frame.set_version(concat!("v", env!("CARGO_PKG_VERSION")));
             // Settle the 450ms mascot bob-in and the 200ms entry fade.
             std::thread::sleep(std::time::Duration::from_millis(500));
             let fb = frame.render();

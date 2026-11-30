@@ -68,8 +68,11 @@ silently outside the pixel gate.
   `SPLASH_RIPPLE_TOTAL_MS` move with it on this board (1750 / 2500 / 1300ms
   vs. the landscape 1600 / 2400 / 1150ms) and
   `firmware_core::ui::splash`'s envelope test pins both pairs. Measured on the
-  render: wordmark 119px wide and centred, version 73px wide, and an 11px
-  clearance between the version's last painted row and the horizon's first.
+  render: wordmark 119px wide and centred, version 41px wide and centred (that
+  is the release version line, `v0.12.0` — the same string the boot path
+  stamps; the 16-character width-stress fixture `ui_sim/tests/portrait_splash.rs`
+  pins stays inside the frame-edge bound), and an 11px clearance between the
+  version's last painted row (243) and the horizon's first (254).
 - **Unprovisioned** — the same facts (wordmark + glow border, the "ask an
   admin" instruction, "Device key:" and the full 64-hex public key), with the
   landscape 320px header strip and corner-planet offsets replaced by the

@@ -54,7 +54,10 @@ fn assert_band_painted(
 #[test]
 fn static_complete_frame_paints_logo_wordmark_and_version() {
     let frame = SplashPromoFrame::new();
-    frame.set_version("v0.2.0");
+    // The real version line, not a fixture: this crate keeps no invented
+    // version strings that could be copied into a committed capture (see
+    // `ui_sim::asset_guard`'s module doc).
+    frame.set_version(concat!("v", env!("CARGO_PKG_VERSION")));
     let fb = frame.render();
     let img = framebuffer_to_rgb_image(
         &fb,
