@@ -288,6 +288,7 @@ const ENCODE_OPS = {
   query_advert: (p) => codec.encodeQueryAdvert(p.host_unix_time),
   query_lock: () => new Uint8Array(0),
   query_region: () => new Uint8Array(0),
+  query_device_info: () => new Uint8Array(0),
   set_region: (p) => codec.encodeSetRegion(p.name),
   set_lock_pin: (p) => codec.encodeSetLockPin(p.pin),
   set_lock_config: (p) => codec.encodeSetLockConfig(p.lock_flags, p.lock_timeout_s),
@@ -316,6 +317,7 @@ const DECODE_OPS = {
   rsp_advert: codec.decodeRspAdvert,
   rsp_lock: codec.decodeRspLock,
   rsp_region: codec.decodeRspRegion,
+  rsp_device_info: codec.decodeRspDeviceInfo,
 };
 
 // Fields that are raw byte arrays (`Uint8Array`) in codec.js's decoded

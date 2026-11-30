@@ -36,6 +36,7 @@
 //! | `FRAME_QUERY_ADVERT`    | host→device | build + sign this device's self-advert card, reply `RSP_ADVERT` with the raw card bytes — written straight to this serial reply, **never** enqueued onto `txq`/the radio dispatcher (see handler doc comment) |
 //! | `FRAME_QUERY_LOCK`      | host→device | reply `RSP_LOCK` with the CURRENT `lock_flags`/`lock_timeout_s` (read fresh from `mc_rts` every call — the on-device admin menu can change them without going through this thread) and whether a screen-lock PIN is stored (`mc_lock`) |
 //! | `FRAME_QUERY_REGION`    | host→device | reply `RSP_REGION` with the region name read fresh from the dedicated `mc_region` store (`name_len == 0` ⇒ no region configured), or `RSP_ERROR(REGION_INVALID)` if the stored name cannot be keyed |
+//! | `FRAME_QUERY_DEVICE_INFO`| host→device | reply `RSP_DEVICE_INFO` with this build's board slug (the same string the image carries in `esp_app_desc.version`), device-info protocol version and capability flags — the provisioned half of the pair whose unprovisioned half lives in `provisioning_server.rs` |
 //! | `FRAME_SET_REGION`      | host→device | set/clear the MeshCore region name in the dedicated `mc_region` store (immediate persist, `name_len == 0` clears), reply `RSP_OK` / `RSP_ERROR` — takes effect on air at the NEXT BOOT (the emission scope is a boot-time snapshot) |
 //! | `FRAME_SET_LOCK_PIN`    | host→device | set/reset the screen-lock PIN (distinct from the admin PIN above), persist to the dedicated `mc_lock` NVS store, forward `UiEvent::LockPinChanged` to the UI thread so it takes effect live rather than only at next boot, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_SET_LOCK_CONFIG` | host→device | forward the new enable-flags/timeout to the UI thread as `UiEvent::LockConfigChanged` over the cloned `evt_tx` — **not** persisted by this thread (the `mc_rts` single-writer invariant, see this file's own module doc below); `RSP_OK` means "accepted and forwarded," not "persisted". An ENABLE bit is refused with `RSP_ERROR(LOCK_PIN_REQUIRED)` when no screen-lock PIN is stored — the lockout fence; `--disable` (no enable bit) is always forwarded, including from the inconsistent state |
@@ -103,13 +104,15 @@ use protocol::provisioning::{
     FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
     FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM,
     FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS, FRAME_QUERY_CONTACTS,
-    FRAME_QUERY_LOCK, FRAME_QUERY_REGION, FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
+    FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_REGION, FRAME_QUERY_ROOMS,
+    FRAME_QUERY_STATUS,
     FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT,
-    FRAME_RSP_CONTACTS_DONE, FRAME_RSP_ERROR, FRAME_RSP_HISTORY_DONE, FRAME_RSP_HISTORY_ENTRY,
-    FRAME_RSP_IDENTITY, FRAME_RSP_LOCK, FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_STATUS,
-    FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS,
-    FRAME_SET_PIN, FRAME_SET_REGION, FRAME_OVERHEAD, LOCK_PIN_LEN, LOCK_SCREEN_ENABLE, MAX_NAME_LEN,
-    MAX_REGION_NAME_LEN, PROV_MAGIC, ProvError, RspLockPayload, RspStatusPayload,
+    FRAME_RSP_CONTACTS_DONE, FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_HISTORY_DONE,
+    FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK, FRAME_RSP_OK, FRAME_RSP_REGION,
+    FRAME_RSP_STATUS, FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN,
+    FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN, FRAME_SET_REGION,
+    FRAME_OVERHEAD, LOCK_PIN_LEN, LOCK_SCREEN_ENABLE, MAX_NAME_LEN, MAX_REGION_NAME_LEN,
+    PROV_MAGIC, ProvError, RSP_DEVICE_INFO_PAYLOAD_LEN, RspLockPayload, RspStatusPayload,
     decode_add_channel, decode_add_contact, decode_del_channel, decode_del_contact, decode_frame,
     decode_set_device_name, decode_set_lock_config, decode_set_lock_pin, decode_set_notif_defaults,
     decode_set_pin,
@@ -118,6 +121,7 @@ use protocol::provisioning::{
 };
 use protocol::{encode_rsp_history_entry, Identity, MAX_ADVERT_CARD_LEN, MAX_RSP_HISTORY_ENTRY_PAYLOAD};
 
+use firmware_core::device_info;
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
 use firmware_core::ui::ui_task_boundary::send_or_count;
@@ -183,6 +187,12 @@ mod err {
     /// the host/provisioner path too. `--disable`/`lock_flags = 0` is never
     /// refused; it is the recovery direction.
     pub const LOCK_PIN_REQUIRED: u8 = 0x09;
+    /// An internal invariant failed while building a reply the host asked for
+    /// (e.g. the compile-time board slug does not fit the device-info field).
+    /// A build defect, not a bad request — reported so the host degrades
+    /// cleanly instead of seeing a silent timeout. Same code as
+    /// `provisioning_server`'s.
+    pub const INTERNAL: u8          = 0x0A;
 }
 
 /// Entry point for the admin server thread.
@@ -852,6 +862,34 @@ fn handle_frame(
                         err::REGION_INVALID,
                         b"stored region name is invalid; set-region --clear or set-region --name <name>",
                     );
+                }
+            }
+        }
+        // ── QUERY_DEVICE_INFO ────────────────────────────────────────────────
+        // A dedicated query/response pair (ADR-0002), not another field on the
+        // frozen `RspStatusPayload` — same posture as `QUERY_LOCK`/`QUERY_REGION`
+        // above. The slug is the one compile-time board model fact both servers
+        // share (`firmware_core::board::BoardId::slug`), which the image's
+        // `esp_app_desc.version` guard ties to the descriptor — so the board a
+        // provisioner reports is the board the flasher wrote. This arm exists so
+        // the answer does not change once provisioning completes; a firmware
+        // that predates the frame emits NO reply here (the unknown-frame arm
+        // below), which is exactly why the host/browser probes with a short
+        // budget and degrades to "unknown" instead of stalling.
+        FRAME_QUERY_DEVICE_INFO => {
+            let board = crate::board_pins::BOARD;
+            let mut pbuf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+            match device_info::encode_response(board, &mut pbuf) {
+                Ok(plen) => {
+                    log::info!(
+                        "admin_server: QUERY_DEVICE_INFO — board={}",
+                        board.board_id().slug()
+                    );
+                    send_frame(out, FRAME_RSP_DEVICE_INFO, &pbuf[..plen])?;
+                }
+                Err(e) => {
+                    log::error!("admin_server: QUERY_DEVICE_INFO encode failed: {:?}", e);
+                    return send_error(out, err::INTERNAL, b"device-info encode failed");
                 }
             }
         }
