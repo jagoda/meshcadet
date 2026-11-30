@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Pure detection logic backing `provisioning_server::run`'s diagnostics-only
-//! raw-RX hex dump (`--features diagnostics`).
+//! raw-RX hex dump (`--features diagnostics`) and `admin_server`'s always-on,
+//! rate-limited undecodable-RX warning.
 //!
 //! That dump exists purely for bring-up debugging (seeing non-frame bytes —
 //! banner text, line noise — before the host CLI's first provisioning frame
@@ -16,8 +17,12 @@
 //! test, which nothing under the detached `xtensa-esp32s3-espidf` firmware
 //! workspace ever gets (`firmware`'s `[[bin]]` sets `harness = false`; see
 //! this crate's top-level doc comment).
+//!
+//! It is compiled unconditionally (not behind `diagnostics`): the
+//! always-on, rate-limited undecodable-RX warning in `admin_server` also
+//! needs the same redaction decision, and a security predicate that only
+//! exists in a debug build is one edit away from being silently bypassed.
 
-#[cfg(feature = "diagnostics")]
 use protocol::provisioning::{FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, PROV_MAGIC};
 
 /// True if `buf` contains a `PROV_MAGIC` + `ADD_CHANNEL`/`DEL_CHANNEL` frame
@@ -35,7 +40,6 @@ use protocol::provisioning::{FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, PROV_MAGIC};
 /// until the frame is consumed — a large `ADD_CHANNEL`/`DEL_CHANNEL` frame
 /// routinely arrives split across several non-blocking reads, and every one
 /// of those reads' tail windows can land inside the secret payload.
-#[cfg(feature = "diagnostics")]
 pub fn buffer_holds_secret_bearing_frame(buf: &[u8]) -> bool {
     if buf.len() < 3 {
         return false;
@@ -47,7 +51,7 @@ pub fn buffer_holds_secret_bearing_frame(buf: &[u8]) -> bool {
     })
 }
 
-#[cfg(all(test, feature = "diagnostics"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use protocol::provisioning::{FRAME_ADD_CONTACT, FRAME_QUERY_STATUS};
