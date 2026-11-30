@@ -806,7 +806,14 @@ async function replySplitAcrossRetryBoundaryIsStillParsed() {
   });
   installFakeGlobals(port);
 
-  const session = new ProvisionerSession({ retryAttemptMs: 50, retryTotalMs: 1000 });
+  const session = new ProvisionerSession({
+    retryAttemptMs: 50,
+    retryTotalMs: 1000,
+    // commit() is a flash-bound command, so it uses the flash budget pair;
+    // shorten those too to keep this retry-boundary test fast.
+    flashAttemptMs: 50,
+    flashTotalMs: 1000,
+  });
   await session.connect();
 
   await session.commit(); // must resolve — throws "timeout waiting for response frame" pre-fix

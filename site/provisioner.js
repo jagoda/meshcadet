@@ -474,6 +474,26 @@ async function handleConnect() {
   for (const panel of writePanels) {
     panel.hidden = false;
   }
+  // The chip resets when `port.open()` asserts DTR/RTS, so wait for firmware's
+  // own readiness marker before the first frame. Firmware that predates the
+  // marker gets a bounded (<= 4 s) fallback and the first frame is sent
+  // anyway; both outcomes are DIAG lines from the session. The default path
+  // is therefore still connect -> wait-for-ready -> status/identity -> render.
+  setStatus("Waiting for the device to finish booting…");
+  try {
+    await session.waitForHostRxArmed();
+  } catch (err) {
+    // A fatal link error has already reached the page's fatal handler, which
+    // closes the port and writes the actionable message; do not bury it under
+    // a generic connect error (the teardown may still be in flight, so check
+    // the latch as well as isConnected).
+    if (isLinkFailure(err) || session.hasFatalLinkError || !session.isConnected) {
+      return;
+    }
+    console.error("MeshCadet provisioner: waiting for device readiness failed", err);
+    await handleDisconnect(`Couldn't finish opening the device: ${err.message || err}`);
+    return;
+  }
   await queryAndRender();
 }
 

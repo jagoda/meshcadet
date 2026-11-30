@@ -213,7 +213,30 @@ all three in sync.
   `MAX_VALID_FRAME_PAYLOAD_LEN` in `host/src/session.rs`. Regression-guarded
   by `provisioner/session.smoke.test.mjs` (a mocked-Web-Serial orchestration
   test — no Rust counterpart to golden-vector against, unlike `codec.js`),
-  run by `pages-check.yml`'s `check` job.
+  run by `pages-check.yml`'s `check` job. Busy-device pacing (this mission)
+  is factored into the three pure modules below: `waitForHostRxArmed()`
+  gates the first frame on firmware's readiness marker, flash-bound commands
+  get a longer budget with mutating-backoff retries, `exportHistory` is sent
+  exactly once and waited on instead of retried, and every command starts by
+  discarding buffered stray replies from earlier traffic.
+- `provisioner/ready-marker.js` — the exact `serial: host RX armed`
+  readiness-marker contract (firmware-core's `HOST_RX_ARMED_MARKER`) plus
+  the ≤4 s fallback used by `session.waitForHostRxArmed()`. Host-tested
+  (`provisioner/ready-marker.test.mjs`, which also reads the firmware source
+  so the two cannot drift).
+- `provisioner/command-pacing.js` — pure per-command timing policy:
+  read-only vs. flash-bound vs. single-shot-stream classification, the
+  attempt/total budgets, the 500 ms → 4 s capped mutating retry backoff, and
+  the streaming liveness/deadline decision. Host-tested
+  (`provisioner/command-pacing.test.mjs`).
+- `provisioner/stray-frame.js` — pure classification of a received reply as
+  expected, device error, recognized-but-unexpected stray (bounded discard)
+  or unrecognized protocol corruption. Shared by the in-wait tolerance and
+  the between-command frame-hygiene drain. Host-tested
+  (`provisioner/stray-frame.test.mjs`).
+  `provisioner/session.busy-device.test.mjs` covers the transport half:
+  marker wait/fallback, no duplicate flash-bound send, mutating backoff,
+  one-shot history export, and pre-buffered stray discard.
 - `provisioner/diag-flag.js` — the developer-only diagnostic-log switch:
   the pure `isDiagnosticLogEnabled(hash)` decision (exact `#diagnostic_log`
   only) plus a one-shot `location.hash` read. No query parameter, no product

@@ -40,6 +40,23 @@
 // timeout, a plain `#sendAndExpectOk` wrapper like `setNotifDefaults`). See
 // `docs/adr/0013-screen-lock-policy-layer.md`.
 //
+// BUSY-DEVICE PACING (this mission): the device answers every frame from one
+// admin thread and several commands do flash I/O before replying. Three pure
+// modules now own the timing decisions this class used to hard-code or bury:
+//
+//   - `ready-marker.js` — the exact `serial: host RX armed` readiness marker
+//     and its bounded fallback; `waitForHostRxArmed()` waits for it after
+//     `connect()` and before the first frame.
+//   - `command-pacing.js` — per-command budgets (fast read-only vs. longer
+//     flash-bound), the mutating-frame retry backoff, and the single-shot
+//     streaming liveness/timeout decision.
+//   - `stray-frame.js` — what to do with a recognized-but-unexpected reply
+//     (discard, bounded) versus genuine protocol corruption (fail).
+//
+// The link-failure rules are unchanged: every wait remains bounded, and a
+// fatal transport error still latches, closes the port through the page's
+// handler, and is never retried automatically.
+//
 // No build step: plain ES module, loaded directly by the browser.
 
 import {
@@ -120,12 +137,45 @@ import {
   formatTxFrame,
 } from "./diag-log.js";
 import { REENUMERATION_WINDOW_MS, describeLinkSilence, shouldSuspectReenumeration } from "./link-health.js";
+import {
+  READY_MARKER_FALLBACK_MS,
+  containsHostRxArmedMarker,
+  describeReadyMarkerOutcome,
+} from "./ready-marker.js";
+import {
+  COMMAND_STREAM,
+  FLASH_ATTEMPT_MS,
+  FLASH_TOTAL_MS,
+  STREAM_NO_REACTION,
+  STREAM_REACTION_MS,
+  STREAM_TIMED_OUT,
+  STREAM_TOTAL_MS,
+  budgetForCommand,
+  commandKind,
+  decideStreamWait,
+  retryBackoffMs,
+  streamPollMs,
+} from "./command-pacing.js";
+import {
+  MAX_STRAY_FRAMES,
+  OUTCOME_DEVICE_ERROR,
+  OUTCOME_EXPECTED,
+  OUTCOME_STRAY,
+  OUTCOME_TOO_MANY_STRAYS,
+  OUTCOME_UNRECOGNIZED,
+  classifyResponseFrame,
+  isRecognizedResponseFrame,
+} from "./stray-frame.js";
 
 // Matches the host CLI's `--baud` default (`host/src/main.rs`).
 const BAUD_RATE = 115200;
 
 // Mirrors `Session::new`'s defaults (`host/src/session.rs`): 500 ms per retry
 // attempt, 10 s overall retry budget, 5 s per-frame timeout once synced.
+// These are the READ-ONLY query budgets; flash-bound commands use
+// `command-pacing.js`'s longer budget and mutating retry backoff. The
+// constructor overrides below still replace this fast pair (tests rely on
+// that), while the flash pair has its own overrides.
 const RETRY_ATTEMPT_MS = 500;
 const RETRY_TOTAL_MS = 10_000;
 const FRAME_TIMEOUT_MS = 5_000;
@@ -194,14 +244,6 @@ const ALL_RSP_FRAME_TYPES = new Set([
   // stray rather than hard-failing the next command.
   FRAME_RSP_DEVICE_INFO,
 ]);
-
-/**
- * Bound on stray leftover-frame tolerance, shared by every read path that
- * tolerates them (`#recvUntilExpected`, `exportHistory`) — a genuinely
- * stuck device or corrupted stream must still surface as an error rather
- * than spin silently.
- */
-const MAX_STRAY_FRAMES = 64;
 
 /**
  * Cap on `#discardPreview`'s size — "the first ~512 discarded bytes",
@@ -540,6 +582,15 @@ export class ProvisionerSession {
   #frameTimeoutMs;
   #readStallTimeoutMs;
   #reenumerationWindowMs;
+  /**
+   * Flash-bound and streaming budgets (see `command-pacing.js`). Production
+   * uses the module constants; tests shorten them to prove real retry/stream
+   * behavior without multi-second waits, mirroring the fast pair above.
+   */
+  #flashAttemptMs;
+  #flashTotalMs;
+  #streamReactionMs;
+  #streamTotalMs;
 
   // ── Diagnostic mode (hash-gated) — inactive unless a sink is installed ──
 
@@ -582,11 +633,15 @@ export class ProvisionerSession {
   #fatalLinkErrorHandler = null;
 
   /**
-   * @param {{retryAttemptMs?: number, retryTotalMs?: number, frameTimeoutMs?: number, readStallTimeoutMs?: number, reenumerationWindowMs?: number}} [opts]
+   * @param {{retryAttemptMs?: number, retryTotalMs?: number, frameTimeoutMs?: number, readStallTimeoutMs?: number, reenumerationWindowMs?: number, flashAttemptMs?: number, flashTotalMs?: number, streamReactionMs?: number, streamTotalMs?: number}} [opts]
    *   Overrides for this session's retry/timeout/link-health budgets.
-   *   Tests only — production code (`provisioner.js`) always constructs
-   *   `new ProvisionerSession()` with no arguments and gets the real
-   *   `RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS`/`FRAME_TIMEOUT_MS` defaults.
+   *   `retryAttemptMs`/`retryTotalMs` are the READ-ONLY command budgets;
+   *   `flashAttemptMs`/`flashTotalMs` replace them for flash-bound commands,
+   *   and `streamReactionMs`/`streamTotalMs` bound the one-shot history
+   *   export. Tests only — production code (`provisioner.js`) always
+   *   constructs `new ProvisionerSession()` with no arguments and gets the
+   *   real module constants (`RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS`/
+   *   `FRAME_TIMEOUT_MS` plus `command-pacing.js`'s flash/stream values).
    */
   constructor({
     retryAttemptMs = RETRY_ATTEMPT_MS,
@@ -594,12 +649,20 @@ export class ProvisionerSession {
     frameTimeoutMs = FRAME_TIMEOUT_MS,
     readStallTimeoutMs = READ_STALL_TIMEOUT_MS,
     reenumerationWindowMs = REENUMERATION_WINDOW_MS,
+    flashAttemptMs = FLASH_ATTEMPT_MS,
+    flashTotalMs = FLASH_TOTAL_MS,
+    streamReactionMs = STREAM_REACTION_MS,
+    streamTotalMs = STREAM_TOTAL_MS,
   } = {}) {
     this.#retryAttemptMs = retryAttemptMs;
     this.#retryTotalMs = retryTotalMs;
     this.#frameTimeoutMs = frameTimeoutMs;
     this.#readStallTimeoutMs = readStallTimeoutMs;
     this.#reenumerationWindowMs = reenumerationWindowMs;
+    this.#flashAttemptMs = flashAttemptMs;
+    this.#flashTotalMs = flashTotalMs;
+    this.#streamReactionMs = streamReactionMs;
+    this.#streamTotalMs = streamTotalMs;
   }
 
   /** Whether this browser exposes the Web Serial API at all. */
@@ -614,6 +677,16 @@ export class ProvisionerSession {
 
   get isConnected() {
     return this.#port !== null;
+  }
+
+  /**
+   * Whether a fatal transport error has been latched (dead read/write,
+   * read stall, suspected re-enumeration). The page's fatal handler is
+   * already closing the port when this is true; callers use it to avoid
+   * overwriting that handler's actionable message with a generic one.
+   */
+  get hasFatalLinkError() {
+    return this.#fatalError !== null;
   }
 
   /** The underlying `SerialPort`, or `null` if not connected. Exposed so callers can match it against `navigator.serial`'s `"disconnect"` event's `event.target`. */
@@ -806,6 +879,80 @@ export class ProvisionerSession {
       await this.#diagLogSignals("immediately after open()");
     }
     this.#readLoopPromise = this.#readLoop();
+  }
+
+  /**
+   * Wait for firmware's readiness marker (`ready-marker.js`'s exact
+   * `serial: host RX armed`, shipped in firmware-core PR #262) before the
+   * first command frame is sent.
+   *
+   * The sequence the page needs is: `connect()` (which resets the chip via
+   * `open()`'s unavoidable DTR/RTS assertion) → wait for the device's RX to
+   * be armed → `queryStatus()`/render. Firmware before the marker cannot
+   * provide it, so the wait falls back after `READY_MARKER_FALLBACK_MS` and
+   * the caller still sends, preserving the old behavior on older devices.
+   *
+   * Both outcomes are logged as DIAG lines by this method (a fallback is
+   * never silent). The wait is anchored at entry and bounded:
+   * `#waitForDataOrTimeout` only ever sleeps for the remaining window or
+   * until data arrives, and `withTimeout` is a final safety net that converts
+   * a pathological non-settling wait into the same fallback. A fatal link
+   * error still propagates (and has already been handed to the page's fatal
+   * handler) — this method never retries a dead link.
+   *
+   * Returns `{ seen, waitedMs }`; `seen === false` is a normal fallback, not
+   * an error.
+   */
+  async waitForHostRxArmed({ timeoutMs = READY_MARKER_FALLBACK_MS } = {}) {
+    return this.#exclusive(async () => {
+      if (!this.#port) {
+        throw new Error("session is not connected");
+      }
+      const started = Date.now();
+      try {
+        return await withTimeout(
+          this.#waitForHostRxArmedInner(started, timeoutMs),
+          timeoutMs + 250,
+          "ready-marker wait"
+        );
+      } catch (err) {
+        if (!(err instanceof TimeoutError)) {
+          throw err;
+        }
+        // Defensive only: the inner loop's own deadline normally reaches the
+        // fallback first. Never let the safety net turn a missing marker into
+        // a hard connect failure on firmware that predates it.
+        return this.#readyMarkerFallback(started, timeoutMs);
+      }
+    });
+  }
+
+  async #waitForHostRxArmedInner(started, timeoutMs) {
+    const deadline = started + timeoutMs;
+    while (true) {
+      if (this.#fatalError) {
+        throw this.#fatalError;
+      }
+      if (containsHostRxArmedMarker(this.#accBuf)) {
+        const waitedMs = Date.now() - started;
+        this.#diagEvent("READY", describeReadyMarkerOutcome({ seen: true, waitedMs }));
+        return { seen: true, waitedMs };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return this.#readyMarkerFallback(started, timeoutMs);
+      }
+      await this.#waitForDataOrTimeout(remaining);
+    }
+  }
+
+  #readyMarkerFallback(started, timeoutMs) {
+    const waitedMs = Date.now() - started;
+    this.#diagEvent(
+      "READY",
+      describeReadyMarkerOutcome({ seen: false, waitedMs, fallbackMs: timeoutMs })
+    );
+    return { seen: false, waitedMs };
   }
 
   /**
@@ -1375,11 +1522,23 @@ export class ProvisionerSession {
 
   /**
    * Export conversation history from the device, oldest-first. Sends
-   * `FRAME_EXPORT_HISTORY`, then consumes the streamed
+   * `FRAME_EXPORT_HISTORY` ONCE, then consumes the streamed
    * `FRAME_RSP_HISTORY_ENTRY` frames terminated by `FRAME_RSP_HISTORY_DONE`.
-   * Mirrors `Session::export_history` (`host/src/session.rs`), including its
-   * bounded tolerance of stray well-formed replies to an *earlier* command
-   * that can still be in flight when the stream begins.
+   * Mirrors `Session::export_history` (`host/src/session.rs`) for the frame
+   * shapes, but deliberately not for its retry: on this device a re-sent
+   * EXPORT_HISTORY re-enters the history store's flash walk and can restart an
+   * export that is already in progress, so the old `#sendRecvWithRetry` path
+   * is wrong for this command. See `command-pacing.js` for the liveness rule.
+   *
+   * Why it cannot restart the export: there is exactly one `#sendFrame` call
+   * below. Everything else is a bounded WAIT. The wait decides between "the
+   * stream is still running" and "the device never got the frame" from recv
+   * evidence: ANY byte received after the send (a device log line or a stream
+   * frame) is liveness and keeps the wait alive until the total deadline;
+   * ZERO bytes for the reaction window means the device never reacted, so the
+   * page reports that and stops without re-sending. When no frame is
+   * available yet, the loop polls in bounded slices (never waiting on a
+   * single unbounded read) so it can re-evaluate both decisions.
    *
    * Returns an array of decoded history-entry objects (see
    * `codec.js`'s `decodeRspHistoryEntry` — each carries `is_ours`, which
@@ -1396,47 +1555,120 @@ export class ProvisionerSession {
    * warns about it, and this method's own code never routes entries to it.
    */
   async exportHistory() {
-    // Retry only the initial command (a timing race is healed before the
-    // stream begins); the first frame is HISTORY_ENTRY, HISTORY_DONE, or
-    // RSP_ERROR — all handled in the loop below, mirroring the Rust version.
-    let { frameType, payload } = await this.#sendRecvWithRetry(FRAME_EXPORT_HISTORY, new Uint8Array(0));
+    return this.#exclusive(async () => {
+      this.#beginCommand(FRAME_EXPORT_HISTORY);
+      // Capture the counters BEFORE the single send: a fast fake/real device
+      // may already deliver log bytes or frames while `#sendFrame` is still
+      // awaiting `writer.write()`, and those must count as liveness.
+      const bytesAtSend = this.#bytesSinceConnect;
+      const framesAtSend = this.#framesSinceConnect;
+      const startedAt = Date.now();
+      const deadline = startedAt + this.#streamTotalMs;
 
-    const entries = [];
-    let strayFrames = 0;
+      // THE ONLY SEND. Never retry this frame: a re-send restarts the
+      // device's flash walk and can discard/duplicate an export in progress.
+      await this.#sendFrame(FRAME_EXPORT_HISTORY, new Uint8Array(0));
+      this.#diagEvent(
+        "STREAM",
+        `EXPORT_HISTORY sent once — waiting up to ${this.#streamTotalMs} ms ` +
+          `(no-reaction window ${this.#streamReactionMs} ms, no re-send on quiet)`
+      );
 
-    while (true) {
-      if (frameType === FRAME_RSP_HISTORY_ENTRY) {
-        const entry = decodeRspHistoryEntry(payload);
-        if (entry === null) {
-          throw new Error("malformed RSP_HISTORY_ENTRY payload");
+      const entries = [];
+      let strayFrames = 0;
+      const pollMs = streamPollMs({ reactionMs: this.#streamReactionMs });
+
+      while (true) {
+        const now = Date.now();
+        const verdict = decideStreamWait({
+          nowMs: now,
+          startedAtMs: startedAt,
+          deadlineMs: deadline,
+          streamBytes: this.#bytesSinceConnect - bytesAtSend,
+          streamFrames: this.#framesSinceConnect - framesAtSend,
+          reactionMs: this.#streamReactionMs,
+        });
+        if (verdict === STREAM_NO_REACTION) {
+          throw this.#withRebootContext(new Error(this.#historyNoReactionMessage()));
         }
-        entries.push(entry);
-      } else if (frameType === FRAME_RSP_HISTORY_DONE) {
-        break;
-      } else if (frameType === FRAME_RSP_ERROR) {
-        throw deviceErrorFrom(payload);
-      } else if (ALL_RSP_FRAME_TYPES.has(frameType)) {
-        // A leftover well-formed reply to an earlier command still draining
-        // over USB — tolerate a bounded number rather than mistaking it for a
-        // corrupted stream. Checked against the FULL recognized-response set
-        // (not a hand-maintained list) so a newly added frame type — like
-        // FRAME_RSP_ADVERT, added after this tolerance list was first
-        // written — is covered automatically instead of silently falling
-        // through to the hard-fail branch below.
-        strayFrames += 1;
-        if (strayFrames > MAX_STRAY_FRAMES) {
-          throw new Error(
-            `too many stray non-history frames (last: 0x${hex2(frameType)}) during history export`
+        if (verdict === STREAM_TIMED_OUT) {
+          throw this.#withRebootContext(
+            new Error(
+              this.#historyTimeoutMessage(
+                entries.length,
+                this.#bytesSinceConnect - bytesAtSend,
+                this.#framesSinceConnect - framesAtSend
+              )
+            )
           );
         }
-      } else {
-        throw new Error(`unexpected frame 0x${hex2(frameType)} during history export`);
+
+        const sliceMs = Math.max(1, Math.min(deadline - now, pollMs));
+        // `#recvFrameWithin` returns null on its own slice deadline; the loop
+        // then re-evaluates liveness rather than throwing a generic timeout.
+        const frame = await this.#recvFrameWithin(sliceMs);
+        if (!frame) {
+          continue;
+        }
+
+        const classification = classifyResponseFrame({
+          frameType: frame.frameType,
+          isExpected: (ft) => ft === FRAME_RSP_HISTORY_ENTRY || ft === FRAME_RSP_HISTORY_DONE,
+          recognizedTypes: ALL_RSP_FRAME_TYPES,
+          strayFramesSoFar: strayFrames,
+          label: "history export",
+        });
+
+        if (classification.outcome === OUTCOME_EXPECTED) {
+          if (frame.frameType === FRAME_RSP_HISTORY_ENTRY) {
+            const entry = decodeRspHistoryEntry(frame.payload);
+            if (entry === null) {
+              throw new Error("malformed RSP_HISTORY_ENTRY payload");
+            }
+            entries.push(entry);
+          } else {
+            // FRAME_RSP_HISTORY_DONE — the stream completed normally.
+            return entries;
+          }
+          continue;
+        }
+        if (classification.outcome === OUTCOME_DEVICE_ERROR) {
+          throw deviceErrorFrom(frame.payload);
+        }
+        if (classification.outcome === OUTCOME_STRAY) {
+          strayFrames = classification.strayFrames;
+          continue;
+        }
+        if (classification.outcome === OUTCOME_TOO_MANY_STRAYS) {
+          throw new Error(
+            `too many stray non-history frames (last: 0x${hex2(frame.frameType)}) during history export`
+          );
+        }
+        if (classification.outcome === OUTCOME_UNRECOGNIZED) {
+          throw new Error(`unexpected frame 0x${hex2(frame.frameType)} during history export`);
+        }
+        throw new Error(`unclassified history-export frame 0x${hex2(frame.frameType)}`);
       }
-      // Next streaming frame — no retry: the device is awake and streaming, so
-      // a timeout here is a genuine protocol error.
-      ({ frameType, payload } = await this.#recvFrame(this.#frameTimeoutMs));
-    }
-    return entries;
+    });
+  }
+
+  #historyNoReactionMessage() {
+    return (
+      `EXPORT_HISTORY produced no bytes at all in ${this.#streamReactionMs} ms — the device ` +
+      `never received or never started the export. This page sent the request once and will ` +
+      `NOT re-send it (a re-send restarts the device's flash walk). Disconnect, reconnect, ` +
+      `and try the export once more.`
+    );
+  }
+
+  #historyTimeoutMessage(entryCount, streamBytes, streamFrames) {
+    const noun = entryCount === 1 ? "entry" : "entries";
+    return (
+      `history export did not finish within ${this.#streamTotalMs} ms (${entryCount} ${noun}, ` +
+      `${streamBytes} byte(s) and ${streamFrames} frame(s) since the single request). The device ` +
+      `was alive, so this page is NOT re-sending the request (a re-send restarts its flash ` +
+      `walk); reconnect and try again if the export is still needed.`
+    );
   }
 
   // ── Low-level frame I/O ───────────────────────────────────────────────────
@@ -1473,6 +1705,98 @@ export class ProvisionerSession {
       }
       release();
     }
+  }
+
+  /**
+   * Start a fresh top-level command: perform the between-command frame
+   * hygiene, then reset every per-command counter/buffer.
+   *
+   * FRAME HYGIENE RULE: `#exclusive` guarantees no command is mid-exchange
+   * when this runs, so any COMPLETE well-formed response frame already sitting
+   * in `#accBuf` cannot belong to the frame about to be sent — it is a stray
+   * reply to an earlier command (typically a duplicate answer to a retried
+   * attempt, still draining over USB). Those frames are drained through the
+   * normal resync/decode path and counted/discarded BEFORE the clear, so a
+   * late duplicate can never be mistaken for this command's answer. Any
+   * trailing partial frame/noise is from that same earlier traffic and is
+   * discarded with the rest of the buffer (the old wholesale clear). Unknown
+   * frame types are discarded here too, because between commands they are
+   * equally old traffic; during a wait they are still fatal protocol
+   * corruption (`stray-frame.js`).
+   *
+   * The IN-WAIT tolerance is unchanged: recognized-but-unexpected frames that
+   * arrive while a command is waiting are discarded up to
+   * `MAX_STRAY_FRAMES`; an unrecognized type still fails immediately.
+   */
+  #beginCommand(frameType) {
+    const hygiene = this.#discardBufferedStrays();
+    this.#accBuf = new Uint8Array(0);
+    this.#cumulativeBytesThisCommand = 0;
+    this.#bytesArrivedThisAttempt = 0;
+    this.#discardPreview = new Uint8Array(0);
+    this.#rebootCount = 0;
+    this.#rebootScanCarry = "";
+    this.#bytesThisCommand = 0;
+    this.#framesThisCommand = 0;
+
+    if (this.#diagSink !== null && (hygiene.frames > 0 || hygiene.residualBytes > 0)) {
+      this.#diagEvent(
+        "FRAME",
+        `starting frame 0x${hex2(frameType)}: discarded ${hygiene.frames} buffered ` +
+          `frame(s) from earlier traffic (${hygiene.recognized} stray reply(s), ` +
+          `${hygiene.unrecognized} unrecognized)` +
+          `${hygiene.overflowed ? " [scan bound reached; remaining bytes cleared]" : ""} ` +
+          `and ${hygiene.residualBytes} residual byte(s)`
+      );
+    }
+  }
+
+  /**
+   * Drain every complete frame already in `#accBuf` and report what it was.
+   * Called only by `#beginCommand`; the caller clears whatever partial/noise
+   * bytes remain afterwards. Frames drained here are historical (they arrived
+   * before this command was sent) and are never returned to a caller.
+   */
+  #discardBufferedStrays() {
+    let frames = 0;
+    let recognized = 0;
+    let unrecognized = 0;
+    // Bounded like the in-wait tolerance: a device replaying well-formed
+    // frames while idle must not turn command entry into an unbounded scan.
+    // Everything left after the bound is cleared by the caller anyway.
+    while (frames <= MAX_STRAY_FRAMES) {
+      const frame = this.#tryExtractFrame();
+      if (!frame) {
+        break;
+      }
+      frames += 1;
+      if (isRecognizedResponseFrame(frame.frameType, ALL_RSP_FRAME_TYPES)) {
+        recognized += 1;
+      } else {
+        unrecognized += 1;
+      }
+    }
+    return {
+      frames,
+      recognized,
+      unrecognized,
+      overflowed: frames > MAX_STRAY_FRAMES,
+      residualBytes: this.#accBuf.length,
+    };
+  }
+
+  /**
+   * A bounded sleep for the mutating-frame retry backoff. The timer itself is
+   * the bound; `withTimeout` is a final safety net so no retry path can ever
+   * await a timer that somehow never fires. A fatal link error latched during
+   * the sleep is checked by the caller before the next send.
+   */
+  async #sleepBounded(ms) {
+    await withTimeout(
+      new Promise((resolve) => setTimeout(resolve, ms)),
+      ms + 250,
+      "retry backoff"
+    );
   }
 
   /**
@@ -1651,9 +1975,10 @@ export class ProvisionerSession {
    * QUERY_CHANNELS reads the first RSP_CONTACT that QUERY_CONTACTS never
    * waited for).
    *
-   * `isExpected`/`label` default to accepting whatever arrives (matching
-   * the old, non-tolerant behavior) for callers — `exportHistory` — that
-   * already implement their own bounded stray-frame tolerance downstream.
+   * `isExpected`/`label` default to accepting whatever arrives for callers
+   * that implement their own response handling; every in-tree caller passes
+   * both. (Streaming commands such as `exportHistory` no longer come through
+   * this retry helper at all — see that method's own doc comment.)
    *
    * FATAL-LINK GUARD: a per-attempt timeout means "no answer yet, worth
    * retrying" — the device may still be rebooting (see `connect()`'s doc
@@ -1676,26 +2001,38 @@ export class ProvisionerSession {
    * stalled" with no context on a device that had already been observed
    * resetting mid-command.
    *
-   * OPTIONAL-FRAME BUDGET OVERRIDE: `budget` lets an optional probe
-   * (`queryDeviceInfo`) shorten the per-attempt and overall deadlines without
-   * bypassing any of the machinery above — `#sendFrame`'s write bound,
-   * `#recvUntilExpected`'s read bound, and the fatal-link/re-enumeration
-   * guards all still apply. Every other caller leaves it `null` and keeps the
-   * session's own `RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS` defaults.
+   * PER-COMMAND BUDGETS: `budget` is normally `null`; the budget is then
+   * selected by `command-pacing.js` from `frameType` — fast for read-only
+   * queries, longer for flash-bound mutating commands, with the mutating
+   * backoff applied between retries. An explicit `budget` object (used by
+   * `queryDeviceInfo`'s optional short probe) overrides the selected
+   * attempt/overall deadlines without bypassing any of the machinery above —
+   * `#sendFrame`'s write bound, `#recvUntilExpected`'s read bound, and the
+   * fatal-link/re-enumeration guards all still apply. Streaming frames are
+   * rejected here outright: they must be sent once, never retried.
    */
   async #sendRecvWithRetry(frameType, payload, isExpected = () => true, label = "response", budget = null) {
-    this.#accBuf = new Uint8Array(0);
-    this.#cumulativeBytesThisCommand = 0;
-    this.#bytesArrivedThisAttempt = 0;
-    this.#discardPreview = new Uint8Array(0);
-    this.#rebootCount = 0;
-    this.#rebootScanCarry = "";
-    this.#bytesThisCommand = 0;
-    this.#framesThisCommand = 0;
+    const selectedBudget =
+      budget ??
+      budgetForCommand(frameType, {
+        fastAttemptMs: this.#retryAttemptMs,
+        fastTotalMs: this.#retryTotalMs,
+        flashAttemptMs: this.#flashAttemptMs,
+        flashTotalMs: this.#flashTotalMs,
+        streamReactionMs: this.#streamReactionMs,
+        streamTotalMs: this.#streamTotalMs,
+      });
+    const kind = selectedBudget.kind ?? commandKind(frameType);
+    if (kind === COMMAND_STREAM) {
+      throw new Error(
+        `frame 0x${hex2(frameType)} is a streaming command and must be sent once, not retried`
+      );
+    }
+    this.#beginCommand(frameType);
     // Per-call overrides for the OPTIONAL device-info probe; every other
-    // command uses this session's own instance budget (see the constructor).
-    const attemptMs = budget?.attemptMs ?? this.#retryAttemptMs;
-    const totalMs = budget?.totalMs ?? this.#retryTotalMs;
+    // command uses the per-command budget selected above.
+    const attemptMs = selectedBudget.attemptMs ?? this.#retryAttemptMs;
+    const totalMs = selectedBudget.totalMs ?? this.#retryTotalMs;
     const overallStart = Date.now();
     const overallDeadline = overallStart + totalMs;
     // Command-depth bookkeeping lets the read guard tell "a healthy idle
@@ -1727,6 +2064,28 @@ export class ProvisionerSession {
           const suspicion = this.#suspectReenumeration(overallStart);
           if (suspicion) {
             throw this.#withRebootContext(suspicion);
+          }
+          // Back off before re-sending a MUTATING frame: the device applies a
+          // frame it receives even when its reply arrives too late for the
+          // previous attempt, so immediately repeating a persisting command
+          // can queue another NVS/flash write for work already done. Read-only
+          // commands keep their old immediate retry (backoff 0). If the next
+          // backoff would reach the overall deadline, stop now rather than
+          // start an attempt with no room for its own reply.
+          const backoffMs = retryBackoffMs(kind, attempt);
+          if (Date.now() + backoffMs >= overallDeadline) {
+            throw this.#withRebootContext(err);
+          }
+          if (backoffMs > 0) {
+            this.#diagEvent(
+              "RETRY",
+              `backing off ${backoffMs} ms after failed attempt ${attempt} for frame ` +
+                `0x${hex2(frameType)} (mutating frame; avoids duplicate flash work)`
+            );
+            await this.#sleepBounded(backoffMs);
+            if (this.#fatalError) {
+              throw this.#withRebootContext(this.#fatalError);
+            }
           }
           // This attempt timed out but we still have overall budget — loop
           // and send again. `#accBuf` is deliberately NOT cleared here (see
@@ -1781,21 +2140,26 @@ export class ProvisionerSession {
         throw new Error(this.#timeoutMessage());
       }
       const frame = await this.#recvFrame(remaining);
-      if (frame.frameType === FRAME_RSP_ERROR || isExpected(frame.frameType)) {
+      const classification = classifyResponseFrame({
+        frameType: frame.frameType,
+        isExpected,
+        recognizedTypes: ALL_RSP_FRAME_TYPES,
+        strayFramesSoFar: strayFrames,
+        label,
+      });
+      if (
+        classification.outcome === OUTCOME_EXPECTED ||
+        classification.outcome === OUTCOME_DEVICE_ERROR
+      ) {
         return frame;
       }
-      if (ALL_RSP_FRAME_TYPES.has(frame.frameType)) {
-        strayFrames += 1;
-        if (strayFrames > MAX_STRAY_FRAMES) {
-          throw new Error(
-            `too many stray frames (last: 0x${hex2(frame.frameType)}) waiting for ${label}`
-          );
-        }
+      if (classification.outcome === OUTCOME_STRAY) {
         // Leftover reply to an earlier command, still draining — discard
         // and keep waiting for the real answer.
+        strayFrames = classification.strayFrames;
         continue;
       }
-      throw new Error(`unexpected frame 0x${hex2(frame.frameType)} (waiting for ${label})`);
+      throw new Error(classification.message);
     }
   }
 
@@ -1812,6 +2176,23 @@ export class ProvisionerSession {
    * that hides the real cause (see `#sendRecvWithRetry`'s FATAL-LINK GUARD).
    */
   async #recvFrame(timeoutMs) {
+    const frame = await this.#recvFrameWithin(timeoutMs);
+    if (frame) {
+      return frame;
+    }
+    throw new Error(this.#timeoutMessage());
+  }
+
+  /**
+   * The non-throwing core of `#recvFrame`: wait up to `timeoutMs` for one
+   * complete frame and return `null` if the wait elapses first. Used by the
+   * streaming history export, which polls in bounded slices so it can
+   * re-evaluate liveness/deadline between slices without turning a quiet
+   * slice into a fatal timeout. A latched `#fatalError` still throws (a dead
+   * link is never retried), and a frame already buffered is still returned
+   * before the fatal check, exactly like `#recvFrame`.
+   */
+  async #recvFrameWithin(timeoutMs) {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       const frame = this.#tryExtractFrame();
@@ -1823,7 +2204,7 @@ export class ProvisionerSession {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw new Error(this.#timeoutMessage());
+        return null;
       }
       await this.#waitForDataOrTimeout(remaining);
     }
