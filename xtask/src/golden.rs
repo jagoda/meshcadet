@@ -416,6 +416,34 @@ fn rsp_region_vector(name: &'static str, region_name: &[u8]) -> Vector {
     decode_vector(name, "rsp_region", FRAME_RSP_REGION, &buf[..plen], expect)
 }
 
+fn rsp_device_info_vector(
+    name: &'static str,
+    board: &[u8],
+    protocol_version: u8,
+    flags: u8,
+) -> Vector {
+    let payload = RspDeviceInfoPayload::new(board, protocol_version, flags)
+        .expect("golden generator: rsp_device_info payload");
+    let mut buf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+    let plen = encode_rsp_device_info(&payload, &mut buf)
+        .expect("golden generator: rsp_device_info encode");
+    let d = decode_rsp_device_info(&buf[..plen])
+        .expect("golden generator: rsp_device_info self-decode");
+    let expect = Json::Obj(vec![
+        ("board", s(d.board_slug())),
+        ("board_len", n(d.board_len as i64)),
+        ("protocol_version", n(d.protocol_version as i64)),
+        ("flags", n(d.flags as i64)),
+    ]);
+    decode_vector(
+        name,
+        "rsp_device_info",
+        FRAME_RSP_DEVICE_INFO,
+        &buf[..plen],
+        expect,
+    )
+}
+
 fn rsp_error_vector(name: &'static str, error_code: u8, msg: &[u8]) -> Vector {
     let mut buf = [0u8; 128];
     let plen = encode_rsp_error(error_code, msg, &mut buf);
@@ -1067,6 +1095,30 @@ fn build_vectors() -> Vec<Vector> {
 
     v.push(rsp_region_vector("rsp_region_configured", b"seattle"));
     v.push(rsp_region_vector("rsp_region_unconfigured", b""));
+
+    v.push(encode_vector(
+        "query_device_info",
+        "query_device_info",
+        FRAME_QUERY_DEVICE_INFO,
+        &[],
+        Json::Obj(vec![]),
+    ));
+    // The two real board slugs, with the flags firmware-core derives for a
+    // T-Deck Plus (display + physical keyboard) and a Heltec V4 TFT kit
+    // (display + buzzer). The board field is fixed-width and zero-padded, so
+    // these vectors also pin the padding, not just the slug bytes.
+    v.push(rsp_device_info_vector(
+        "rsp_device_info_tdeck_plus",
+        b"tdeck-plus",
+        DEVICE_INFO_PROTOCOL_VERSION,
+        DEVICE_INFO_FLAG_HAS_DISPLAY | DEVICE_INFO_FLAG_PHYSICAL_KEYBOARD,
+    ));
+    v.push(rsp_device_info_vector(
+        "rsp_device_info_heltec_v4",
+        b"heltec-v4",
+        DEVICE_INFO_PROTOCOL_VERSION,
+        DEVICE_INFO_FLAG_HAS_DISPLAY | DEVICE_INFO_FLAG_BUZZER,
+    ));
 
     v.push(rsp_history_entry_vector(
         "rsp_history_entry_received_dm",

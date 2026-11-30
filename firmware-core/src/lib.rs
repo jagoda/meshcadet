@@ -32,6 +32,7 @@
 //! |-------------------|----------------------------------------------------------------|
 //! | [`advert`]        | `admin_server.rs`'s `FRAME_QUERY_ADVERT` handler (NVS read/write of the last-issued timestamp, the serial write); `advert_ts_store.rs` (the NVS store itself) |
 //! | [`config_store`]  | `config_store::{is_provisioned, load_provisioned_config, save_provisioned_config, clear_provisioned_flag}` (`EspNvs` read/write) |
+//! | [`device_info`]   | `provisioning_server.rs`'s and `admin_server.rs`'s `FRAME_QUERY_DEVICE_INFO` arms (the serial write) |
 //! | [`dispatcher`]    | *(none — this module is already 100% pure)*                    |
 //! | [`pin_menu`]      | *(none — this module is already 100% pure)*                    |
 //! | [`notification`]  | `ui::BuzzerDriver` (I2S tone playback)                          |
@@ -85,6 +86,7 @@ pub mod board;
 pub mod board_diag;
 pub mod channel_set;
 pub mod config_store;
+pub mod device_info;
 pub mod dispatcher;
 pub mod gnss_power;
 pub mod gps;

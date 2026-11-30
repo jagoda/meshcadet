@@ -85,6 +85,7 @@ const cardUriStatus = document.getElementById("card-uri-status");
 
 const fields = {
   provisioned: document.getElementById("stat-provisioned"),
+  board: document.getElementById("stat-board"),
   name: document.getElementById("stat-name"),
   pubkey: document.getElementById("stat-pubkey"),
   contacts: document.getElementById("stat-contacts"),
@@ -503,6 +504,7 @@ function clearFormStatuses() {
   regionStatus.textContent = "";
   regionInput.value = "";
   regionCurrent.textContent = "—";
+  fields.board.textContent = "—";
   commitStatus.textContent = "";
   setPinStatus.textContent = "";
   lockPinStatus.textContent = "";
@@ -657,6 +659,7 @@ async function queryAndRender() {
     const { status, identity } = await session.queryStatus();
     renderStatus(status, identity);
     await renderRegion();
+    await renderBoard();
     await renderQr(identity);
     await renderCardUri();
     await refreshLists();
@@ -734,6 +737,7 @@ function renderStatus(status, identity) {
   fields.contacts.textContent = String(status.contact_count);
   fields.channels.textContent = String(status.channel_count);
   fields.region.textContent = "—"; // filled by renderRegion() from its own query
+  fields.board.textContent = "—"; // filled by renderBoard() from its own query
   fields.battery.textContent = status.battery_charging
     ? `${status.battery_percent}% (charging)`
     : `${status.battery_percent}%`;
@@ -1216,6 +1220,31 @@ async function renderRegion() {
     fields.region.textContent = "(unavailable)";
     regionCurrent.textContent = "(unavailable)";
     regionStatus.textContent = `Couldn't read the region: ${err.message || err}`;
+  }
+}
+
+/**
+ * Report the board this firmware was built for, from the optional
+ * `FRAME_QUERY_DEVICE_INFO` pair. Displayed exactly as the device reports it
+ * (the same `esp_app_desc.version` slug the web flasher checks before
+ * writing flash) — deliberately NO inference about whether that matches the
+ * image the user meant to flash: a mismatched board is the operator's
+ * decision, not something this page should talk them out of.
+ *
+ * A firmware that predates the frame answers silence once provisioned (and
+ * `RSP_ERROR` on the unprovisioned server), so a rejection here is a normal
+ * "board unknown" outcome, never a failed status read — `queryDeviceInfo()`
+ * bounds it with its own short budget, well below the session's 10 s one.
+ */
+const DEVICE_INFO_UNKNOWN = "(unknown — firmware predates device-info)";
+
+async function renderBoard() {
+  try {
+    const info = await session.queryDeviceInfo();
+    fields.board.textContent = info.board_len === 0 ? "(not reported)" : info.board;
+  } catch (err) {
+    console.info("MeshCadet provisioner: device-info unavailable", err);
+    fields.board.textContent = DEVICE_INFO_UNKNOWN;
   }
 }
 

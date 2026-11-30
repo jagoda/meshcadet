@@ -45,6 +45,7 @@
 //! | `history`    | Rotating history codec + in-memory ring buffer + wire export protocol |
 //! | `history_region` | Per-conversation flash region format: header, append/compaction ring, directory |
 //! | `room`       | `simple_room_server` client codec: ANON_REQ login, room push/post, keep-alive, + test double |
+//! | `utf8`       | UTF-8-boundary-safe byte truncation shared by every text budget |
 
 #![cfg_attr(not(test), no_std)]
 
@@ -129,6 +130,7 @@ pub mod region;
 pub mod room;
 pub mod staging;
 pub mod telemetry;
+pub mod utf8;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
@@ -140,8 +142,8 @@ pub use codec::{
     channel_hash, channel_hash_var, compute_ack_hash, decode_dm_payload, decode_grp_txt,
     decode_grp_txt_var, decode_path_return, decode_txt_msg_plaintext, encode_dm_payload,
     encode_grp_txt, encode_grp_txt_var, encode_txt_msg_plaintext, format_channel_text,
-    parse_channel_text, CodecError, GrpTxtFields, PathExtra, ReturnPath, TxtType,
-    CHANNEL_NAME_DELIM,
+    format_channel_text_capped, parse_channel_text, CodecError, GrpTxtFields, PathExtra,
+    ReturnPath, TxtType, CHANNEL_NAME_DELIM,
 };
 pub use crypto::{
     aes128_ecb_decrypt, aes128_ecb_encrypt, ceil_16, encrypt_then_mac, encrypt_then_mac_var,
@@ -192,6 +194,7 @@ pub use telemetry::{
     TELEMETRY_REQUEST_MAGIC,
     TELEM_CHANNEL_SELF,
 };
+pub use utf8::truncate_utf8;
 
 // ── Top-level tests (smoke + regression) ─────────────────────────────────────
 

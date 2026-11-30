@@ -1169,15 +1169,19 @@ fn is_duplicate_post(recent: &[HistoryEntry], post_ts: u32, text: &[u8]) -> bool
 }
 
 fn build_history_entry(conv_hash: u8, post_ts: u32, text: &[u8]) -> HistoryEntry {
-    let text_len = text.len().min(MAX_HISTORY_TEXT_LEN);
+    // Boundary-safe storage clamp: a room post can exceed the 64-byte history
+    // budget once the caller's `"<name>: "` prefix is added, and a raw byte
+    // cut would leave a partial UTF-8 sequence that reloads as U+FFFD (a blank
+    // glyph — see `protocol::emoji`).
+    let stored = protocol::truncate_utf8(text, MAX_HISTORY_TEXT_LEN);
     let mut buf = [0u8; MAX_HISTORY_TEXT_LEN];
-    buf[..text_len].copy_from_slice(&text[..text_len]);
+    buf[..stored.len()].copy_from_slice(stored);
     HistoryEntry {
         sender_hash: conv_hash,
         msg_type: HistoryMsgType::Dm,
         timestamp: post_ts,
         text: buf,
-        text_len: text_len as u8,
+        text_len: stored.len() as u8,
     }
 }
 
@@ -2831,6 +2835,28 @@ mod tests {
             outcome.entry.is_none(),
             "a post already known (under a sender-prefixed stored form) must dedup, not re-append"
         );
+    }
+
+    /// A room post long enough to exceed the 64-byte history budget must be
+    /// clamped on a UTF-8 boundary: the persisted slot is reloaded with
+    /// `from_utf8_lossy`, so a byte cut inside a multi-byte codepoint would
+    /// paint U+FFFD (not in the bundled font — a blank cell).
+    #[test]
+    fn room_history_entry_truncates_on_a_utf8_boundary() {
+        // 63 ASCII + one 3-byte `€` = 66 bytes: the 64-byte cap lands inside
+        // the `€`, which must be dropped whole rather than stored as 2 bytes.
+        let text = format!("{}€", "a".repeat(63));
+        let entry = build_history_entry(0x42, 1234, text.as_bytes());
+        let stored = &entry.text[..entry.text_len as usize];
+        assert_eq!(stored, "a".repeat(63).as_bytes());
+        assert!(core::str::from_utf8(stored).is_ok());
+
+        // 16 × 😀 = 64 bytes exactly: fits, and nothing is dropped.
+        let text = "😀".repeat(16);
+        let entry = build_history_entry(0x42, 1234, text.as_bytes());
+        let stored = &entry.text[..entry.text_len as usize];
+        assert_eq!(stored, text.as_bytes());
+        assert!(!String::from_utf8_lossy(stored).contains('\u{FFFD}'));
     }
 
     // ── Permission byte is read from the response, never assumed ───────────

@@ -44,6 +44,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{ArgAction, Parser, Subcommand};
 use host::session::Session;
+use host::status_format::format_board;
 use host::transport::SerialTransport;
 
 // ── CLI shape ─────────────────────────────────────────────────────────────────
@@ -623,6 +624,15 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
         Cmd::Status => {
             let s = session.query_status()?;
             println!("provisioned : {}", s.provisioned);
+            // Board is a separate, OPTIONAL query/response pair (not a status
+            // payload field), so it gets its own short budget and a degraded
+            // line instead of failing the whole readout: firmware that
+            // predates FRAME_QUERY_DEVICE_INFO answers silence when
+            // provisioned. See `format_board`.
+            println!(
+                "board       : {}",
+                format_board(&session.query_device_info())
+            );
             println!("pubkey      : {}", hex::encode(s.pubkey));
             println!("pub_hash    : 0x{:02X}", s.pubkey[0]);
             println!("contacts    : {}", s.contact_count);

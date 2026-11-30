@@ -4281,14 +4281,13 @@ fn insert_outstanding(
 // These functions build real wire frames for messages originated by the touch
 // UI compose screen.  They mirror the HIL test builder above but accept
 // dynamic destination hashes and text bodies rather than hardcoded constants.
-
-/// Maximum UTF-8 byte count for a UI-composed message body.
-///
-/// Capped so the AES-ECB-padded plaintext (5-byte header + ≤120-byte text =
-/// ≤125 bytes → ceil_16 = 128 bytes) keeps the DM / GRP_TXT frame well under
-/// the 255-byte LoRa MTU.  Frame worst-case:
-///   header(1) + path_len(1) + dest(1) + src(1) + MAC(2) + AES(128) = 134 B.
-const MAX_UI_MSG_BYTES: usize = 120;
+//
+// The on-air text budget ([`firmware_core::ui::tx_text::MAX_UI_MSG_BYTES`], 120
+// bytes, DM body / channel text prefix included) and its UTF-8-boundary-safe
+// truncation live in `firmware_core::ui::tx_text` — host-testable, because a
+// `#[cfg(test)]` block in this detached crate never runs. A byte clamp here
+// used to split a codepoint, and the receiver's `from_utf8(...).unwrap_or(
+// "<invalid utf8>")` then discarded the WHOLE body.
 
 /// Build a flooded DM frame for a UI-initiated send.
 ///
@@ -4297,8 +4296,12 @@ const MAX_UI_MSG_BYTES: usize = 120;
 /// * `dest_hash`   — 1-byte routing hash (`dest_pubkey[0]`); pre-resolved via
 ///   [`PolicyFilter::contact_pubkey`] so the caller never reaches here with an
 ///   unknown contact.
-/// * `text`        — UTF-8 message body; truncated to [`MAX_UI_MSG_BYTES`] bytes
-///   if longer (no mid-codepoint awareness needed at the wire level).
+/// * `text`        — UTF-8 message body; clamped to
+///   [`firmware_core::ui::tx_text::MAX_UI_MSG_BYTES`] bytes on a UTF-8
+///   character boundary (a codepoint that would straddle the limit is dropped
+///   whole — see [`firmware_core::ui::tx_text::truncate_body`]); the ACK hash
+///   is computed over the clamped slice, which is exactly what the receiver
+///   decrypts.
 /// * `scope`       — the boot-time region scope's transport key: `None` = the
 ///   plain `ROUTE_TYPE_FLOOD` frame of today, `Some(key)` = the region-scoped
 ///   `ROUTE_TYPE_TRANSPORT_FLOOD` frame (ADR-0015). Must come from
@@ -4321,8 +4324,9 @@ fn build_ui_dm(
     let timestamp = tx_epoch_base.wrapping_add((now_ms / 1000) as u32);
     let type_byte: u8 = 0;
 
-    // Clamp to wire-safe length; preserves frame ≤ 255 B.
-    let text = &text[..text.len().min(MAX_UI_MSG_BYTES)];
+    // Clamp to wire-safe length; preserves frame ≤ 255 B and never splits a
+    // codepoint (a split one would make the receiver discard the whole body).
+    let text = firmware_core::ui::tx_text::truncate_body(text);
 
     let shared = sender.ecdh_shared_secret(dest_pubkey);
     // 128-byte buffer: 5-byte plaintext header + ≤120-byte text = ≤125 bytes.
@@ -4399,8 +4403,13 @@ fn device_sender_name(identity: &Identity, _nvs_partition: EspDefaultNvsPartitio
 /// the frame by [`encode_grp_txt_var`]. Taking the key rather than a bare
 /// secret makes "unresolved channel" unrepresentable at this call site.
 /// The on-air text is `"<sender_name>: <body>"` (MeshCore channel convention,
-/// `BaseChatMesh::sendGroupMessage`), and the body is truncated so the whole
-/// prefixed text fits in [`MAX_UI_MSG_BYTES`] bytes.
+/// `BaseChatMesh::sendGroupMessage`), and the WHOLE prefixed text — prefix
+/// included — is clamped to [`firmware_core::ui::tx_text::MAX_UI_MSG_BYTES`]
+/// bytes on a UTF-8 character boundary by
+/// [`firmware_core::ui::tx_text::format_channel_wire_text`]. The body's usable
+/// length is therefore the cap minus `len(sender_name) + 2`, accounted for
+/// explicitly rather than by clamping the composed string and subtracting
+/// after the fact.
 ///
 /// `scope` behaves exactly as in [`build_ui_dm`]: `None` = plain
 /// `ROUTE_TYPE_FLOOD`; `Some(key)` = `ROUTE_TYPE_TRANSPORT_FLOOD` with the four
@@ -4416,11 +4425,16 @@ fn build_ui_grp_txt(
     out: &mut [u8; 255],
 ) -> usize {
     let timestamp = tx_epoch_base.wrapping_add((now_ms / 1000) as u32);
-    // Compose "<name>: <body>" then clamp the whole thing to the wire-safe cap.
+    // Compose "<name>: <body>" with the WHOLE string budgeted against the
+    // wire-safe cap (prefix accounted for explicitly) and truncated on a UTF-8
+    // boundary, so the receiver never sees a split codepoint.
     // Buffer: MAX_NAME_LEN(32) + delim(2) + MAX_UI_MSG_BYTES(120) = 154 ≤ 160.
     let mut text_buf = [0u8; 160];
-    let composed = protocol::format_channel_text(sender_name, text, &mut text_buf);
-    let composed = composed.min(MAX_UI_MSG_BYTES);
+    let composed = firmware_core::ui::tx_text::format_channel_wire_text(
+        sender_name,
+        text,
+        &mut text_buf,
+    );
     let payload_len = protocol::encode_grp_txt_var(channel_key.secret(), timestamp, 0, 0, &text_buf[..composed], &mut out[2..]);
     let path_len = PathLen::new(2, 0).expect("(hash_size 2, 0 hops) is always a valid path_len");
     firmware_core::region_scope::assemble_flood_frame(
@@ -4798,7 +4812,11 @@ fn on_receive(
 /// raw bytes (not a `&str`) so an invalid-UTF-8 payload is stored verbatim
 /// rather than replaced by a `"<invalid utf8>"` placeholder — matches what the
 /// wire export codec expects (arbitrary bytes, no UTF-8 validity requirement).
-/// `acked` is the
+/// The 64-byte storage clamp ([`protocol::history::MAX_HISTORY_TEXT_LEN`]) is
+/// applied with [`protocol::truncate_utf8`], so a codepoint that would
+/// straddle the limit is dropped WHOLE: the reload path decodes with
+/// `from_utf8_lossy`, and a byte cut would otherwise paint U+FFFD — a
+/// codepoint the bundled font cannot render (a blank cell). `acked` is the
 /// entry's ack/delivery status at write time: `true` for every inbound
 /// entry (received — trivially "delivered", no pending ACK to model) and
 /// `false` for an outbound entry at send time (the ACK, if any, has not
@@ -4815,9 +4833,11 @@ fn append_history(
     acked: bool,
 ) {
     use protocol::history::{HistoryEntry, MAX_HISTORY_TEXT_LEN};
-    let text_len = text.len().min(MAX_HISTORY_TEXT_LEN) as u8;
+    // Boundary-safe storage clamp: never end on a partial UTF-8 sequence.
+    let text = protocol::truncate_utf8(text, MAX_HISTORY_TEXT_LEN);
+    let text_len = text.len() as u8;
     let mut text_buf = [0u8; MAX_HISTORY_TEXT_LEN];
-    text_buf[..text_len as usize].copy_from_slice(&text[..text_len as usize]);
+    text_buf[..text.len()].copy_from_slice(text);
     let hist_entry = HistoryEntry {
         sender_hash,
         msg_type,
