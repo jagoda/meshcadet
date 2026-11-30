@@ -462,28 +462,39 @@ p.muted {
 
 /* ── Screenshots gallery ────────────────────────────────────────────── */
 
-/* Five 320x240 frames. Three 320px frames plus two 28px gaps fit the 1052px
-   wrap exactly (3+2), while a fourth column would shrink them to ~242px and
-   leave the fifth alone on its own row (4+1). The 244px minimum is therefore
-   just over a quarter of that wrap: three tracks fit, four cannot. */
+/* Both galleries take their column counts from this wrap's content box
+   (1052px at the 1100px max), so make it a query container. Container
+   queries measure the real grid width; viewport media queries would include
+   a desktop scrollbar and can be ~15px wider than the space the grid has. */
+#screenshots .wrap {
+  container-type: inline-size;
+  container-name: screenshots;
+}
+
+/* T-Deck gallery: five 320x240 frames, 28px gap, 1052px of content at the
+   1100px wrap. Five columns would need (1052 - 4x28) / 5 = 188px tracks and
+   would downscale the frames; four columns fit at 242px tracks
+   ((1052 - 3x28) / 4 = 242) but pack five frames as 4+1. A 244px minimum is
+   just over a quarter of the wrap (4x244 + 3x28 = 1060 > 1052), so the grid
+   holds three 332px tracks and packs 3+2 with every frame at native 320px. */
 .screenshot-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(244px, 100%), 1fr));
   gap: 28px;
 }
 
-/* Under 837px three 244px tracks no longer fit; relax the minimum so the row
-   keeps three frames (they shrink) instead of dropping to two, which would
-   leave a 2+2+1 orphan. */
-@media (max-width: 836px) {
+/* Below 788px of content three 244px tracks no longer fit (3x244 + 2x28 =
+   788); relax to 190px so the row stays three across (3x190 + 2x28 = 626)
+   instead of dropping to two and leaving a 2+2+1 orphan. */
+@container screenshots (max-width: 787px) {
   .screenshot-grid {
     grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
   }
 }
 
-/* Under 675px even three 190px tracks are gone; go straight to one column
-   rather than two, which would orphan the fifth frame again. */
-@media (max-width: 674px) {
+/* Below 626px of content three 190px tracks no longer fit; go straight to
+   one column rather than two, which would leave 2+2+1 again. */
+@container screenshots (max-width: 625px) {
   .screenshot-grid {
     grid-template-columns: 1fr;
   }
@@ -541,18 +552,40 @@ p.muted {
   margin: 0 0 24px;
 }
 
-/* Heltec gallery: seven portrait 240x320 frames plus one 320x240 landscape
-   frame. Tracks stay 310-320px wide so the landscape frame always has room
-   for its native 320px width, while the portrait frames keep their 240px cap
-   and centre inside the wider track. (A 240px track grid would pack four
-   portrait columns into the 1052px wrap, but it would squeeze the landscape
-   frame to 240px; giving that one card a two-column span instead leaves
-   holes in the four-column rows.) At 1052px this yields 3+3+2; at 768px two
-   columns give four even rows; on phones it is a single column. */
+/* Heltec gallery: seven 240x320 portraits plus one 320x240 landscape frame
+   (the eight figures in index.html; assets/ has exactly seven portrait PNGs
+   and this one landscape PNG). At the 1052px wrap, four 242px tracks fit
+   ((1052 - 3x28) / 4 = 242), and 242 > 240, so four columns render every
+   portrait at native width. The landscape frame needs 320px, so its span
+   follows the column count:
+     - 4 columns (>=1052px content): the landscape takes its own full-width
+       centred row (the own-row option; it necessarily holds that one
+       figure). The nine cells (7 portraits + a two-cell landscape) do not
+       fill 3x4, so the first row holds 3 portraits and the last row the
+       other 4: no portrait row is left on its own, and the one empty cell
+       stays out of the final row.
+     - 3 columns (782-1051px content): the landscape spans two tracks and
+       the nine cells tile exactly: 3 portraits / landscape + 1 / 3.
+     - 2 or 1 columns (<782px content): the landscape keeps a single track;
+       the eight figures pair 2+2+2+2 at 768px (a 346px track still holds the
+       320px landscape at native size) or stack on phones. */
 .screenshot-grid-portrait {
-  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 320px));
+  grid-template-columns: repeat(auto-fit, minmax(min(242px, 100%), 1fr));
   justify-content: center;
   align-items: start;
+}
+
+@container screenshots (min-width: 782px) {
+  .screenshot-grid-portrait .screenshot-card-landscape {
+    grid-column: span 2;
+  }
+}
+
+/* Order matters: at >=1052px both queries match, and the full row wins. */
+@container screenshots (min-width: 1052px) {
+  .screenshot-grid-portrait .screenshot-card-landscape {
+    grid-column: 1 / -1;
+  }
 }
 
 /* Each image is capped at its native width (no upscaling past 240px) but
