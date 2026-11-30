@@ -8,6 +8,26 @@ Versioning is managed by [release-please](https://github.com/googleapis/release-
 The entry below documents everything landed before release-please's first
 `chore(release): vX.Y.Z` PR.
 
+## [0.12.0](https://github.com/jagoda/meshcadet/compare/v0.11.0...v0.12.0) (2026-11-30)
+
+
+### Added
+
+* **protocol:** read notification defaults back with QUERY/RSP_NOTIF_DEFAULTS ([1b461e0](https://github.com/jagoda/meshcadet/commit/1b461e0d3a35dbcc88bf57fdf35f37cfe2a87abc))
+* **provisioning:** let the provisioner read the device's notification defaults ([9b7cc16](https://github.com/jagoda/meshcadet/commit/9b7cc1676aaee9942b33cecdb77ce2f6589fb692))
+
+
+### Fixed
+
+* **ci:** treat an unreachable Ubuntu archive as environmental, not a pin failure ([a393297](https://github.com/jagoda/meshcadet/commit/a3932973e9050a3bf8889a7de8520513147bf027))
+* **ci:** treat unreachable Ubuntu archive as an environmental skip ([f4b015a](https://github.com/jagoda/meshcadet/commit/f4b015a79dbfefb3cf2681fceead38c83ba83af6))
+* **firmware:** report history-export failures and skip redundant SET_* writes ([b7b7d9d](https://github.com/jagoda/meshcadet/commit/b7b7d9d3a49abbf8fb4ec236a0ebfe7a566118d1))
+* **firmware:** surface history-export failures and skip redundant SET_* writes ([e8ae26a](https://github.com/jagoda/meshcadet/commit/e8ae26abfbc7ae933d10ba5ef8d10d05b4937128))
+* **site:** pace provisioner commands for a busy device instead of flooding it ([c45af69](https://github.com/jagoda/meshcadet/commit/c45af6990259cd5994156cf03fa1ddc6d44232cb))
+* **site:** pace provisioner reads to the device's measured service rate ([819977b](https://github.com/jagoda/meshcadet/commit/819977b54eee2ea1314a18a11b37bc8b470943cb))
+* **site:** pace reads to a busy device and settle between commands ([c1feb60](https://github.com/jagoda/meshcadet/commit/c1feb608fd5c5dd8bd353f9bd1284063b4f1d4c8))
+* **site:** pace web provisioner commands for a busy device ([f161a4b](https://github.com/jagoda/meshcadet/commit/f161a4b4bfd7c77afb5ce74a2c8b12a4c8f4f992))
+
 ## [0.11.0](https://github.com/jagoda/meshcadet/compare/v0.10.0...v0.11.0) (2026-11-30)
 
 
