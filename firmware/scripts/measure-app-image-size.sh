@@ -52,8 +52,10 @@ if [[ ! -f "$ELF" ]]; then
 fi
 
 # Same discovery as build.sh: esp-idf-sys/embuild's own bootstrapped ESP-IDF
-# python env is where esptool lives — no separate install needed.
-IDF_PYTHON="$(find .embuild "$HOME/.espressif" -maxdepth 4 -type d -name 'idf*_env' -print -quit 2>/dev/null)/bin/python"
+# python env is where esptool lives — no separate install needed. `-L` because
+# `firmware/.embuild` may be a symlink (worktree isolation, shared cache,
+# container mount) and find's default -P will not descend into one.
+IDF_PYTHON="$(find -L .embuild "$HOME/.espressif" -maxdepth 4 -type d -name 'idf*_env' -print -quit 2>/dev/null)/bin/python"
 if [[ ! -x "$IDF_PYTHON" ]]; then
   echo "measure-app-image-size.sh: could not locate the ESP-IDF python env (esptool) under firmware/.embuild or ~/.espressif" >&2
   echo "  — did the cargo build above actually invoke esp-idf-sys's ESP-IDF bootstrap?" >&2

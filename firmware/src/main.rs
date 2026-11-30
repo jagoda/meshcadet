@@ -1741,10 +1741,13 @@ fn run() -> anyhow::Result<()> {
         policy.contact_count(),
     );
 
-    // The operator's only view of the set: enumerate every on-air channel
+    // The operator's only view of the set: enumerate every provisioned channel
     // (hash + name + default marker), then warn once for any 1-byte hash
     // collision — two rows sharing one conversation is now a live condition
-    // (X-4), not an invisible one.
+    // (X-4), not an invisible one. All of them are on air (RX fans out over the
+    // set, TX resolves through it), which is why the count below says
+    // "provisioned": "N on air" read as "only N=1 can be live", the ADR-0019
+    // misconception again.
     #[cfg(not(feature = "hil"))]
     {
         let count = (provisioned_config.channel_count as usize).min(channel_set.len() as usize);
@@ -1754,11 +1757,11 @@ fn run() -> anyhow::Result<()> {
         };
         if channel_set.is_empty() {
             log::info!(
-                "channels: none on air — GRP_TXT disabled, policy contacts={}",
+                "channels: none provisioned — GRP_TXT disabled, policy contacts={}",
                 policy.contact_count(),
             );
         } else {
-            let mut line = format!("channels: {} on air (", channel_set.len());
+            let mut line = format!("channels: {} provisioned (", channel_set.len());
             for (i, (key, ch)) in channel_set
                 .iter()
                 .zip(provisioned_config.channels[..count].iter())
