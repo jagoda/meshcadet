@@ -1265,7 +1265,7 @@ mod tests {
     /// verify that a node with the channel secret can decrypt it.
     ///
     /// Acceptance criterion: "Group-message send enqueues a real GRP_TXT frame
-    /// on the provisioned channel."
+    /// on the selected channel."
     #[test]
     fn ui_send_grp_txt_roundtrip() {
         let channel_secret = [0x6du8; 32]; // 'm' — same as HIL_TEST_CHANNEL_SECRET

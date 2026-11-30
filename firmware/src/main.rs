@@ -111,7 +111,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use protocol::{
     PayloadType, PathLen,
     encode_dm_payload, decode_dm_payload, encode_txt_msg_plaintext,
-    compute_ack_hash, decode_grp_txt_var, channel_hash_var,
+    compute_ack_hash, channel_hash_var,
     decode_path_return, PathExtra,
     Identity,
     PolicyFilter,
@@ -160,6 +160,7 @@ mod identity_store;
 // Config store + provisioning server — production builds only.
 #[cfg(not(feature = "hil"))]
 mod config_store;
+mod channel_set;
 #[cfg(not(feature = "hil"))]
 mod provisioning_server;
 // Rotating history store (NVS-backed, per-slot write design) — production only.
@@ -317,6 +318,7 @@ use dispatcher::{
     AirtimeBudget, DuplicateFilter, OutstandingKind, OutstandingSend,
     OutstandingSends, TxQueue, lora_airtime_ms, tx_guard_allows,
 };
+use channel_set::{ChannelKey, ChannelSet};
 use gps::GpsDriver;
 use radio::Radio;
 use signal_tracker::{SignalConfig, SignalLevel, SignalTracker};
@@ -338,9 +340,9 @@ macro_rules! rx_diag {
 // SECURITY.md) and fall back to it whenever no channel was provisioned —
 // so a contacts-only device still computed a real, on-air channel hash
 // under a secret any outsider could compute from the public source, and
-// both transmitted and accepted GRP_TXT on it. The fallback is gone;
-// `ProvisionedConfig::resolve_channel_secret` returns `None` instead, and
-// every TX/RX call site treats `None` as "no channel — GRP_TXT
+// both transmitted and accepted GRP_TXT on it. The fallback is gone; the
+// boot-time `ChannelSet` is empty when no channel is provisioned, and every
+// TX/RX call site treats an empty set as "no channel — GRP_TXT
 // unreachable", not "substitute a placeholder secret". There is
 // deliberately no replacement constant here: removing it (rather than
 // randomizing it) is what closes the defect class instead of just hiding it.
@@ -1588,8 +1590,10 @@ fn run() -> anyhow::Result<()> {
                                     // key_len-aware channel hash (matches the
                                     // on-air hash and admin_server RSP_CHANNEL):
                                     // a 128-bit channel hashes only secret[0..16].
-                                    let kl = (ch.key_len as usize).min(ch.secret.len());
-                                    let ch_hash = channel_hash_var(&ch.secret[..kl]);
+                                    // ADR-0019 X-3: use the shared resolved clamp,
+                                    // not a raw cast that diverges from the radio.
+                                    let ch_hash =
+                                        channel_hash_var(&ch.secret[..ch.key_len_resolved()]);
                                     let name = if ch.name_len > 0 {
                                         // Clamped for the same reason as the
                                         // contact display name above.
@@ -1704,50 +1708,105 @@ fn run() -> anyhow::Result<()> {
     #[cfg(feature = "hil")]
     let peer_pubkey: [u8; 32] = hil_config::HIL_PEER_PUBKEY;
 
+    // ADR-0019 §D1: project EVERY provisioned channel into one boot-time
+    // table, with each on-air hash cached once. RX fans out over it and TX
+    // resolves the UI's selected hash through it; neither path consults
+    // `primary` any more. A zero-channel config yields an empty set, so GRP_TXT
+    // TX/RX stays unreachable exactly as before (the published-test-secret
+    // regression this boot path used to have).
     #[cfg(feature = "hil")]
-    let channel_secret_buf: [u8; 32] = hil_config::HIL_CHANNEL_SECRET;
-    #[cfg(feature = "hil")]
-    let channel_key_len: usize = hil_config::HIL_CHANNEL_KEY_LEN;
-    #[cfg(feature = "hil")]
-    let channel_secret_owned: Option<([u8; 32], usize)> =
-        Some((channel_secret_buf, channel_key_len));
+    let channel_set = ChannelSet::from_single(
+        hil_config::HIL_CHANNEL_SECRET,
+        hil_config::HIL_CHANNEL_KEY_LEN,
+    );
 
-    // Production: the on-air channel is the PROVISIONED primary channel,
-    // resolved key_len-aware (16-byte 128-bit or 32-byte 256-bit secret).
-    //
-    // DEFECT FIX:
-    // this path previously fell through to the compiled-in HIL_TEST_CHANNEL_SECRET
-    // ([0x6d;32]) whenever no channel was provisioned, so a contacts-only
-    // device still computed a real, on-air channel hash under that
-    // published, guessable secret and both transmitted AND accepted GRP_TXT
-    // on it (`meshcadet-grptxt-rx-open-on-published-test-channel-secret`) —
-    // any outsider could compute the same hash and inject attributed channel
-    // text into a device that never provisioned a channel at all (ADR-0001
-    // §2: "no public channels — none supported at all").
-    //
-    // FIX: `resolve_channel_secret` returns `None` when `channel_count == 0`;
-    // `channel_secret` below is `Option<&[u8]>` and every TX/RX call site
-    // (`on_receive`'s `GrpTxt` arm, `handle_grp_txt`, the `SendGroupMsg` UI
-    // command) is gated on `Some` — `None` makes GRP_TXT TX/RX unreachable,
-    // it does not fall back to a placeholder secret. Snapshot it here at
-    // boot (consistent with the UI channel list, which is also a boot
-    // snapshot; a channel change requires a reboot to take effect on air).
+    #[cfg(not(feature = "hil"))]
+    let channel_set = ChannelSet::from_config(&provisioned_config);
+
+    // Stage A leaves TX on the legacy singular gate; Stage B replaces this
+    // with resolution through the same `ChannelSet`.
+    #[cfg(feature = "hil")]
+    let channel_secret_owned: Option<([u8; 32], usize)> = Some((
+        hil_config::HIL_CHANNEL_SECRET,
+        hil_config::HIL_CHANNEL_KEY_LEN,
+    ));
     #[cfg(not(feature = "hil"))]
     let channel_secret_owned: Option<([u8; 32], usize)> =
         provisioned_config.resolve_channel_secret();
-
     let channel_secret: Option<&[u8]> =
         channel_secret_owned.as_ref().map(|(buf, len)| &buf[..*len]);
 
     // Production diagnosability: make the zero-channel case explicit rather
-    // than silent (the `channel hash=0x..`/`channel: none provisioned` log
-    // line below already distinguishes the two cases).
+    // than silent.
     #[cfg(not(feature = "hil"))]
-    if channel_secret.is_none() {
+    if channel_set.is_empty() {
         log::warn!(
             "no channel provisioned — channel (GRP_TXT) messaging is disabled; \
              provision a channel via the admin CLI to enable it"
         );
+    }
+
+    #[cfg(feature = "hil")]
+    log::info!(
+        "channels: {} on air (HIL), policy contacts={}",
+        channel_set.len(),
+        policy.contact_count(),
+    );
+
+    // The operator's only view of the set: enumerate every on-air channel
+    // (hash + name + default marker), then warn once for any 1-byte hash
+    // collision — two rows sharing one conversation is now a live condition
+    // (X-4), not an invisible one.
+    #[cfg(not(feature = "hil"))]
+    {
+        let count = (provisioned_config.channel_count as usize).min(channel_set.len() as usize);
+        let name_of = |ch: &config_store::Channel| {
+            let len = (ch.name_len as usize).min(ch.name.len());
+            String::from_utf8_lossy(&ch.name[..len]).into_owned()
+        };
+        if channel_set.is_empty() {
+            log::info!(
+                "channels: none on air — GRP_TXT disabled, policy contacts={}",
+                policy.contact_count(),
+            );
+        } else {
+            let mut line = format!("channels: {} on air (", channel_set.len());
+            for (i, (key, ch)) in channel_set
+                .iter()
+                .zip(provisioned_config.channels[..count].iter())
+                .enumerate()
+            {
+                if i > 0 {
+                    line.push_str(", ");
+                }
+                if ch.name_len > 0 {
+                    line.push_str(&format!("0x{:02x} \"{}\"", key.hash, name_of(ch)));
+                } else {
+                    line.push_str(&format!("0x{:02x}", key.hash));
+                }
+                if ch.primary {
+                    line.push_str(" [default]");
+                }
+            }
+            line.push_str(&format!("), policy contacts={}", policy.contact_count()));
+            log::info!("{line}");
+
+            let keys: Vec<&ChannelKey> = channel_set.iter().collect();
+            for i in 0..keys.len() {
+                for j in (i + 1)..keys.len() {
+                    if keys[i].hash == keys[j].hash {
+                        log::warn!(
+                            "channels: hash collision 0x{:02x} between \"{}\" (index {}) and \"{}\" (index {}) — both share one conversation; TX resolves to the lower index",
+                            keys[i].hash,
+                            name_of(&provisioned_config.channels[i]),
+                            i,
+                            name_of(&provisioned_config.channels[j]),
+                            j,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // 3.1. HIL: register the compiled-in peer as the single allowlisted contact.
@@ -1771,18 +1830,6 @@ fn run() -> anyhow::Result<()> {
 
     #[cfg(feature = "hil")]
     log::info!("peer pub_hash=0x{:02x}", peer_pubkey[0]);
-    match channel_secret {
-        Some(secret) => log::info!(
-            "channel hash=0x{:02x}, policy contacts={}",
-            channel_hash_var(secret),
-            policy.contact_count(),
-        ),
-        None => log::info!(
-            "channel: none provisioned, policy contacts={}",
-            policy.contact_count(),
-        ),
-    }
-
     // Per-boot random base for outbound message timestamps (anti-replay).
     // MUTABLE: the dispatcher loop below rebases this to the real GPS-synced
     // wall clock the moment (and every tick after) `gps` first syncs — see
@@ -3377,7 +3424,7 @@ fn run() -> anyhow::Result<()> {
                             &frame_buf[..n],
                             &identity,
                             &policy,
-                            channel_secret,
+                            &channel_set,
                             &mut outstanding,
                             &mut txq,
                             gps_snapshot,
@@ -4546,7 +4593,7 @@ fn on_receive(
     frame: &[u8],
     our_id: &Identity,
     policy: &PolicyFilter,
-    channel_secret: Option<&[u8]>,
+    channel_set: &ChannelSet,
     outstanding: &mut OutstandingSends,
     txq: &mut TxQueue,
     gps_snapshot: Option<(i32, i32, u32)>,
@@ -4687,7 +4734,7 @@ fn on_receive(
                 adopted_server_clock,
             )
         }
-        x if x == PayloadType::GrpTxt as u8 => handle_grp_txt(payload, channel_secret, ui_events),
+        x if x == PayloadType::GrpTxt as u8 => handle_grp_txt(payload, channel_set, ui_events),
         other => {
             rx_diag!(
                 "RX: unhandled payload type 0x{:02x} (header 0x{:02x})",
@@ -5983,32 +6030,34 @@ fn handle_path_return(
     }
 }
 
-/// Decode + log an inbound GRP_TXT under the provisioned channel secret.
+/// Decode + log an inbound GRP_TXT through the boot-time [`ChannelSet`].
 ///
-/// `channel_secret` is `None` whenever no channel is provisioned
-/// (`ProvisionedConfig::resolve_channel_secret` returned `None` at boot) —
-/// this is the RX-side half of the fix for
-/// `meshcadet-grptxt-rx-open-on-published-test-channel-secret`: a
-/// contacts-only device must accept NO GRP_TXT at all, so this returns
-/// before touching the payload rather than falling back to a placeholder
-/// secret (as `firmware/src/main.rs`'s boot sequence used to).
-fn handle_grp_txt(payload: &[u8], channel_secret: Option<&[u8]>, ui_events: &mut Vec<ui::UiEvent>) {
-    let Some(channel_secret) = channel_secret else {
+/// This is the RX half of ADR-0019 §D1: every provisioned channel is a
+/// decryption candidate. An empty set is the zero-channel device state and
+/// makes GRP_TXT unreachable (the RX-side half of
+/// `meshcadet-grptxt-rx-open-on-published-test-channel-secret`). A payload
+/// whose hash matches no cached entry is dropped after only byte comparisons,
+/// with no crypto; a matching hash with the wrong key fails the MAC and moves
+/// on to the next candidate. All side-effects (log line, history append,
+/// `IncomingGroupMsg`) remain in this handler.
+fn handle_grp_txt(payload: &[u8], channel_set: &ChannelSet, ui_events: &mut Vec<ui::UiEvent>) {
+    if channel_set.is_empty() {
         rx_diag!("RX GRP_TXT: no channel provisioned — dropped");
         return;
-    };
-    if payload.is_empty() {
+    }
+    let Some(&ch) = payload.first() else {
         rx_diag!("RX GRP_TXT: empty payload");
         return;
-    }
-    let ch = payload[0];
-    if ch != channel_hash_var(channel_secret) {
-        rx_diag!("RX GRP_TXT: channel hash 0x{:02x} not ours (expected 0x{:02x})", ch, channel_hash_var(channel_secret));
+    };
+    // X-5: the hash is cached in the set; the mismatch path no longer
+    // recomputes SHA-256 just to print an "expected" byte.
+    if channel_set.secret_for_hash(ch).is_none() {
+        rx_diag!("RX GRP_TXT: channel hash 0x{:02x} not ours", ch);
         return;
     }
     let mut pt_buf = [0u8; 256];
-    match decode_grp_txt_var(channel_secret, payload, &mut pt_buf) {
-        Ok(fields) => {
+    match channel_set.try_decrypt(payload, &mut pt_buf) {
+        Some((ch, fields)) => {
             let end = (fields.text_offset + fields.text_len).min(pt_buf.len());
             let text = c_str(&pt_buf[fields.text_offset..end]);
             let text_str = core::str::from_utf8(text).unwrap_or("<invalid utf8>");
@@ -6047,7 +6096,10 @@ fn handle_grp_txt(payload: &[u8], channel_secret: Option<&[u8]>, ui_events: &mut
             #[cfg(not(feature = "hil"))]
             append_history(ch, protocol::history::HistoryMsgType::GrpTxt, fields.timestamp, text, false, true);
         }
-        Err(e) => log::warn!("RX GRP_TXT: decode error: {:?}", e),
+        None => log::warn!(
+            "RX GRP_TXT (channel 0x{:02x}): decode failed — MAC mismatch for the matching key or malformed payload",
+            ch,
+        ),
     }
 }
 
