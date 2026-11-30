@@ -408,6 +408,12 @@ jobs:
     # apt-get install RUN — no ESP-IDF/espup/ldproxy layer — so it stays in
     # the minutes range instead of competing with the full image build below,
     # and it is cheap enough to keep on the weekly schedule.
+    #
+    # An Ubuntu archive outage is an environmental prerequisite failure, not
+    # evidence of a bad pin. Probe the archive first and skip the build with a
+    # warning when it is unreachable; when it *is* reachable, a bad pin still
+    # fails the docker build below (the Dockerfile's Acquire::Retries only
+    # absorbs transient per-request failures).
     steps:
       - uses: actions/checkout@v7
 
@@ -417,7 +423,20 @@ jobs:
           scripts/check-release-container-pins.sh --emit-apt-layer > "${RUNNER_TEMP}/release-container-apt.Dockerfile"
           cat "${RUNNER_TEMP}/release-container-apt.Dockerfile"
 
+      - name: Probe the Ubuntu archive (skip the build on an outage)
+        id: archive
+        run: |
+          set -euo pipefail
+          status=0
+          scripts/check-release-container-pins.sh --probe-archive || status=$?
+          case "${status}" in
+            0) echo "reachable=true" >> "${GITHUB_OUTPUT}" ;;
+            2) echo "reachable=false" >> "${GITHUB_OUTPUT}" ;;
+            *) exit "${status}" ;;
+          esac
+
       - name: docker build (FROM + ARG defaults + apt-get install only)
+        if: steps.archive.outputs.reachable == 'true'
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/empty-context"

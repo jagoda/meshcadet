@@ -117,8 +117,20 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # not this container) — fontconfig here is purely font *discovery*, not
 # rendering, so it doesn't reach the byte-reproducibility surface the
 # header comment is about.
+# Apt fetch retries: the Ubuntu archive is an external prerequisite, so a
+# transient mirror/egress hiccup must not fail an otherwise-correct image.
+# Retry each failed fetch/install up to 3 times with a 30 s network timeout.
+# This changes retry behaviour only: the base image, package set, and exact
+# freetype/dejavu pins below are unchanged.
 # hadolint ignore=DL3008
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=3 \
+      -o Acquire::http::Timeout=30 \
+      -o Acquire::https::Timeout=30 \
+      update && \
+    apt-get -o Acquire::Retries=3 \
+      -o Acquire::http::Timeout=30 \
+      -o Acquire::https::Timeout=30 \
+      install -y --no-install-recommends \
       build-essential pkg-config curl unzip ca-certificates git \
       wget flex bison gperf python3 python3-pip python3-venv \
       cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0 \
