@@ -95,64 +95,7 @@
             <button id="disconnect-button" class="btn btn-ghost" type="button" hidden>Disconnect</button>
             <button id="refresh-button" class="btn btn-ghost" type="button" hidden>Refresh status</button>
           </div>
-          <label class="checkbox-label diag-toggle">
-            <input id="diag-enabled-checkbox" type="checkbox" />
-            Enable diagnostic log (off by default — logs every received byte; changes no protocol behaviour)
-          </label>
           <p id="connect-status" class="muted version-status" role="status"></p>
-        </div>
-
-        <!-- Diagnostic mode is off unless the 'Enable diagnostic log'
-             checkbox in section 1 is ticked (provisioner.js decides; this
-             panel stays hidden until then). It changes no protocol
-             behaviour: the log observes, and the two buttons below are manual
-             one-shot experiments. See provisioner/session.js's connect()
-             history and provisioner/link-health.js for the safety bounds. -->
-        <div class="flash-panel" id="diag-panel" hidden>
-          <h2>Diagnostic log</h2>
-          <p class="muted">
-            Enabled by the checkbox in section 1. Every received chunk is
-            logged with a millisecond timestamp as escaped text and hex,
-            alongside every frame sent, every retry, and the modem-control
-            lines reported by <code>getSignals()</code>. This is evidence, not
-            a fix: the default connect path is unchanged.
-          </p>
-          <div class="warn-box">
-            <p>
-              <strong>Privacy:</strong> the log records every byte the device
-              sends — including provisioning data, and private message text if
-              you export history while diagnostics are on. Do not enable this
-              mode when exporting history, and treat the copied log as private.
-            </p>
-          </div>
-          <div class="cta-row">
-            <button id="diag-reset-button" class="btn btn-ghost" type="button" disabled>Reset into app</button>
-            <button id="diag-release-lines-button" class="btn btn-ghost" type="button" disabled>Release lines only</button>
-          </div>
-          <p class="muted footnote">
-            One click each, no automatic retries. <strong>Reset into app</strong>
-            holds the chip in reset with BOOT/IO0 high, releases it, waits 2 s,
-            then sends one QUERY_STATUS through the normal retry path.
-            <strong>Release lines only</strong> just sets DTR and RTS low; click
-            <em>Refresh status</em> afterwards to retry.
-          </p>
-          <p class="muted footnote">
-            If a link failure is detected, automatic retries stop. Normal mode
-            closes the port immediately; <strong>diagnostic mode deliberately
-            leaves it open</strong> so the actions above can run — click
-            <em>Disconnect</em> (or close this tab) when you are done. Nothing
-            reconnects or retries on its own.
-          </p>
-          <pre id="diag-log" class="diag-log" aria-label="Diagnostic log"></pre>
-
-          <h3>If the device wedges the USB port</h3>
-          <ol class="muted footnote diag-recovery">
-            <li>Close this tab. The page closes the port on unload and on every error path, but a wedged USB stack can outlive it.</li>
-            <li>Disconnect the USB cable at the device. Prefer a powered USB hub, so a wedged device can be unplugged without touching the host's own controller.</li>
-            <li>Wait a few seconds, reconnect, then reload this page and tick <em>Enable diagnostic log</em> again.</li>
-            <li>If the device's port never comes back, a host reboot is the last resort — not the first step.</li>
-            <li>Do not click Connect repeatedly while the device is cycling: repeated open/close is what can amplify the wedge.</li>
-          </ol>
         </div>
 
         <div class="flash-panel" id="status-panel" hidden>

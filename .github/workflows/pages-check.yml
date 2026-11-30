@@ -127,10 +127,28 @@ jobs:
         run: node site/provisioner/session.smoke.test.mjs
 
       - name: diag-log.js formatting (timestamps, escaped text, hex, signals)
-        # Pure formatter for the opt-in diagnostic log — a user copies it
-        # back verbatim, so its exact shape is pinned here. See the test
-        # file's own header.
+        # Pure formatter for the developer-only diagnostic log (enabled by
+        # the exact #diagnostic_log URL fragment) — a user copies it back
+        # verbatim, so its exact shape is pinned here. See the test file's own
+        # header.
         run: node --test site/provisioner/diag-log.test.mjs
+
+      - name: "diag-flag.js exact #diagnostic_log hash gate"
+        # The provisioner page's diagnostic mode is a developer switch, not a
+        # product feature: the pure isDiagnosticLogEnabled(hash) decision must
+        # accept ONLY the exact fragment. Pins the exact/absent/empty/
+        # near-miss table and statically limits diag-flag.js's URL surface to
+        # a read of .hash. See the test file's own header.
+        run: node --test site/provisioner/diag-flag.test.mjs
+
+      - name: diag-panel.js creates no diagnostic DOM unless the hash gate is on
+        # With the flag off, mountDiagnosticPanel must return before creating
+        # any element/text node; with the exact fragment it must build and
+        # mount the panel. Drives the builder with a recording stub (this repo
+        # has no browser DOM harness) and statically asserts provisioner.html
+        # carries no diag elements or copy. See the test file's own header for
+        # the documented manual browser check.
+        run: node --test site/provisioner/diag-panel.test.mjs
 
       - name: link-health.js decisions (re-enumeration / silence wording)
         # Pure decision functions for the bounded-hang and re-enumeration

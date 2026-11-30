@@ -214,10 +214,18 @@ all three in sync.
   by `provisioner/session.smoke.test.mjs` (a mocked-Web-Serial orchestration
   test — no Rust counterpart to golden-vector against, unlike `codec.js`),
   run by `pages-check.yml`'s `check` job.
-- `provisioner/diag-log.js` — pure formatter for the page's opt-in
-  diagnostic log (the "Enable diagnostic log" checkbox): ISO-8601-ms
-  timestamps, escaped text + hex for every received chunk, and fixed
-  TX/RETRY/SIGNALS/ERROR line shapes. DOM-free and host-tested
+- `provisioner/diag-flag.js` — the developer-only diagnostic-log switch:
+  the pure `isDiagnosticLogEnabled(hash)` decision (exact `#diagnostic_log`
+  only) plus a one-shot `location.hash` read. No query parameter, no product
+  control. Host-tested (`provisioner/diag-flag.test.mjs`).
+- `provisioner/diag-panel.js` — builds the diagnostic panel in JavaScript and
+  mounts it only when that flag is on. With the flag off the document gets no
+  panel, log, controls, or placeholder text. Host-tested against a recording
+  stub (`provisioner/diag-panel.test.mjs`; this repo has no browser DOM
+  harness by design).
+- `provisioner/diag-log.js` — pure formatter for the diagnostic log:
+  ISO-8601-ms timestamps, escaped text + hex for every received chunk, and
+  fixed TX/RETRY/SIGNALS/ERROR line shapes. DOM-free and host-tested
   (`provisioner/diag-log.test.mjs`). `session.js`'s hooks are no-ops unless
   the page installs a sink, so the default connect path is unchanged.
 - `provisioner/link-health.js` — pure decisions behind the bounded-link
@@ -231,18 +239,22 @@ all three in sync.
   retrying instead of churning the port, failed connects reap what they
   claimed, and `disconnect()` is idempotent.
 
-  Diagnostic mode for connect-wedge evidence: serve `site/` over
-  `python3 -m http.server 8000`, open
-  `http://localhost:8000/provisioner.html`, and tick <em>Enable diagnostic
-  log</em> before clicking Connect (Web Serial needs a secure context;
-  `http://localhost` qualifies, `file://` does not). Off by default; logs
-  every received chunk as text + hex and every frame sent, and offers manual
-  "Reset into app" / "Release lines only" actions. The switch is a checkbox,
-  not a query parameter, because this secret-bearing page deliberately does
-  no URL handling at all (see `admin-pin-hygiene.test.mjs`). On a detected
-  link failure, diagnostic mode stops retrying but leaves the port open so
-  the two actions can run (click Disconnect when done); normal mode closes
-  the port immediately.
+  Diagnostic mode for connect-wedge evidence (a developer switch, not a
+  product feature): serve `site/` over `python3 -m http.server 8000`, open
+  `http://localhost:8000/provisioner.html#diagnostic_log`, and click Connect
+  (Web Serial needs a secure context; `http://localhost` qualifies, `file://`
+  does not). The exact fragment `#diagnostic_log` is the only trigger; it is
+  read once at page load, so editing the hash while the page is open does
+  nothing until reload (deliberate: no half-applied panel/handler state).
+  There is no `?diag=1` query parameter and no in-page enable control, and
+  with the flag off the page creates no diagnostic DOM at all. The log records
+  every received chunk as text + hex and every frame sent. It is log-only:
+  there are no modem-control or reset actions (a measured `setSignals()`
+  experiment did not reset the chip and stalled the write stream — see
+  `docs/provisioning-connect-verification-kit.md`). On a detected link failure,
+  automatic retries stop and the page closes the port; the status line shows
+  the cause, and recovery is unplug, wait, plug it back in, click Connect once.
+  Treat the copied log as private — it can contain exported history text.
 - `provisioner/contact-uri.js` — two contact-sharing URI formats. Format A,
   the MeshCore companion contact-add URI construction (`meshcore://contact/
   add?name=&public_key=&type=1`, `buildContactUri`), is byte-for-byte

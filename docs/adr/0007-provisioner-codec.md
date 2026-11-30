@@ -188,6 +188,9 @@ reviewer would look at:
   `localStorage`, `sessionStorage`, or `console.log`; PIN input masked;
   history export is an explicit user-initiated local download, never
   automatic; sensitive in-memory state dropped on disconnect/page unload.
+  The page's only location read is the developer-only `#diagnostic_log`
+  fragment (`site/provisioner/diag-flag.js`): it carries no secret and only
+  gates the on-page diagnostic log.
 - **No transport encryption, same as the wire format itself.** ADR-0002 §4
   already establishes the CRC is an integrity check, not a MAC, and that the
   cable is the authentication. This codec makes no attempt to add

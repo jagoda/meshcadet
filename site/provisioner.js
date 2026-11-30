@@ -35,12 +35,13 @@
 // an explicit "Download transcript" click, never auto-downloaded and never
 // console-logged.
 //
-// One explicit, off-by-default exception exists for the connect-wedge
-// investigation: the "Enable diagnostic log" checkbox logs every raw
-// RECEIVED chunk (text + hex) to an on-page <pre>. It records no outgoing
-// payload, so PINs, guest passwords and channel secrets are still never
-// logged; it CAN capture exported history text, so the page warns against
-// using it during a history export.
+// One explicit, developer-only exception exists for the connect-wedge
+// investigation: the exact `#diagnostic_log` page fragment enables an
+// on-page diagnostic log that records every raw RECEIVED chunk (text + hex)
+// to a <pre>. It records no outgoing payload, so PINs, guest passwords and
+// channel secrets are still never logged; it CAN capture exported history
+// text, so the page warns against using it during a history export. The flag
+// is read once at load; see provisioner/diag-flag.js.
 
 import {
   ProvisionerSession,
@@ -49,6 +50,8 @@ import {
   ReenumerationSuspectedError,
 } from "./provisioner/session.js";
 import { formatError, formatEvent } from "./provisioner/diag-log.js";
+import { readDiagnosticLogHash } from "./provisioner/diag-flag.js";
+import { mountDiagnosticPanel } from "./provisioner/diag-panel.js";
 import { bytesToHex, LOCK_SCREEN_ENABLE } from "./provisioner/codec.js";
 import { buildContactUri, buildRoomUri, cardToUri } from "./provisioner/contact-uri.js";
 import { buildChannelUri } from "./provisioner/channel-uri.js";
@@ -73,11 +76,6 @@ const connectButton = document.getElementById("connect-button");
 const disconnectButton = document.getElementById("disconnect-button");
 const refreshButton = document.getElementById("refresh-button");
 const connectStatus = document.getElementById("connect-status");
-const diagPanel = document.getElementById("diag-panel");
-const diagLogEl = document.getElementById("diag-log");
-const diagEnableCheckbox = document.getElementById("diag-enabled-checkbox");
-const diagResetButton = document.getElementById("diag-reset-button");
-const diagReleaseLinesButton = document.getElementById("diag-release-lines-button");
 const statusPanel = document.getElementById("status-panel");
 const qrPanel = document.getElementById("qr-panel");
 const qrCanvas = document.getElementById("qr-canvas");
@@ -242,47 +240,52 @@ let pendingTranscript = null;
 
 const session = new ProvisionerSession();
 
-// Opt-in diagnostic mode, off by default via the checkbox in section 1.
-// Deliberately NOT read from the page URL: this secret-bearing page's own
-// hygiene tests ban all page-URL handling, so a query-param switch would
-// weaken that categorical guard. The checkbox keeps the default path
-// byte-for-byte unchanged and still captures the very first bytes after
-// Connect, because it is ticked before Connect is clicked.
+// Developer-only diagnostic mode. The ONLY trigger is the exact page URL
+// fragment `#diagnostic_log` (isDiagnosticLogEnabled in diag-flag.js). It is
+// read once at load, just below; a later `hashchange` is deliberately ignored,
+// because enabling mid-session would have to build the panel and install the
+// session sink after the fact, and disabling would have to tear down a live
+// one. Reload to change the switch.
+//
+// With the flag off these stay null and the document contains no diagnostic
+// DOM at all: diag-panel.js's mount function returns before creating a node.
 let diagEnabled = false;
+let diagLogEl = null;
 
-function setDiagEnabled(enabled) {
-  diagEnabled = enabled;
-  diagPanel.hidden = !enabled;
-  if (enabled) {
-    session.enableDiagnostics(appendDiagLog);
-    diagResetButton.disabled = !session.isConnected;
-    diagReleaseLinesButton.disabled = !session.isConnected;
-    diagNote(
-      "DIAG",
-      "enabled — the protocol path, timing and retries are unchanged; every received byte is logged (treat this log as private)."
-    );
-    diagNote(
-      "DIAG",
-      "Connect first, then use one diagnostic action at a time. Each click is one experiment; nothing here retries automatically."
-    );
-  } else {
-    session.disableDiagnostics();
-    diagResetButton.disabled = true;
-    diagReleaseLinesButton.disabled = true;
-    diagLogEl.replaceChildren();
+/** Mount the panel and install the session sink, but only with the exact
+ * fragment. Called once at load, before the Web Serial feature gate; with the
+ * flag off `mountDiagnosticPanel` returns null without touching the document. */
+function enableDiagnosticMode() {
+  const ui = mountDiagnosticPanel(document, statusPanel, readDiagnosticLogHash());
+  if (ui === null) {
+    return;
   }
+  diagEnabled = true;
+  diagLogEl = ui.log;
+  session.enableDiagnostics(appendDiagLog);
+  diagNote(
+    "DIAG",
+    "enabled by #diagnostic_log — the protocol path, timing and retries are unchanged; every received byte is logged (treat this log as private)."
+  );
+  diagNote(
+    "DIAG",
+    "log-only mode: it observes the default connect path and offers no diagnostic actions."
+  );
 }
 
 function setStatus(message) {
   connectStatus.textContent = message;
 }
 
-// ── Diagnostic log helpers (diagnostic checkbox only) ─────────────────────
+// ── Diagnostic log helpers (developer hash gate only) ─────────────────────
 
 /** Append one line to the scrollable <pre>, keeping it pinned to the bottom
  * only when the user has not scrolled up to read earlier evidence. Text
  * nodes (never innerHTML): the log contains raw device bytes. */
 function appendDiagLog(line) {
+  if (diagLogEl === null) {
+    return;
+  }
   const nearBottom =
     diagLogEl.scrollHeight - diagLogEl.scrollTop - diagLogEl.clientHeight < 24;
   diagLogEl.appendChild(document.createTextNode(`${line}\n`));
@@ -296,14 +299,16 @@ function diagNote(event, detail) {
   appendDiagLog(formatEvent(Date.now(), event, detail));
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /** A fatal transport failure the user must act on (unplug/replug, not retry). */
 function isLinkFailure(err) {
   return err instanceof ReenumerationSuspectedError || err instanceof LinkStalledError;
 }
+
+// The diagnostic hash gate is independent of Web Serial support: with the
+// exact fragment the panel is mounted even in a browser that cannot connect.
+// The trigger has one meaning, and the no-DOM property is testable without a
+// Web Serial-capable environment.
+enableDiagnosticMode();
 
 // ── Feature gate: Chrome/Edge + HTTPS guidance, mirroring flash.html's
 //    unsupported-browser fallback for esp-web-tools ──────────────────────────
@@ -312,9 +317,6 @@ if (!ProvisionerSession.isSupported() || !ProvisionerSession.isSecureContext()) 
   unsupportedPanel.hidden = false;
   connectPanel.hidden = true;
 } else {
-  diagEnableCheckbox.addEventListener("change", () => setDiagEnabled(diagEnableCheckbox.checked));
-  diagResetButton.addEventListener("click", handleDiagResetIntoApp);
-  diagReleaseLinesButton.addEventListener("click", handleDiagReleaseLines);
 
   // A fatal transport failure (dead read/write, read stall, suspected
   // re-enumeration) closes the port and resets the UI from EVERY command's
@@ -332,18 +334,6 @@ if (!ProvisionerSession.isSupported() || !ProvisionerSession.isSecureContext()) 
     setStatus(message);
     if (diagEnabled) {
       appendDiagLog(formatError(Date.now(), "fatal link failure", err));
-      appendDiagLog(
-        formatEvent(
-          Date.now(),
-          "DIAG",
-          "automatic retries stopped; the port is LEFT OPEN so the manual actions below can run. Click Disconnect (or close this tab) to release it."
-        )
-      );
-      // The manual actions are the whole point of diagnostic mode and need an
-      // open port. Normal (non-diagnostic) mode closes it immediately.
-      diagResetButton.disabled = false;
-      diagReleaseLinesButton.disabled = false;
-      return;
     }
     await handleDisconnect(message);
   });
@@ -484,11 +474,6 @@ async function handleConnect() {
   for (const panel of writePanels) {
     panel.hidden = false;
   }
-  if (diagEnabled) {
-    diagResetButton.disabled = false;
-    diagReleaseLinesButton.disabled = false;
-    diagNote("CONNECT", "port open — diagnostic actions enabled (one click each, no automatic retries).");
-  }
   await queryAndRender();
 }
 
@@ -498,8 +483,6 @@ async function handleDisconnect(message = "Disconnected.") {
   connectButton.disabled = false;
   disconnectButton.hidden = true;
   refreshButton.hidden = true;
-  diagResetButton.disabled = true;
-  diagReleaseLinesButton.disabled = true;
   statusPanel.hidden = true;
   qrPanel.hidden = true;
   for (const panel of writePanels) {
@@ -567,115 +550,6 @@ function clearFormStatuses() {
 
 async function handleRefresh() {
   await queryAndRender();
-}
-
-// ── Diagnostic actions (diagnostic checkbox only) ─────────────────────────
-//
-// Both are manual, one click each, and neither runs from the default connect
-// path. The page deliberately does not chain them or retry them: a sequence
-// of automatic open/close/signal pulses is exactly what can turn a churning
-// device into a wedged host USB stack.
-
-/**
- * "Reset into app": the deliberate esptool-inverse sequence, one shot.
- *
- *   1. setSignals({DTR:false, RTS:true}) — hold the chip in reset with
- *      BOOT/IO0 high (the state esptool uses to *stay* in its loader is the
- *      opposite RTS level; this keeps the chip out of it).
- *   2. hold 100 ms.
- *   3. setSignals({DTR:false, RTS:false}) — release reset, let the chip boot
- *      into the application instead of the ROM bootloader.
- *   4. wait ~2 s, then send QUERY_STATUS through the normal retry path.
- *
- * Every signal change is immediately followed by a `getSignals()` sample in
- * the log, so "what we asked for" and "what the browser reports" are both
- * evidence. Signal calls themselves are bounded in session.js, so this button
- * cannot hang on a wedged control transfer.
- */
-async function handleDiagResetIntoApp() {
-  if (!session.isConnected) {
-    diagNote("ACTION", "Reset into app: not connected — connect first.");
-    return;
-  }
-  diagResetButton.disabled = true;
-  try {
-    session.clearFatalLinkErrorForDiagnostics();
-    diagNote(
-      "ACTION",
-      "Reset into app, step 1/4 — setSignals({DTR:false, RTS:true}): hold the chip in reset with BOOT/IO0 high."
-    );
-    await session.diagSetSignals(
-      { dataTerminalReady: false, requestToSend: true },
-      "after step 1 (reset asserted)"
-    );
-
-    diagNote("ACTION", "step 2/4 — hold 100 ms.");
-    await delay(100);
-
-    diagNote(
-      "ACTION",
-      "step 3/4 — setSignals({DTR:false, RTS:false}): release reset and let the firmware boot."
-    );
-    await session.diagSetSignals(
-      { dataTerminalReady: false, requestToSend: false },
-      "after step 3 (reset released)"
-    );
-
-    diagNote(
-      "ACTION",
-      "step 4/4 — wait 2000 ms for boot, then send QUERY_STATUS through the normal retry path."
-    );
-    await delay(2000);
-    const { status, identity } = await session.queryStatus();
-    diagNote(
-      "RESULT",
-      `QUERY_STATUS answered — provisioned=${status.provisioned}, device_name=${JSON.stringify(identity.device_name)}. ` +
-        "The application is up and the link works after this reset."
-    );
-    setStatus(`Reset into app: QUERY_STATUS answered at ${new Date().toLocaleTimeString()}.`);
-  } catch (err) {
-    appendDiagLog(formatError(Date.now(), "Reset into app", err));
-    if (isLinkFailure(err)) {
-      await handleDisconnect(err.message || String(err));
-    }
-  } finally {
-    diagResetButton.disabled = !session.isConnected;
-    diagReleaseLinesButton.disabled = !session.isConnected;
-  }
-}
-
-/**
- * "Release lines only": setSignals({DTR:false, RTS:false}) and nothing else —
- * no write, no retry, no reconnect. This lets one already-connected run test
- * the de-assert hypothesis without reloading or re-opening the port. Click
- * "Refresh status" afterwards to retry QUERY_STATUS deliberately.
- */
-async function handleDiagReleaseLines() {
-  if (!session.isConnected) {
-    diagNote("ACTION", "Release lines only: not connected — connect first.");
-    return;
-  }
-  diagReleaseLinesButton.disabled = true;
-  try {
-    session.clearFatalLinkErrorForDiagnostics();
-    diagNote(
-      "ACTION",
-      "Release lines only — setSignals({DTR:false, RTS:false}); no other request is sent."
-    );
-    await session.diagSetSignals(
-      { dataTerminalReady: false, requestToSend: false },
-      "after releasing lines"
-    );
-    diagNote(
-      "ACTION",
-      "lines released. Click Refresh status (or Connect) to send QUERY_STATUS again; this button never retries on its own."
-    );
-  } catch (err) {
-    appendDiagLog(formatError(Date.now(), "Release lines only", err));
-  } finally {
-    diagReleaseLinesButton.disabled = !session.isConnected;
-    diagResetButton.disabled = !session.isConnected;
-  }
 }
 
 async function queryAndRender() {

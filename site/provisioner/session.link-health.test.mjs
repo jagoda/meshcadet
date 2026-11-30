@@ -309,7 +309,7 @@ test("diagnostics log every TX frame and RX chunk without changing what is sent"
   await session.disconnect();
 });
 
-test("diagnostics log post-open signals, signal changes and close results; default mode touches neither", async () => {
+test("diagnostics log post-open signals and close results; default mode touches neither", async () => {
   // Default mode: no getSignals()/setSignals() calls at all, no log lines.
   {
     const { port, state } = makeSilentPort();
@@ -329,23 +329,10 @@ test("diagnostics log post-open signals, signal changes and close results; defau
 
   await session.connect();
   assert.equal(state.getSignalsCalls, 1);
+  assert.equal(state.setSignalsCalls.length, 0, "diagnostics must not call setSignals()");
   assert.ok(
     lines.some((line) => line.includes("SIGNALS immediately after open(): DTR=true RTS=true")),
     `expected the post-open signal sample, got:\n${lines.join("\n")}`
-  );
-
-  await session.diagSetSignals(
-    { dataTerminalReady: false, requestToSend: true },
-    "after step 1 (reset asserted)"
-  );
-  assert.deepEqual(state.setSignalsCalls, [{ dataTerminalReady: false, requestToSend: true }]);
-  assert.ok(
-    lines.some((line) => line.includes("request setSignals(DTR=false RTS=true)")),
-    "expected the requested line change in the log"
-  );
-  assert.ok(
-    lines.some((line) => line.includes("SIGNALS after step 1 (reset asserted): DTR=true RTS=true")),
-    "expected a fresh getSignals() sample after the change"
   );
 
   await session.disconnect();

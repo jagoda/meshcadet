@@ -20,8 +20,8 @@
 // scrubbed from this module's own buffer after send and never logged, and
 // exported history (which surfaces private message text) is returned to the
 // caller only — this module never persists, transmits, or logs it. The one
-// explicit exception is the opt-in diagnostic sink installed by the page's
-// "Enable diagnostic log" checkbox (`enableDiagnostics`), which records every
+// explicit exception is the developer-only diagnostic sink installed by the
+// page's `#diagnostic_log` fragment (`enableDiagnostics`), which records every
 // raw received chunk by design; the page warns about it, and a history export
 // must not be run in that mode.
 //
@@ -116,7 +116,6 @@ import {
   formatError,
   formatEvent,
   formatRxChunk,
-  formatSignalRequest,
   formatSignalSample,
   formatTxFrame,
 } from "./diag-log.js";
@@ -542,14 +541,14 @@ export class ProvisionerSession {
   #readStallTimeoutMs;
   #reenumerationWindowMs;
 
-  // ── Diagnostic mode (checkbox) — inactive unless a sink is installed ──
+  // ── Diagnostic mode (hash-gated) — inactive unless a sink is installed ──
 
   /**
-   * Sink for opt-in diagnostic lines (`provisioner.js`'s `<pre>`). `null`
-   * unless `enableDiagnostics()` has been called, and every hook below
+   * Sink for developer-only diagnostic lines (`provisioner.js`'s `<pre>`).
+   * `null` unless `enableDiagnostics()` has been called, and every hook below
    * checks this BEFORE doing any formatting or taking a timestamp, so the
-   * default (checkbox unticked) path is unchanged: no extra clock reads, no
-   * extra calls, no extra output.
+   * default (`#diagnostic_log` absent) path is unchanged: no extra clock
+   * reads, no extra calls, no extra output.
    */
   #diagSink = null;
 
@@ -622,12 +621,12 @@ export class ProvisionerSession {
     return this.#port;
   }
 
-  // ── Opt-in diagnostic surface (page checkbox) ─────────────────────────
+  // ── Developer-only diagnostic surface (page hash gate) ───────────────
 
   /**
    * Install the sink diagnostic lines are appended to and turn diagnostic
-   * hooks on. Called by `provisioner.js` only when the page's diagnostic
-   * checkbox is ticked. Passing `null` disables the hooks again.
+   * hooks on. Called by `provisioner.js` only when the page URL fragment is
+   * exactly `#diagnostic_log`. Passing `null` disables the hooks again.
    *
    * Nothing in the protocol path branches on diagnostic mode: the hooks only
    * *observe* and format. The one safety-relevant behavior that works with or
@@ -652,49 +651,6 @@ export class ProvisionerSession {
    */
   setFatalLinkErrorHandler(handler) {
     this.#fatalLinkErrorHandler = typeof handler === "function" ? handler : null;
-  }
-
-  /**
-   * Change modem-control lines from the diagnostic actions only, logging the
-   * request and the `getSignals()` sample taken immediately afterwards.
-   * Deliberately NOT called anywhere in the default connect path — the three
-   * earlier rounds on post-open signal calls are documented above `connect()`
-   * and are not re-run automatically.
-   *
-   * Bounded by `UNBOUNDED_CALL_TIMEOUT_MS` like every other otherwise-
-   * unbounded Web Serial call, so a wedged signal write cannot hang the
-   * diagnostic button.
-   */
-  async diagSetSignals(signals, phase = "after setSignals()") {
-    if (this.#diagSink === null) {
-      throw new Error("diagnostic mode is not enabled");
-    }
-    if (!this.#port) {
-      throw new Error("not connected");
-    }
-    this.#diagEvent("SIGNALS", `request setSignals(${formatSignalRequest(signals)}) — ${phase}`);
-    await withTimeout(this.#port.setSignals(signals), UNBOUNDED_CALL_TIMEOUT_MS, "setSignals()");
-    await this.#diagLogSignals(phase);
-  }
-
-  /**
-   * Clear the fatal-link latch so a manual diagnostic action can make ONE more
-   * deliberate exchange on the same open port (e.g. after a suspected
-   * re-enumeration, to run "Reset into app"). Diagnostic mode only; the
-   * default page never calls this and closes the port on a fatal link error.
-   *
-   * This does not revive a dead read loop or a doubly-latched failure: if the
-   * handle is genuinely gone, the manual action fails again and the latch is
-   * set again. It only removes the "stop before writing" short-circuit for the
-   * one experiment the user explicitly asked for.
-   */
-  clearFatalLinkErrorForDiagnostics() {
-    if (this.#diagSink === null) {
-      throw new Error("diagnostic mode is not enabled");
-    }
-    this.#fatalError = null;
-    this.#reenumerationReported = false;
-    this.#diagEvent("DIAG", "fatal-link latch cleared for this manual diagnostic action");
   }
 
   /**
@@ -805,10 +761,11 @@ export class ProvisionerSession {
    * ── Evidence, not another theory ──
    *
    * This method still does exactly `open()` and nothing else. The page's
-   * diagnostic checkbox now logs every received byte (text + hex) and the
-   * `getSignals()` sample taken immediately after `open()`, and offers manual
-   * "Reset into app"/"Release lines only" actions — see
-   * `provisioner/diag-log.js` and `provisioner.js`.
+   * `#diagnostic_log` mode logs every received byte (text + hex) and the
+   * `getSignals()` sample taken immediately after `open()`. No diagnostic
+   * action calls `setSignals()`; the former signal-pulse experiment was
+   * removed after hardware measurement (see
+   * `docs/provisioning-connect-verification-kit.md`).
    * That is the only new evidence this file contributes to the DTR/RTS
    * question; no signal call was added to the default path.
    */
@@ -864,8 +821,8 @@ export class ProvisionerSession {
    * no recovery but a page reload. A timeout here still lets teardown
    * proceed: the reader/writer locks are released and `port.close()` is
    * still attempted, so the page never keeps a stale claim just because one
-   * step did not acknowledge. Every step's result is logged to the opt-in
-   * diagnostic log (and failures still go to `console.warn`, as before), so
+   * step did not acknowledge. Every step's result is logged to the diagnostic
+   * log (and failures still go to `console.warn`, as before), so
    * a user can tell "close acknowledged" from "close timed out — close the
    * tab if the port does not come back".
    */
@@ -1434,8 +1391,8 @@ export class ProvisionerSession {
    * it never logs, persists, or transmits them. The caller must keep them
    * client-side (see `provisioner.js`'s explicit user-initiated download).
    *
-   * The opt-in diagnostic sink is the one exception at the page level (it
-   * logs every raw received chunk when enabled, by design); `provisioner.js`
+   * The developer-only diagnostic sink is the one exception at the page level
+   * (it logs every raw received chunk when enabled, by design); `provisioner.js`
    * warns about it, and this method's own code never routes entries to it.
    */
   async exportHistory() {
@@ -2230,7 +2187,7 @@ export class ProvisionerSession {
     }
   }
 
-  // ── Opt-in diagnostic hooks (all no-ops without a sink) ─────────────────
+  // ── Developer-only diagnostic hooks (all no-ops without a sink) ─────────
 
   #diag(line) {
     const sink = this.#diagSink;

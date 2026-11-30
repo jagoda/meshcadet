@@ -1,12 +1,12 @@
-// diag-log.js — pure text formatting for the provisioner page's opt-in
-// diagnostic log (the "Enable diagnostic log" checkbox in section 1).
+// diag-log.js — pure text formatting for the provisioner page's developer-only
+// diagnostic log (enabled by the exact `#diagnostic_log` URL fragment; see
+// diag-flag.js).
 //
 // Deliberately dependency-free and DOM-free: this module turns a timestamp,
 // a direction/event label and (for received bytes) a `Uint8Array` into one
 // line of human-readable text. `session.js` calls it from its transport
-// hooks; `provisioner.js` calls it for the manual diagnostic actions. It is
-// host-tested with plain `node --test` (diag-log.test.mjs) — no browser, no
-// Web Serial, no DOM.
+// hooks; it is host-tested with plain `node --test` (diag-log.test.mjs) — no
+// browser, no Web Serial, no DOM.
 //
 // Why both escaped text and hex: an ESP32 boot banner ("ESP-ROM:esp32s3-…",
 // "rst:0x15 …", "I (26) boot: …") proves the chip reset and shows how far
@@ -118,21 +118,6 @@ export function formatSignals(signals) {
     const value = signals ? signals[key] : undefined;
     return `${label}=${value === true ? "true" : value === false ? "false" : "?"}`;
   }).join(" ");
-}
-
-/**
- * Render only the keys present in a `setSignals()` request, e.g.
- * `DTR=false RTS=true` — omitting the four lines the caller did not touch
- * avoids implying this page changed them.
- */
-export function formatSignalRequest(signals) {
-  const parts = [];
-  for (const [key, label] of SIGNAL_LABELS) {
-    if (signals && Object.prototype.hasOwnProperty.call(signals, key)) {
-      parts.push(`${label}=${signals[key] ? "true" : "false"}`);
-    }
-  }
-  return parts.length === 0 ? "(no lines)" : parts.join(" ");
 }
 
 /** A `getSignals()` sample, labelled with the step it was taken after. */
