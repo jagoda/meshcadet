@@ -262,6 +262,37 @@ an exact `UPDATE_GOLDEN=1`. Commit the expectation diff with the markup
 change; regenerate the human-visible PNGs separately (`site/assets/*.png`,
 `docs/renders/*.png`) rather than folding them into a pixel-gate change.
 
+## Committed-asset version guard
+
+The gate above deliberately pins a sentinel version line
+(`golden::SPLASH_GOLDEN_VERSION`) so a release bump never moves a hash — which
+means it cannot tell you that a checked-in splash PNG still shows an old (or
+invented) version. That gap shipped twice: `site/assets/screenshot-splash.png`
+sat at `v0.8.0` across four release bumps, and the Heltec portrait splash carried
+a hand-written `v<semver> (<short-sha>)` — a semver the workspace was never at,
+beside a commit hash that does not exist in this repository — because the
+capture binary, not the rig, owned the string.
+
+`ui_sim::asset_guard` closes it. Three integration tests, one per render rig
+(Slint's one-`Platform`-per-process rule), re-render the splash at
+`concat!("v", env!("CARGO_PKG_VERSION"))` and require the committed file to
+show that line:
+
+```sh
+cargo test -p ui_sim --test site_asset_splash_landscape   # site/assets/screenshot-splash.png
+cargo test -p ui_sim --test site_asset_splash_portrait    # docs/renders/portrait-screens/splash.png + its site copy
+cargo test -p ui_sim --test site_asset_splash_lineart     # docs/renders/splash-lineart-host-sim.png
+```
+
+The comparison is scoped to the version line's rows (located by
+`Theme.text-muted`, the only token the line is painted in) rather than the
+whole frame, because the backdrop twinkles and `MascotBob` is wall-clock: a
+frame diff would be timing-flaky, the version line is static. Each test also
+renders once at a non-version sentinel string and requires the pixels inside
+that band to move, so a rig that stopped painting `version_str` fails the
+guard instead of silently passing it. A version bump therefore fails all
+three until the three PNGs are regenerated — that is the intended signal.
+
 ## Markup drift guard
 
 The golden gate proves the *rig's* pixels did not change; it cannot prove the

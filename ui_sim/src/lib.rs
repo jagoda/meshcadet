@@ -92,6 +92,11 @@ pub fn register_device_font(window: &Rc<MinimalSoftwareWindow>) {
 /// counting allocator (separate crate, separate process, separate subject).
 pub mod alloc_count;
 
+/// Committed-asset guard: a checked-in splash PNG must be a render at the
+/// workspace release version. See its own module doc (and the
+/// `tests/site_asset_*.rs` binaries that call it).
+pub mod asset_guard;
+
 #[global_allocator]
 static GLOBAL_ALLOC: alloc_count::CountingAllocator = alloc_count::CountingAllocator;
 

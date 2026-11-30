@@ -46,6 +46,15 @@ slint::slint! {
         SpaceBackdrop { source: @image-url("../../firmware/assets/space/starfield_full.png"); }
         PlanetHorizon { x: 0px; y: 198px; }
 
+        // RIG-ONLY DEFAULT, never device truth. This value exists so the
+        // block keeps one stable, drift-guard-allow-listed difference from
+        // `firmware/src/ui/screens/splash.rs` (which declares `""` because its
+        // wrapper pushes `MESHCADET_BUILD_VERSION` at runtime). Every render
+        // that writes a committed PNG overrides it via `set_version` — the
+        // binary passes the workspace release version, the golden capture
+        // passes `SPLASH_GOLDEN_VERSION` — and
+        // `tests/site_asset_splash_lineart.rs` fails if the committed PNG's
+        // pixels stop matching a render at the workspace version.
         in property <string> version_str: "v1.2.3";
 
         in-out property <float> logo_opacity: 1;
@@ -184,6 +193,20 @@ impl SplashLineartFrame {
         ui.show().expect("SplashScreenUi::show");
 
         SplashLineartFrame { window, ui }
+    }
+
+    /// Set the version line.
+    ///
+    /// The component declares `version_str: "v1.2.3"` as a rig-only default
+    /// so this module's `slint!{}` block keeps a stable, guard-allow-listed
+    /// diff against `firmware/src/ui/screens/splash.rs` (which declares an
+    /// empty default and has the runtime push its `MESHCADET_BUILD_VERSION`).
+    /// That default is NOT device truth and must never reach a committed
+    /// asset: `splash_lineart_render` calls this with the workspace release
+    /// version, and `tests/site_asset_splash_lineart.rs` fails if the
+    /// committed PNG stops matching a render at that version.
+    pub fn set_version(&self, version: &str) {
+        self.ui.set_version_str(version.into());
     }
 
     pub fn render(&self) -> Vec<Rgb565Pixel> {

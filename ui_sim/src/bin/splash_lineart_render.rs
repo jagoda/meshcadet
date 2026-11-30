@@ -16,6 +16,15 @@ use std::path::PathBuf;
 
 fn main() {
     let frame = ui_sim::splash_lineart::SplashLineartFrame::new();
+    // The version line is device truth, not a rig constant: `splash.rs`'s
+    // wrapper pushes `MESHCADET_BUILD_VERSION`, which a release build sets to
+    // the `vX.Y.Z` release tag (`release.yml` -> `MESHCADET_RELEASE_VERSION`
+    // -> `firmware/build.rs`). This bin therefore derives it from the
+    // workspace version — the same seam `splash_promo_render` and
+    // `portrait_capture` use — instead of letting the rig's own
+    // `version_str` default ("v1.2.3", pinned only to keep the drift guard's
+    // allow-list diff stable) land in a committed image.
+    frame.set_version(concat!("v", env!("CARGO_PKG_VERSION")));
     let framebuffer = frame.render();
 
     let img = ui_sim::splash_lineart::framebuffer_to_rgb_image(

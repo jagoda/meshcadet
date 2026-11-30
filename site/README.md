@@ -456,6 +456,34 @@ all three in sync.
   `cargo run -p ui_sim --bin portrait_capture -- <screen>` or
   `MESHCADET_WRITE_RENDER=1 cargo test -p ui_sim --test compose_heltec_osk`,
   re-copy it to the matching `assets/heltec-*.png` name.
+  Two provenance facts these images carry, so a future edit cannot quietly
+  invent them:
+
+  - **The version line on every splash asset is the workspace release
+    version** — `v` + `ui_sim`'s inherited `Cargo.toml` version (`v0.12.0`
+    at the time of writing), which is the one value the boot path really
+    prints: `release.yml` sets `MESHCADET_RELEASE_VERSION` to the `vX.Y.Z`
+    tag and `firmware/build.rs` emits it verbatim. All three splash
+    generators (`splash_promo_render`, `portrait_capture`, and
+    `splash_lineart_render`, which overrides its rig's pinned markup
+    default) pass `concat!("v", env!("CARGO_PKG_VERSION"))`. No literal, and
+    never a commit hash — a render is not a build, so it has no short SHA to
+    show. `cargo test -p ui_sim` fails via
+    `ui_sim/src/asset_guard.rs` (`tests/site_asset_splash_{landscape,
+    portrait,lineart}.rs`) as soon as one of those committed PNGs stops
+    showing the workspace version, which is also what catches the plain
+    staleness case after a release bump.
+  - **There is no emoji-picker image on either board, deliberately.** The
+    only picker render in the repo is
+    `docs/renders/compose-heltec-picker-probe-synthetic.png` (from
+    `ui_sim/tests/compose_heltec_picker.rs`), whose grid cells are
+    deterministic colour swatches standing in for the firmware's
+    Noto colour atlas — that atlas pipeline is `firmware/`-build only, so the
+    host cannot draw the real cells. It is a layout probe, NOT a
+    user-facing screenshot: do not copy it into `assets/`. A picker figure
+    needs a real device capture (Heltec landscape 320x240, compose with the
+    😀 toggle armed and the six category tabs over the Noto cells; and the
+    T-Deck equivalent 320x240) before it can be added to the gallery.
 - `firmware/` — **not checked in.** Populated at deploy time by
   `.github/workflows/pages-deploy.yml`, which mirrors each recent GitHub
   Release's `manifest.json` + merged firmware image into

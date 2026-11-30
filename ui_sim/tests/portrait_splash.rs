@@ -87,10 +87,15 @@ fn bands(fb: &[Rgb565Pixel], rgb: (u8, u8, u8), y_lo: u32, y_hi: u32) -> Vec<(u3
 #[allow(clippy::assertions_on_constants)]
 fn portrait_splash_renders_at_240x320_with_measured_legibility_and_clearance() {
     let frame = SplashPortraitPromoFrame::new();
-    // Deliberately longer than any real `set_version` payload (dev builds pass
-    // a bare short SHA, releases pass `MESHCADET_RELEASE_VERSION`), so the
-    // clearance/width assertions below are bounds rather than best cases.
-    frame.set_version("v1.2.3 (a1b2c3d)");
+    // A 16-character WIDTH-STRESS FIXTURE, deliberately not shaped like a
+    // version and carrying no commit hash. It stands in for the longest real
+    // payload (`vX.Y.Z` from a release, or a 7-char dev short SHA) so the
+    // width and clearance assertions below are bounds, not best cases — while
+    // keeping every fake-looking version string out of this crate, where one
+    // could be copied into a capture (the committed renders carry the real
+    // `v<workspace version>`, guarded by `tests/site_asset_splash_*.rs`).
+    // Test-only: this file asserts, it never writes a PNG.
+    frame.set_version("0123456789 abcde");
 
     // The static-complete frame has no ripple yet; the mascot's 450ms bob-in
     // must be settled before measuring.
