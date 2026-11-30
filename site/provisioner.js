@@ -583,6 +583,24 @@ async function handleRefresh() {
   await queryAndRender();
 }
 
+/**
+ * Read and render everything the page shows: seven read commands
+ * (QUERY_STATUS, QUERY_REGION, QUERY_DEVICE_INFO, QUERY_ADVERT,
+ * QUERY_CONTACTS, QUERY_CHANNELS, QUERY_ROOMS), strictly one after another.
+ *
+ * They deliberately stay seven round trips, not fewer: the provisioning
+ * protocol has no combined "query everything" frame (see `codec.js`'s 0x01-0x08
+ * query codes), and folding them would mean a firmware/protocol change, not a
+ * page change. What matters for a busy device is that these awaits are
+ * SEQUENTIAL — no `Promise.all` fan-out — and `ProvisionerSession` gates each
+ * command on the previous one being fully settled (no outstanding duplicate
+ * replies, plus a quiet window on the wire; see `session.js`'s
+ * `#settleAfterCommand` SETTLE RULE). The page therefore cannot put more than
+ * one request in front of the device at a time, which is what built the
+ * observed 22 s backlog behind EXPORT_HISTORY. The same gate applies to every
+ * other command this page issues, so a refresh or a click mid-sequence queues
+ * behind it rather than beside it.
+ */
 async function queryAndRender() {
   refreshButton.disabled = true;
   if (!session.isConnected) {

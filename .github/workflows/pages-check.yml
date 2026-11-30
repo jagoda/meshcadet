@@ -180,11 +180,15 @@ jobs:
         # and firmware cannot drift. See the test file's own header.
         run: node --test site/provisioner/ready-marker.test.mjs
 
-      - name: command-pacing.js selects per-command budgets, mutating backoff and streaming liveness
-        # Read-only queries keep the fast 500 ms/10 s budget; flash-bound
-        # commands get the longer attempt/total pair and a 500 ms -> 4 s capped
-        # retry backoff; EXPORT_HISTORY is single-shot with a reaction window
-        # and total deadline, never a retry. See the test file's own header.
+      - name: command-pacing.js selects per-command budgets, busy wait, settle rule and streaming liveness
+        # Read-only queries use a 2 s attempt (above the device's measured ~1 s
+        # service time, so a healthy device is never retried) with a 1 s busy
+        # wait between retries; flash-bound commands get the longer
+        # attempt/total pair and a 500 ms -> 4 s capped backoff; the
+        # between-command settle rule requires every duplicate copy answered
+        # plus a quiet window; EXPORT_HISTORY is single-shot with a reaction
+        # window and total deadline, never a retry. See the test file's own
+        # header.
         run: node --test site/provisioner/command-pacing.test.mjs
 
       - name: stray-frame.js classifies expected, stray and unrecognized replies
@@ -194,12 +198,14 @@ jobs:
         # is protocol corruption and fails. See the test file's own header.
         run: node --test site/provisioner/stray-frame.test.mjs
 
-      - name: session.js busy-device behaviour (readiness wait, flash budgets, one-shot export, frame hygiene)
+      - name: session.js busy-device behaviour (readiness wait, budgets, settle gate, one-shot export)
         # Fake-port coverage for the reliability fixes against a busy device:
         # marker wait + fallback, no duplicate flash-bound send inside the
-        # longer attempt, 500 ms mutating backoff, export sent exactly once and
-        # never restarted, and a pre-buffered stray reply discarded before the
-        # next command. See the test file's own header.
+        # longer attempt, 500 ms mutating backoff, a next read held back until
+        # the previous command's duplicate reply and quiet window settle, a
+        # missed attempt not shortening the next command's budget, export sent
+        # exactly once and never restarted, and a pre-buffered stray reply
+        # discarded before the next command. See the test file's own header.
         run: node --test site/provisioner/session.busy-device.test.mjs
 
       - name: contact-uri.js matches host/src/main.rs's url_encode + URI construction

@@ -146,17 +146,31 @@ import {
   describeReadyMarkerOutcome,
 } from "./ready-marker.js";
 import {
+  COMMAND_FLASH,
   COMMAND_STREAM,
+  DEVICE_BUSY_WAIT_MS,
+  DEVICE_INFO_ATTEMPT_MS,
+  DEVICE_INFO_TOTAL_MS,
+  FAST_ATTEMPT_MS,
   FLASH_ATTEMPT_MS,
   FLASH_TOTAL_MS,
+  SETTLE_MAX_WAIT_MS,
+  SETTLE_OVERDUE,
+  SETTLE_POLL_MS,
+  SETTLE_QUIET_MS,
+  SETTLE_SETTLED,
   STREAM_NO_REACTION,
   STREAM_REACTION_MS,
   STREAM_TIMED_OUT,
   STREAM_TOTAL_MS,
   budgetForCommand,
   commandKind,
+  decideLinkSettled,
   decideStreamWait,
+  deviceBusyNotice,
   retryBackoffMs,
+  retryWaitMs,
+  settleMaxWaitMs,
   streamPollMs,
 } from "./command-pacing.js";
 import {
@@ -173,26 +187,25 @@ import {
 // Matches the host CLI's `--baud` default (`host/src/main.rs`).
 const BAUD_RATE = 115200;
 
-// Mirrors `Session::new`'s defaults (`host/src/session.rs`): 500 ms per retry
-// attempt, 10 s overall retry budget, 5 s per-frame timeout once synced.
-// These are the READ-ONLY query budgets; flash-bound commands use
-// `command-pacing.js`'s longer budget and mutating retry backoff. The
+// Read-only query budgets. `FAST_ATTEMPT_MS` is deliberately NOT the host
+// CLI's 500 ms any more: measured device service time for one admin command is
+// ~1 s, so 500 ms retried every healthy read (see `command-pacing.js`'s
+// `FAST_ATTEMPT_MS` doc comment for the full measurement). The total budget
+// still mirrors `Session::new`'s 10 s, but with the longer attempt and the
+// busy-device wait it now permits at most a handful of sends instead of ~20.
+// Flash-bound commands use `command-pacing.js`'s longer budget instead; the
 // constructor overrides below still replace this fast pair (tests rely on
-// that), while the flash pair has its own overrides.
-const RETRY_ATTEMPT_MS = 500;
+// that).
+const RETRY_ATTEMPT_MS = FAST_ATTEMPT_MS;
 const RETRY_TOTAL_MS = 10_000;
 const FRAME_TIMEOUT_MS = 5_000;
 
-// `queryDeviceInfo()`'s own budget, deliberately far below the session's
-// `RETRY_TOTAL_MS`: firmware that predates `FRAME_QUERY_DEVICE_INFO` answers
-// SILENCE once provisioned (`admin_server`'s unknown-frame arm emits no reply),
-// so waiting the full 10 s to learn "no answer" would make every
-// `queryAndRender()` against an older device look hung. Mirrors
-// `DEVICE_INFO_ATTEMPT_MS`/`DEVICE_INFO_TOTAL_MS` (`host/src/session.rs`).
-// Passed through the same bounded `#sendFrame`/`#recvUntilExpected` machinery
-// as every other command — never around it.
-export const DEVICE_INFO_ATTEMPT_MS = 400;
-export const DEVICE_INFO_TOTAL_MS = 1_500;
+// `queryDeviceInfo()`'s optional short probe budget lives in
+// `command-pacing.js` with the other per-command budgets (see that module's
+// `DEVICE_INFO_ATTEMPT_MS` doc comment for why it is 2 s/2.5 s rather than the
+// host CLI's 400 ms/1.5 s). It is passed through the same bounded
+// `#sendFrame`/`#recvUntilExpected` machinery as every other command — never
+// around it.
 
 /**
  * Upper bound on any legitimate provisioning frame payload — used only by
@@ -404,8 +417,9 @@ const OPEN_TIMEOUT_MS = 10_000;
  * waiting for data for the whole window (`#readNext`); when the session is
  * simply idle — no command in flight — the same underlying read is re-raced
  * instead, because an idle serial line is healthy and must not be declared
- * dead. Chosen well above every per-command timer (`RETRY_ATTEMPT_MS` 500 ms
- * is what normally notices a missing reply) but short enough that a dead
+ * dead. Chosen well above every per-command timer (`RETRY_ATTEMPT_MS` 2 s is
+ * what normally notices a missing reply, and the between-command settle wait
+ * is capped at 4 s and explicitly excluded) but short enough that a dead
  * handle is named in seconds rather than hanging the tab. A command that has
  * received a boot banner but no frame is diagnosed by this same guard once
  * its silence reaches the bound.
@@ -597,6 +611,17 @@ export class ProvisionerSession {
   #flashTotalMs;
   #streamReactionMs;
   #streamTotalMs;
+  /**
+   * Between-command settle policy (see `command-pacing.js`'s
+   * `decideLinkSettled`). `#settleQuietMs` is how long the link must be
+   * byte-silent; `#settleTimeoutMs` bounds the wait for known duplicate
+   * replies; `#deviceBusyWaitMs` is the pause before re-sending a read whose
+   * first attempt went unanswered. Production uses the module constants;
+   * tests shorten them.
+   */
+  #settleQuietMs;
+  #settleTimeoutMs;
+  #deviceBusyWaitMs;
 
   // ── Diagnostic mode (hash-gated) — inactive unless a sink is installed ──
 
@@ -621,10 +646,33 @@ export class ProvisionerSession {
   #bytesThisCommand = 0;
   /** Complete frames decoded since the CURRENT command started (reset at entry). */
   #framesThisCommand = 0;
+  /**
+   * When a byte last arrived from the device (`Date.now()`); set at connect and
+   * on every `#readLoop` chunk. This is the traffic-only clock the
+   * between-command settle rule uses: no byte for `#settleQuietMs` is half of
+   * "the device has caught up".
+   */
+  #lastRxAt = 0;
+  /**
+   * Number of DUPLICATE request copies the command that just finished still
+   * owes a reply for: every `#sendFrame` it made beyond the one whose reply it
+   * consumed (`sends - 1`). The next command's settle gate waits until this
+   * many extra recognized frames have arrived (or `#settleTimeoutMs` passes),
+   * so a retried command's late copies cannot queue up behind the next one.
+   * Zero for the healthy single-send path.
+   */
+  #pendingDuplicateSends = 0;
   /** Number of `#sendRecvWithRetry` calls currently in flight (0 or 1 normally). */
   #commandDepth = 0;
   /** When the oldest in-flight command started; 0 when `#commandDepth === 0`. */
   #commandStartedAt = 0;
+  /**
+   * True while `#settleAfterCommand` is deliberately idling between commands.
+   * The read-stall guard checks this: a settle wait is a healthy idle period,
+   * not a command waiting on a possibly-dead link, so it must not be the thing
+   * that declares the link dead. `#awaitLinkSettled` has its own bound.
+   */
+  #settling = false;
   /** Latched once re-enumeration has been reported, so it is said once. */
   #reenumerationReported = false;
   /** `disconnect()` idempotence: concurrent callers share one teardown. */
@@ -639,15 +687,17 @@ export class ProvisionerSession {
   #fatalLinkErrorHandler = null;
 
   /**
-   * @param {{retryAttemptMs?: number, retryTotalMs?: number, frameTimeoutMs?: number, readStallTimeoutMs?: number, reenumerationWindowMs?: number, flashAttemptMs?: number, flashTotalMs?: number, streamReactionMs?: number, streamTotalMs?: number}} [opts]
+   * @param {{retryAttemptMs?: number, retryTotalMs?: number, frameTimeoutMs?: number, readStallTimeoutMs?: number, reenumerationWindowMs?: number, flashAttemptMs?: number, flashTotalMs?: number, streamReactionMs?: number, streamTotalMs?: number, settleQuietMs?: number, settleTimeoutMs?: number, deviceBusyWaitMs?: number}} [opts]
    *   Overrides for this session's retry/timeout/link-health budgets.
    *   `retryAttemptMs`/`retryTotalMs` are the READ-ONLY command budgets;
    *   `flashAttemptMs`/`flashTotalMs` replace them for flash-bound commands,
    *   and `streamReactionMs`/`streamTotalMs` bound the one-shot history
-   *   export. Tests only — production code (`provisioner.js`) always
-   *   constructs `new ProvisionerSession()` with no arguments and gets the
-   *   real module constants (`RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS`/
-   *   `FRAME_TIMEOUT_MS` plus `command-pacing.js`'s flash/stream values).
+   *   export. `settleQuietMs`/`settleTimeoutMs`/`deviceBusyWaitMs` are the
+   *   between-command and busy-device timings. Tests only — production code
+   *   (`provisioner.js`) always constructs `new ProvisionerSession()` with no
+   *   arguments and gets the real module constants (`command-pacing.js`'s
+   *   fast/flash/stream/settle values plus
+   *   `DEVICE_INFO_ATTEMPT_MS`/`DEVICE_INFO_TOTAL_MS`'s call-site override).
    */
   constructor({
     retryAttemptMs = RETRY_ATTEMPT_MS,
@@ -659,6 +709,9 @@ export class ProvisionerSession {
     flashTotalMs = FLASH_TOTAL_MS,
     streamReactionMs = STREAM_REACTION_MS,
     streamTotalMs = STREAM_TOTAL_MS,
+    settleQuietMs = SETTLE_QUIET_MS,
+    settleTimeoutMs = SETTLE_MAX_WAIT_MS,
+    deviceBusyWaitMs = DEVICE_BUSY_WAIT_MS,
   } = {}) {
     this.#retryAttemptMs = retryAttemptMs;
     this.#retryTotalMs = retryTotalMs;
@@ -669,6 +722,9 @@ export class ProvisionerSession {
     this.#flashTotalMs = flashTotalMs;
     this.#streamReactionMs = streamReactionMs;
     this.#streamTotalMs = streamTotalMs;
+    this.#settleQuietMs = settleQuietMs;
+    this.#settleTimeoutMs = settleTimeoutMs;
+    this.#deviceBusyWaitMs = deviceBusyWaitMs;
   }
 
   /** Whether this browser exposes the Web Serial API at all. */
@@ -879,6 +935,9 @@ export class ProvisionerSession {
     this.#framesThisCommand = 0;
     this.#commandDepth = 0;
     this.#commandStartedAt = 0;
+    this.#settling = false;
+    this.#lastRxAt = this.#connectedAt;
+    this.#pendingDuplicateSends = 0;
     this.#reenumerationReported = false;
     this.#diagEvent("CONNECT", `port.open({ baudRate: ${BAUD_RATE} }) resolved`);
     if (this.#diagSink !== null) {
@@ -1074,6 +1133,9 @@ export class ProvisionerSession {
     this.#framesThisCommand = 0;
     this.#commandDepth = 0;
     this.#commandStartedAt = 0;
+    this.#settling = false;
+    this.#lastRxAt = 0;
+    this.#pendingDuplicateSends = 0;
     this.#reenumerationReported = false;
     this.#rejectAllWaiters(new Error("session disconnected"));
   }
@@ -1502,8 +1564,11 @@ export class ProvisionerSession {
     try {
       await this.#sendAndExpectOk(FRAME_SET_PIN, payload);
     } finally {
-      // Scrub the PIN bytes from our buffer now that no retry can re-send it.
+      // Scrub the PIN bytes from our buffer now that no retry can re-send it,
+      // then let the link settle: this command bypasses `#exclusive`, so its
+      // settle gate lives here rather than in that queue's finally.
       payload.fill(0);
+      await this.#settleAfterCommandQuietly();
     }
   }
 
@@ -1563,7 +1628,13 @@ export class ProvisionerSession {
    * hold an in-memory copy hydrated at boot).
    */
   async clearHistory() {
-    await this.#sendAndExpectOk(FRAME_CLEAR_HISTORY, new Uint8Array(0));
+    try {
+      await this.#sendAndExpectOk(FRAME_CLEAR_HISTORY, new Uint8Array(0));
+    } finally {
+      // Bypasses `#exclusive` (see that method's doc comment), so its settle
+      // gate runs here.
+      await this.#settleAfterCommandQuietly();
+    }
   }
 
   /**
@@ -1745,6 +1816,11 @@ export class ProvisionerSession {
     try {
       return await fn();
     } finally {
+      // Hold the queue until the device has caught up with this command: no
+      // outstanding duplicate copies, no bytes for the quiet window. The next
+      // command cannot send before this returns, which is what prevents the
+      // observed EXPORT_HISTORY-behind-duplicates backlog.
+      await this.#settleAfterCommandQuietly();
       this.#commandDepth = Math.max(0, this.#commandDepth - 1);
       if (this.#commandDepth === 0) {
         this.#commandStartedAt = 0;
@@ -1754,21 +1830,23 @@ export class ProvisionerSession {
   }
 
   /**
-   * Start a fresh top-level command: perform the between-command frame
-   * hygiene, then reset every per-command counter/buffer.
+   * Start a fresh top-level command: drain any frames left by earlier traffic,
+   * then reset every per-command counter/buffer.
    *
    * FRAME HYGIENE RULE: `#exclusive` guarantees no command is mid-exchange
-   * when this runs, so any COMPLETE well-formed response frame already sitting
-   * in `#accBuf` cannot belong to the frame about to be sent — it is a stray
-   * reply to an earlier command (typically a duplicate answer to a retried
-   * attempt, still draining over USB). Those frames are drained through the
-   * normal resync/decode path and counted/discarded BEFORE the clear, so a
-   * late duplicate can never be mistaken for this command's answer. Any
-   * trailing partial frame/noise is from that same earlier traffic and is
-   * discarded with the rest of the buffer (the old wholesale clear). Unknown
-   * frame types are discarded here too, because between commands they are
-   * equally old traffic; during a wait they are still fatal protocol
-   * corruption (`stray-frame.js`).
+   * when this runs, so any COMPLETE well-formed response frame still drained
+   * here belongs to earlier traffic, not to the frame about to be sent. Those
+   * frames are counted/discarded BEFORE the clear, so a late duplicate can
+   * never be mistaken for this command's answer. Any trailing partial
+   * frame/noise is from that same earlier traffic and is discarded with the
+   * rest of the buffer (the old wholesale clear). Unknown frame types are
+   * discarded here too, because between commands they are not this command's
+   * desync; during a wait they are still fatal protocol corruption
+   * (`stray-frame.js`).
+   *
+   * The between-command pacing itself is `#settleAfterCommand`, run when the
+   * PREVIOUS command's exchange finishes — this hook only cleans up whatever
+   * arrived while the page was idle afterward.
    *
    * The IN-WAIT tolerance is unchanged: recognized-but-unexpected frames that
    * arrive while a command is waiting are discarded up to
@@ -1829,6 +1907,182 @@ export class ProvisionerSession {
       overflowed: frames > MAX_STRAY_FRAMES,
       residualBytes: this.#accBuf.length,
     };
+  }
+
+  /**
+   * SETTLE RULE — wait until the command that just completed has fully drained
+   * before the next one may be issued.
+   *
+   * The physical link and the device's single admin thread allow exactly one
+   * request/response exchange at a time. Issuing the next frame as soon as the
+   * previous reply lands is what built the observed 22 s backlog: the page sent
+   * a retry every 500 ms while the device needed ~1 s per command, so every
+   * command queued 2-3 copies ahead of the next, and an EXPORT_HISTORY sent
+   * once at 13:25:36.900 waited behind a QUERY_ROOMS duplicate from 13:25:14.
+   *
+   * This runs at the END of every command (in `#exclusive`'s finally, or at the
+   * end of the two commands that deliberately bypass that queue), so the next
+   * command cannot start sending until BOTH:
+   *
+   *   1. every duplicate copy the finished command sent (`sends - 1`) has
+   *      produced a recognized reply, counted from the traffic itself; and
+   *   2. no byte at all has arrived for `#settleQuietMs`.
+   *
+   * That is the traffic-only definition of "the device has caught up": there is
+   * no device-side idle signal to ask for, but the page knows exactly how many
+   * copies it put on the wire and the device services them strictly in order,
+   * so once all known copies have been answered and the line has been silent
+   * through a full close-out window, nothing older can still be queued. The
+   * wait is bounded by `#settleTimeoutMs`; if a copy was dropped, the session
+   * logs SETTLE overdue and proceeds rather than stalling the page (the
+   * existing stray-frame tolerance absorbs any very late arrival).
+   *
+   * Never throws for a slow/dropped duplicate; a latched fatal link error is
+   * re-thrown immediately (there is nothing to settle). While waiting, the
+   * read-stall guard is suspended: a settle wait is a deliberate idle period,
+   * not a command waiting on a possibly-dead link.
+   */
+  async #settleAfterCommand() {
+    if (this.#fatalError) {
+      this.#pendingDuplicateSends = 0;
+      return;
+    }
+    this.#settling = true;
+    try {
+      const settle = await this.#awaitLinkSettled();
+      if (this.#diagSink === null) {
+        return;
+      }
+      if (settle.verdict === SETTLE_OVERDUE && settle.pendingDuplicates > 0) {
+        this.#diagEvent(
+          "SETTLE",
+          `overdue after ${settle.waitedMs} ms with ${settle.pendingDuplicates} duplicate reply(ies) still ` +
+            `outstanding — allowing the next command (a dropped duplicate must not stall the page)`
+        );
+      } else if (settle.verdict === SETTLE_OVERDUE) {
+        this.#diagEvent(
+          "SETTLE",
+          `the line is still delivering bytes after ${settle.waitedMs} ms with no duplicate copies ` +
+            `outstanding — allowing the next command (a chatty log stream must not stall the page)`
+        );
+      } else if (settle.duplicatesDrained > 0) {
+        const copies = settle.duplicatesDrained === 1 ? "copy" : "copies";
+        this.#diagEvent(
+          "SETTLE",
+          `drained ${settle.duplicatesDrained} duplicate ${copies} from earlier traffic; link quiet for ` +
+            `${settle.quietMs} ms (settled in ${settle.waitedMs} ms)`
+        );
+      }
+    } finally {
+      this.#pendingDuplicateSends = 0;
+      this.#settling = false;
+    }
+  }
+
+  /**
+   * Run `#settleAfterCommand`, logging (never propagating) a fatal link error
+   * discovered while waiting. Used from `finally` blocks so the original
+   * command's success/failure is never replaced by a settle-time error; the
+   * latched `#fatalError` still fails every later command fast.
+   */
+  async #settleAfterCommandQuietly() {
+    try {
+      await this.#settleAfterCommand();
+    } catch (err) {
+      this.#diagError("settle", err);
+    }
+  }
+
+  /**
+   * Wait until the command that just finished is fully settled (see
+   * `#settleAfterCommand`'s SETTLE RULE), draining every complete frame that
+   * arrives while waiting and classifying it as old traffic. Returns the
+   * evidence the caller logs; never returns before `decideLinkSettled` says
+   * SETTLED or OVERDUE.
+   *
+   * Frames are extracted through the normal resync/decode path, so log noise
+   * and partial-frame residue are handled exactly as during a command. The
+   * drain is capped at `MAX_STRAY_FRAMES` for the same reason the in-wait
+   * tolerance is: a device replaying frames while otherwise idle must not turn
+   * command completion into an unbounded scan; any remainder is cleared by the
+   * next `#beginCommand`.
+   */
+  async #awaitLinkSettled() {
+    const startedAt = Date.now();
+    const duplicateCopies = this.#pendingDuplicateSends;
+    // Bound the wait by what is actually outstanding: one service quantum plus
+    // one quiet window per duplicate copy, capped by the configured maximum.
+    // With no duplicates this is just the quiet window, so unrelated log
+    // chatter cannot hold the next command for the full cap.
+    const maxWaitMs = Math.min(
+      this.#settleTimeoutMs,
+      settleMaxWaitMs({
+        pendingDuplicateReplies: duplicateCopies,
+        quietMs: this.#settleQuietMs,
+        busyWaitMs: this.#deviceBusyWaitMs,
+        capMs: this.#settleTimeoutMs,
+      })
+    );
+    const deadline = startedAt + maxWaitMs;
+    let frames = 0;
+    let recognized = 0;
+    let unrecognized = 0;
+    let duplicatesDrained = 0;
+    while (true) {
+      if (this.#fatalError) {
+        throw this.#fatalError;
+      }
+      if (frames < MAX_STRAY_FRAMES) {
+        const frame = this.#tryExtractFrame();
+        if (frame) {
+          frames += 1;
+          if (isRecognizedResponseFrame(frame.frameType, ALL_RSP_FRAME_TYPES)) {
+            recognized += 1;
+            if (duplicatesDrained < duplicateCopies) {
+              duplicatesDrained += 1;
+            }
+          } else {
+            unrecognized += 1;
+          }
+          continue;
+        }
+      }
+      const now = Date.now();
+      const pendingDuplicates = Math.max(0, duplicateCopies - duplicatesDrained);
+      const verdict = decideLinkSettled({
+        nowMs: now,
+        lastTrafficAtMs: this.#lastRxAt,
+        pendingDuplicateReplies: pendingDuplicates,
+        quietMs: this.#settleQuietMs,
+        waitStartedAtMs: startedAt,
+        maxWaitMs,
+      });
+      if (verdict === SETTLE_SETTLED || verdict === SETTLE_OVERDUE) {
+        return {
+          verdict,
+          frames,
+          recognized,
+          unrecognized,
+          duplicatesDrained,
+          pendingDuplicates,
+          waitedMs: now - startedAt,
+          quietMs: now - this.#lastRxAt,
+          overflowed: frames >= MAX_STRAY_FRAMES,
+          residualBytes: this.#accBuf.length,
+        };
+      }
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        // Let the next pass observe the deadline and return OVERDUE.
+        continue;
+      }
+      // With known copies outstanding, poll in bounded slices so the deadline
+      // is noticed even if the device never answers; with none outstanding,
+      // sleep exactly the quiet time still missing (data wakes us early).
+      const quietRemaining = this.#settleQuietMs - (now - this.#lastRxAt);
+      const slice = pendingDuplicates > 0 ? SETTLE_POLL_MS : Math.max(1, quietRemaining);
+      await this.#waitForDataOrTimeout(Math.min(remaining, slice));
+    }
   }
 
   /**
@@ -2050,7 +2304,7 @@ export class ProvisionerSession {
    * PER-COMMAND BUDGETS: `budget` is normally `null`; the budget is then
    * selected by `command-pacing.js` from `frameType` — fast for read-only
    * queries, longer for flash-bound mutating commands, with the mutating
-   * backoff applied between retries. An explicit `budget` object (used by
+   * backoff / read busy wait applied between retries. An explicit `budget` object (used by
    * `queryDeviceInfo`'s optional short probe) overrides the selected
    * attempt/overall deadlines without bypassing any of the machinery above —
    * `#sendFrame`'s write bound, `#recvUntilExpected`'s read bound, and the
@@ -2074,6 +2328,9 @@ export class ProvisionerSession {
         `frame 0x${hex2(frameType)} is a streaming command and must be sent once, not retried`
       );
     }
+    // Drain residue from earlier traffic and start a fresh command's counters.
+    // (Between-command PACING happened at the end of the previous command —
+    // see `#settleAfterCommand`.)
     this.#beginCommand(frameType);
     // Per-call overrides for the OPTIONAL device-info probe; every other
     // command uses the per-command budget selected above.
@@ -2089,6 +2346,9 @@ export class ProvisionerSession {
       this.#commandStartedAt = overallStart;
     }
     let attempt = 0;
+    // How many actual frame writes this command completed. Used only to tell
+    // the next command how many duplicate request copies still owe a reply.
+    let sendsCompleted = 0;
     try {
       while (true) {
         if (this.#fatalError) {
@@ -2098,8 +2358,28 @@ export class ProvisionerSession {
         this.#diagAttempt(attempt, overallStart, frameType);
         try {
           await this.#sendFrame(frameType, payload);
+          sendsCompleted += 1;
           return await this.#recvUntilExpected(attemptMs, isExpected, label);
         } catch (err) {
+          // A first attempt that misses its budget means the device is BUSY,
+          // not that the frame was lost: on this hardware every admin command
+          // costs ~1 s of NVS work. Name it explicitly (the exact
+          // `DEVICE busy: <command> unanswered after N ms` line operators are
+          // told to look for), then wait a full service quantum below. The
+          // budget itself is never shortened — the following command gets the
+          // same attempt/total pair as this one.
+          const backoffMs = retryBackoffMs(kind, attempt);
+          const waitMs = retryWaitMs(kind, backoffMs, { busyWaitMs: this.#deviceBusyWaitMs });
+          if (!this.#fatalError && attempt === 1 && this.#diagSink !== null) {
+            this.#diag(
+              formatEvent(
+                Date.now(),
+                deviceBusyNotice({ command: label, attemptMs }),
+                `— waiting ${waitMs} ms for the device to catch up before retrying ` +
+                  `(frame 0x${hex2(frameType)}; budget unchanged)`
+              )
+            );
+          }
           if (this.#fatalError || Date.now() >= overallDeadline) {
             throw this.#withRebootContext(err);
           }
@@ -2111,24 +2391,27 @@ export class ProvisionerSession {
           if (suspicion) {
             throw this.#withRebootContext(suspicion);
           }
-          // Back off before re-sending a MUTATING frame: the device applies a
-          // frame it receives even when its reply arrives too late for the
-          // previous attempt, so immediately repeating a persisting command
-          // can queue another NVS/flash write for work already done. Read-only
-          // commands keep their old immediate retry (backoff 0). If the next
-          // backoff would reach the overall deadline, stop now rather than
-          // start an attempt with no room for its own reply.
-          const backoffMs = retryBackoffMs(kind, attempt);
-          if (Date.now() + backoffMs >= overallDeadline) {
+          // Wait before re-sending. Flash-bound frames keep their mutating
+          // backoff (the device applies a frame it receives even when its
+          // reply arrives too late, so repeating a persisting command can
+          // queue another NVS/flash write); read-only frames now wait the
+          // measured service quantum too, because a duplicate read is another
+          // NVS-heavy handler run that delays everything behind it. If the
+          // wait would reach the overall deadline, stop now rather than start
+          // an attempt with no room for its own reply.
+          if (Date.now() + waitMs >= overallDeadline) {
             throw this.#withRebootContext(err);
           }
-          if (backoffMs > 0) {
+          if (waitMs > 0) {
             this.#diagEvent(
               "RETRY",
-              `backing off ${backoffMs} ms after failed attempt ${attempt} for frame ` +
-                `0x${hex2(frameType)} (mutating frame; avoids duplicate flash work)`
+              kind === COMMAND_FLASH
+                ? `backing off ${waitMs} ms after failed attempt ${attempt} for frame ` +
+                    `0x${hex2(frameType)} (mutating frame; avoids duplicate flash work)`
+                : `waiting ${waitMs} ms after failed attempt ${attempt} for frame ` +
+                    `0x${hex2(frameType)} (read; device busy — no faster retry)`
             );
-            await this.#sleepBounded(backoffMs);
+            await this.#sleepBounded(waitMs);
             if (this.#fatalError) {
               throw this.#withRebootContext(this.#fatalError);
             }
@@ -2147,6 +2430,16 @@ export class ProvisionerSession {
         }
       }
     } finally {
+      // The reply this command consumed answers exactly one of the copies it
+      // sent; every other copy is a duplicate whose reply may still be queued
+      // on the device. This command's end-of-command settle waits for them
+      // (bounded) before the next one may send, so duplicate traffic can never
+      // accumulate into the observed multi-second backlog. On a total failure this still counts
+      // only EXTRA copies (`sends - 1`), not the unanswered first one: a probe
+      // the firmware deliberately ignores (e.g. QUERY_DEVICE_INFO on older
+      // firmware) must not make the following command wait for a reply that
+      // will never come.
+      this.#pendingDuplicateSends = Math.max(0, sendsCompleted - 1);
       this.#commandDepth = Math.max(0, this.#commandDepth - 1);
       if (this.#commandDepth === 0) {
         this.#commandStartedAt = 0;
@@ -2474,6 +2767,7 @@ export class ProvisionerSession {
           throw err;
         }
         const commandHasWaited =
+          !this.#settling &&
           this.#commandDepth > 0 &&
           this.#commandStartedAt !== 0 &&
           Date.now() - this.#commandStartedAt >= this.#readStallTimeoutMs;
@@ -2505,6 +2799,7 @@ export class ProvisionerSession {
           this.#bytesArrivedThisAttempt += value.length;
           this.#bytesSinceConnect += value.length;
           this.#bytesThisCommand += value.length;
+          this.#lastRxAt = Date.now();
           this.#diagRx(value);
           this.#notifyWaiters();
         }

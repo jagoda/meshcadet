@@ -694,7 +694,11 @@ async function retryOnDroppedFirstResponse() {
   });
   installFakeGlobals(port);
 
-  const session = new ProvisionerSession();
+  // The 500 ms attempt window is pinned explicitly here: production now uses a
+  // 2 s attempt (above the device's measured ~1 s service time), but this
+  // scenario's whole point is a reply that straddles a deliberately short
+  // attempt boundary.
+  const session = new ProvisionerSession({ retryAttemptMs: 500 });
   await session.connect();
 
   const { status, identity } = await session.queryStatus();
@@ -749,7 +753,11 @@ async function staleRetryDuplicateDoesNotDesyncNextCommand() {
   });
   installFakeGlobals(port);
 
-  const session = new ProvisionerSession();
+  // The 500 ms attempt window is pinned explicitly here: production now uses a
+  // 2 s attempt (above the device's measured ~1 s service time), but this
+  // scenario's whole point is a reply that straddles a deliberately short
+  // attempt boundary.
+  const session = new ProvisionerSession({ retryAttemptMs: 500 });
   await session.connect();
 
   const { status, identity } = await session.queryStatus();
