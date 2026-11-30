@@ -20,8 +20,8 @@
 // scrubbed from this module's own buffer after send and never logged, and
 // exported history (which surfaces private message text) is returned to the
 // caller only — this module never persists, transmits, or logs it. The one
-// explicit exception is the opt-in diagnostic sink installed by the page's
-// "Enable diagnostic log" checkbox (`enableDiagnostics`), which records every
+// explicit exception is the developer-only diagnostic sink installed by the
+// page's `#diagnostic_log` fragment (`enableDiagnostics`), which records every
 // raw received chunk by design; the page warns about it, and a history export
 // must not be run in that mode.
 //
@@ -542,14 +542,14 @@ export class ProvisionerSession {
   #readStallTimeoutMs;
   #reenumerationWindowMs;
 
-  // ── Diagnostic mode (checkbox) — inactive unless a sink is installed ──
+  // ── Diagnostic mode (hash-gated) — inactive unless a sink is installed ──
 
   /**
-   * Sink for opt-in diagnostic lines (`provisioner.js`'s `<pre>`). `null`
-   * unless `enableDiagnostics()` has been called, and every hook below
+   * Sink for developer-only diagnostic lines (`provisioner.js`'s `<pre>`).
+   * `null` unless `enableDiagnostics()` has been called, and every hook below
    * checks this BEFORE doing any formatting or taking a timestamp, so the
-   * default (checkbox unticked) path is unchanged: no extra clock reads, no
-   * extra calls, no extra output.
+   * default (`#diagnostic_log` absent) path is unchanged: no extra clock
+   * reads, no extra calls, no extra output.
    */
   #diagSink = null;
 
@@ -622,12 +622,12 @@ export class ProvisionerSession {
     return this.#port;
   }
 
-  // ── Opt-in diagnostic surface (page checkbox) ─────────────────────────
+  // ── Developer-only diagnostic surface (page hash gate) ───────────────
 
   /**
    * Install the sink diagnostic lines are appended to and turn diagnostic
-   * hooks on. Called by `provisioner.js` only when the page's diagnostic
-   * checkbox is ticked. Passing `null` disables the hooks again.
+   * hooks on. Called by `provisioner.js` only when the page URL fragment is
+   * exactly `#diagnostic_log`. Passing `null` disables the hooks again.
    *
    * Nothing in the protocol path branches on diagnostic mode: the hooks only
    * *observe* and format. The one safety-relevant behavior that works with or
@@ -805,7 +805,7 @@ export class ProvisionerSession {
    * ── Evidence, not another theory ──
    *
    * This method still does exactly `open()` and nothing else. The page's
-   * diagnostic checkbox now logs every received byte (text + hex) and the
+   * `#diagnostic_log` mode logs every received byte (text + hex) and the
    * `getSignals()` sample taken immediately after `open()`, and offers manual
    * "Reset into app"/"Release lines only" actions — see
    * `provisioner/diag-log.js` and `provisioner.js`.
@@ -864,8 +864,8 @@ export class ProvisionerSession {
    * no recovery but a page reload. A timeout here still lets teardown
    * proceed: the reader/writer locks are released and `port.close()` is
    * still attempted, so the page never keeps a stale claim just because one
-   * step did not acknowledge. Every step's result is logged to the opt-in
-   * diagnostic log (and failures still go to `console.warn`, as before), so
+   * step did not acknowledge. Every step's result is logged to the diagnostic
+   * log (and failures still go to `console.warn`, as before), so
    * a user can tell "close acknowledged" from "close timed out — close the
    * tab if the port does not come back".
    */
@@ -1434,8 +1434,8 @@ export class ProvisionerSession {
    * it never logs, persists, or transmits them. The caller must keep them
    * client-side (see `provisioner.js`'s explicit user-initiated download).
    *
-   * The opt-in diagnostic sink is the one exception at the page level (it
-   * logs every raw received chunk when enabled, by design); `provisioner.js`
+   * The developer-only diagnostic sink is the one exception at the page level
+   * (it logs every raw received chunk when enabled, by design); `provisioner.js`
    * warns about it, and this method's own code never routes entries to it.
    */
   async exportHistory() {
@@ -2230,7 +2230,7 @@ export class ProvisionerSession {
     }
   }
 
-  // ── Opt-in diagnostic hooks (all no-ops without a sink) ─────────────────
+  // ── Developer-only diagnostic hooks (all no-ops without a sink) ─────────
 
   #diag(line) {
     const sink = this.#diagSink;

@@ -161,9 +161,10 @@ ok(!usesStorageApi(provisionerJs, "sessionStorage"), "provisioner.js never calls
 ok(!usesStorageApi(provisionerHtml, "localStorage"), "provisioner.html never calls the localStorage API");
 ok(!usesStorageApi(provisionerHtml, "sessionStorage"), "provisioner.html never calls the sessionStorage API");
 
-// No URL/history manipulation anywhere on the page at all — categorically
+// No URL/history manipulation in these two files at all — categorically
 // forecloses "no URL/query param" leakage for the admin PIN (or any other
-// secret this page touches).
+// secret this page touches). The developer-only `diag-flag.js` module reads
+// `location.hash` and nothing else; see its own test.
 for (const [label, source] of [
   ["provisioner.js", provisionerJs],
   ["provisioner.html", provisionerHtml],

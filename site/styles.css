@@ -734,10 +734,10 @@ a {
   word-break: break-all;
 }
 
-/* Opt-in diagnostic log (checkbox in section 1): scrollable, wraps rather
-   than forcing a horizontal scroll, and bounded so a long run cannot push the
-   rest of the page away. Every RX chunk is shown as text + hex, so pre-wrap
-   plus anywhere-wrapping is deliberate. */
+/* Developer-only diagnostic log (the #diagnostic_log hash gate): scrollable,
+   wraps rather than forcing a horizontal scroll, and bounded so a long run
+   cannot push the rest of the page away. Every RX chunk is shown as text +
+   hex, so pre-wrap plus anywhere-wrapping is deliberate. */
 .diag-log {
   margin: 12px 0 0;
   padding: 12px;

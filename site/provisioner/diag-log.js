@@ -1,5 +1,6 @@
-// diag-log.js — pure text formatting for the provisioner page's opt-in
-// diagnostic log (the "Enable diagnostic log" checkbox in section 1).
+// diag-log.js — pure text formatting for the provisioner page's developer-only
+// diagnostic log (enabled by the exact `#diagnostic_log` URL fragment; see
+// diag-flag.js).
 //
 // Deliberately dependency-free and DOM-free: this module turns a timestamp,
 // a direction/event label and (for received bytes) a `Uint8Array` into one

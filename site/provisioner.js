@@ -35,12 +35,13 @@
 // an explicit "Download transcript" click, never auto-downloaded and never
 // console-logged.
 //
-// One explicit, off-by-default exception exists for the connect-wedge
-// investigation: the "Enable diagnostic log" checkbox logs every raw
-// RECEIVED chunk (text + hex) to an on-page <pre>. It records no outgoing
-// payload, so PINs, guest passwords and channel secrets are still never
-// logged; it CAN capture exported history text, so the page warns against
-// using it during a history export.
+// One explicit, developer-only exception exists for the connect-wedge
+// investigation: the exact `#diagnostic_log` page fragment enables an
+// on-page diagnostic log that records every raw RECEIVED chunk (text + hex)
+// to a <pre>. It records no outgoing payload, so PINs, guest passwords and
+// channel secrets are still never logged; it CAN capture exported history
+// text, so the page warns against using it during a history export. The flag
+// is read once at load; see provisioner/diag-flag.js.
 
 import {
   ProvisionerSession,
@@ -49,6 +50,8 @@ import {
   ReenumerationSuspectedError,
 } from "./provisioner/session.js";
 import { formatError, formatEvent } from "./provisioner/diag-log.js";
+import { readDiagnosticLogHash } from "./provisioner/diag-flag.js";
+import { mountDiagnosticPanel } from "./provisioner/diag-panel.js";
 import { bytesToHex, LOCK_SCREEN_ENABLE } from "./provisioner/codec.js";
 import { buildContactUri, buildRoomUri, cardToUri } from "./provisioner/contact-uri.js";
 import { buildChannelUri } from "./provisioner/channel-uri.js";
@@ -73,11 +76,6 @@ const connectButton = document.getElementById("connect-button");
 const disconnectButton = document.getElementById("disconnect-button");
 const refreshButton = document.getElementById("refresh-button");
 const connectStatus = document.getElementById("connect-status");
-const diagPanel = document.getElementById("diag-panel");
-const diagLogEl = document.getElementById("diag-log");
-const diagEnableCheckbox = document.getElementById("diag-enabled-checkbox");
-const diagResetButton = document.getElementById("diag-reset-button");
-const diagReleaseLinesButton = document.getElementById("diag-release-lines-button");
 const statusPanel = document.getElementById("status-panel");
 const qrPanel = document.getElementById("qr-panel");
 const qrCanvas = document.getElementById("qr-canvas");
@@ -242,47 +240,60 @@ let pendingTranscript = null;
 
 const session = new ProvisionerSession();
 
-// Opt-in diagnostic mode, off by default via the checkbox in section 1.
-// Deliberately NOT read from the page URL: this secret-bearing page's own
-// hygiene tests ban all page-URL handling, so a query-param switch would
-// weaken that categorical guard. The checkbox keeps the default path
-// byte-for-byte unchanged and still captures the very first bytes after
-// Connect, because it is ticked before Connect is clicked.
+// Developer-only diagnostic mode. The ONLY trigger is the exact page URL
+// fragment `#diagnostic_log` (isDiagnosticLogEnabled in diag-flag.js). It is
+// read once at load, just below; a later `hashchange` is deliberately ignored,
+// because enabling mid-session would have to build the panel and install the
+// session sink after the fact, and disabling would have to tear down a live
+// one. Reload to change the switch.
+//
+// With the flag off these stay null and the document contains no diagnostic
+// DOM at all: diag-panel.js's mount function returns before creating a node.
 let diagEnabled = false;
+let diagLogEl = null;
+let diagResetButton = null;
+let diagReleaseLinesButton = null;
 
-function setDiagEnabled(enabled) {
-  diagEnabled = enabled;
-  diagPanel.hidden = !enabled;
-  if (enabled) {
-    session.enableDiagnostics(appendDiagLog);
-    diagResetButton.disabled = !session.isConnected;
-    diagReleaseLinesButton.disabled = !session.isConnected;
-    diagNote(
-      "DIAG",
-      "enabled — the protocol path, timing and retries are unchanged; every received byte is logged (treat this log as private)."
-    );
-    diagNote(
-      "DIAG",
-      "Connect first, then use one diagnostic action at a time. Each click is one experiment; nothing here retries automatically."
-    );
-  } else {
-    session.disableDiagnostics();
-    diagResetButton.disabled = true;
-    diagReleaseLinesButton.disabled = true;
-    diagLogEl.replaceChildren();
+/** Mount the panel and install the session sink, but only with the exact
+ * fragment. Called once at load, before the Web Serial feature gate; with the
+ * flag off `mountDiagnosticPanel` returns null without touching the document. */
+function enableDiagnosticMode() {
+  const ui = mountDiagnosticPanel(document, statusPanel, readDiagnosticLogHash());
+  if (ui === null) {
+    return;
   }
+  diagEnabled = true;
+  diagLogEl = ui.log;
+  diagResetButton = ui.resetButton;
+  diagReleaseLinesButton = ui.releaseLinesButton;
+  session.enableDiagnostics(appendDiagLog);
+  diagResetButton.disabled = true;
+  diagReleaseLinesButton.disabled = true;
+  diagResetButton.addEventListener("click", handleDiagResetIntoApp);
+  diagReleaseLinesButton.addEventListener("click", handleDiagReleaseLines);
+  diagNote(
+    "DIAG",
+    "enabled by #diagnostic_log — the protocol path, timing and retries are unchanged; every received byte is logged (treat this log as private)."
+  );
+  diagNote(
+    "DIAG",
+    "Connect first, then use one diagnostic action at a time. Each click is one experiment; nothing here retries automatically."
+  );
 }
 
 function setStatus(message) {
   connectStatus.textContent = message;
 }
 
-// ── Diagnostic log helpers (diagnostic checkbox only) ─────────────────────
+// ── Diagnostic log helpers (developer hash gate only) ─────────────────────
 
 /** Append one line to the scrollable <pre>, keeping it pinned to the bottom
  * only when the user has not scrolled up to read earlier evidence. Text
  * nodes (never innerHTML): the log contains raw device bytes. */
 function appendDiagLog(line) {
+  if (diagLogEl === null) {
+    return;
+  }
   const nearBottom =
     diagLogEl.scrollHeight - diagLogEl.scrollTop - diagLogEl.clientHeight < 24;
   diagLogEl.appendChild(document.createTextNode(`${line}\n`));
@@ -305,6 +316,13 @@ function isLinkFailure(err) {
   return err instanceof ReenumerationSuspectedError || err instanceof LinkStalledError;
 }
 
+// The diagnostic hash gate is independent of Web Serial support: with the
+// exact fragment the panel is mounted and fully wired even in a browser that
+// cannot connect (its actions then just log "not connected"). The trigger has
+// one meaning, and the no-DOM property is testable without a Web Serial-capable
+// environment.
+enableDiagnosticMode();
+
 // ── Feature gate: Chrome/Edge + HTTPS guidance, mirroring flash.html's
 //    unsupported-browser fallback for esp-web-tools ──────────────────────────
 
@@ -312,9 +330,6 @@ if (!ProvisionerSession.isSupported() || !ProvisionerSession.isSecureContext()) 
   unsupportedPanel.hidden = false;
   connectPanel.hidden = true;
 } else {
-  diagEnableCheckbox.addEventListener("change", () => setDiagEnabled(diagEnableCheckbox.checked));
-  diagResetButton.addEventListener("click", handleDiagResetIntoApp);
-  diagReleaseLinesButton.addEventListener("click", handleDiagReleaseLines);
 
   // A fatal transport failure (dead read/write, read stall, suspected
   // re-enumeration) closes the port and resets the UI from EVERY command's
@@ -498,8 +513,10 @@ async function handleDisconnect(message = "Disconnected.") {
   connectButton.disabled = false;
   disconnectButton.hidden = true;
   refreshButton.hidden = true;
-  diagResetButton.disabled = true;
-  diagReleaseLinesButton.disabled = true;
+  if (diagEnabled) {
+    diagResetButton.disabled = true;
+    diagReleaseLinesButton.disabled = true;
+  }
   statusPanel.hidden = true;
   qrPanel.hidden = true;
   for (const panel of writePanels) {
@@ -569,7 +586,7 @@ async function handleRefresh() {
   await queryAndRender();
 }
 
-// ── Diagnostic actions (diagnostic checkbox only) ─────────────────────────
+// ── Diagnostic actions (developer hash gate only) ────────────────────────
 //
 // Both are manual, one click each, and neither runs from the default connect
 // path. The page deliberately does not chain them or retry them: a sequence

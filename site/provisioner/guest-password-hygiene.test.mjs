@@ -39,9 +39,11 @@
 //     `localStorage`/`sessionStorage` as an actual API call (member access,
 //     not merely a comment mentioning the words — see `usesStorageApi`).
 //   - Neither file ever manipulates the URL/history at all
-//     (`location.`/`URLSearchParams`/`history.push`/`history.replace`) — the
-//     page has no such code path today, so the password (or anything else)
-//     categorically cannot leak into one.
+//     (`location.`/`URLSearchParams`/`history.push`/`history.replace`), so the
+//     password (or anything else) categorically cannot leak into one. The one
+//     page-URL read lives in the separate developer-only `diag-flag.js`
+//     (`location.hash` only, exact `#diagnostic_log` match); its URL surface
+//     is constrained by `diag-flag.test.mjs`.
 //   - `handleAddRoom`'s function body never passes any of the
 //     password-carrying identifiers to a `console.*` call.
 //   - `handleAddRoom` clears `addRoomPassword.value` on EVERY exit path
@@ -169,9 +171,10 @@ ok(!usesStorageApi(provisionerJs, "sessionStorage"), "provisioner.js never calls
 ok(!usesStorageApi(provisionerHtml, "localStorage"), "provisioner.html never calls the localStorage API");
 ok(!usesStorageApi(provisionerHtml, "sessionStorage"), "provisioner.html never calls the sessionStorage API");
 
-// No URL/history manipulation anywhere on the page at all — categorically
+// No URL/history manipulation in these two files at all — categorically
 // forecloses "no URL/query param" leakage for the guest password (or any
-// other secret this page touches).
+// other secret this page touches). The developer-only `diag-flag.js` module
+// reads `location.hash` and nothing else; see its own test.
 for (const [label, source] of [
   ["provisioner.js", provisionerJs],
   ["provisioner.html", provisionerHtml],
