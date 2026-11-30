@@ -34,13 +34,15 @@
 //! MESHCADET_WRITE_RENDER=1 cargo test -p ui_sim --test compose_heltec_picker
 //! ```
 //!
-//! writes `docs/renders/compose-heltec-picker.png` (320x240, picker open,
-//! draft in the strip). It is a review render, not a pixel oracle: the cells
-//! are the synthetic swatches above, so the PNG proves the *layout* (156 px
-//! band, tab row, 5-column grid, toggle state, draft strip) and shows where
-//! colour cells sit, not the device's emoji art. A plain `cargo test` run
-//! never writes it, and `ui_sim/tests/golden/framebuffers.golden` is not
-//! touched by this file.
+//! writes `docs/renders/compose-heltec-picker-probe-synthetic.png` (320x240,
+//! picker open, draft in the strip). It is a review render, not a pixel
+//! oracle: the cells are the synthetic swatches above, so the PNG proves the
+//! *layout* (156 px band, tab row, 5-column grid, toggle state, draft strip)
+//! and shows where colour cells sit, not the device's emoji art. The cells are
+//! deterministic colour swatches standing in for the atlas; a real device
+//! photo/screenshot is still required before this render appears anywhere
+//! user-facing. A plain `cargo test` run never writes it, and
+//! `ui_sim/tests/golden/framebuffers.golden` is not touched by this file.
 //!
 //! One test function per file: Slint allows exactly one `Platform` per
 //! process, and `cargo test` runs one binary's tests in a single process (see
@@ -151,7 +153,7 @@ fn picker_swaps_the_osk_band_and_inserts_on_a_cell_tap() {
     if std::env::var("MESHCADET_WRITE_RENDER").as_deref() == Ok("1") {
         let img = framebuffer_to_rgb_image(&open, WIDTH, HEIGHT);
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../docs/renders/compose-heltec-picker.png");
+            .join("../docs/renders/compose-heltec-picker-probe-synthetic.png");
         std::fs::create_dir_all(out.parent().unwrap()).expect("create docs/renders");
         img.save_with_format(&out, image::ImageFormat::Png)
             .expect("write picker render PNG");
