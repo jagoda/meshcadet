@@ -38,6 +38,19 @@
 // No std dependencies — safe for no_std firmware.
 
 /// Maximum UTF-8 text bytes stored per message (truncated at encode time).
+///
+/// # Boundary-safe truncation, deliberately smaller than the send cap
+/// This is a **storage** budget (72-byte slot, 32 slots per conversation), so
+/// it stays 64 even though the UI send path budgets 120 bytes for the same
+/// message (`firmware_core::ui::tx_text::MAX_UI_MSG_BYTES`). The two limits
+/// deliberately disagree: a sent message can be up to 120 bytes but only its
+/// first 64 bytes are persisted and restored after a reboot. That asymmetry is
+/// a documented product question, not something to "fix" by raising this
+/// constant. What MUST hold is that the 64-byte clamp never cuts through a
+/// UTF-8 sequence: callers clamp with [`crate::truncate_utf8`], which drops a
+/// codepoint that would straddle the limit whole, so a reloaded entry is valid
+/// UTF-8 with no U+FFFD (which the bundled font cannot render — see
+/// [`crate::emoji`]).
 pub const MAX_HISTORY_TEXT_LEN: usize = 64;
 
 /// Maximum number of entries in the ring buffer.
@@ -403,6 +416,56 @@ mod tests {
         let mut blob = [0u8; HISTORY_ENTRY_BLOB_LEN];
         blob[1] = 0xFF; // unrecognised msg_type
         assert!(decode_entry_blob(&blob).is_none());
+    }
+
+    #[test]
+    fn long_multibyte_message_reloads_as_valid_utf8_without_replacement_char() {
+        // 17 × 😀 = 68 bytes: the 64-byte storage cap lands INSIDE the 17th
+        // codepoint (bytes 64..68), the exact 3-in-4 case the brief calls out.
+        // A byte clamp stored bytes 0..64 — 16 whole emoji plus the first byte
+        // of the 17th — and `from_utf8_lossy` on reload then painted a U+FFFD,
+        // which is not in the bundled font (a blank cell).
+        let msg = "😀".repeat(17);
+        let stored = crate::truncate_utf8(msg.as_bytes(), MAX_HISTORY_TEXT_LEN);
+        assert_eq!(stored.len(), 64, "16 whole 4-byte codepoints fit");
+
+        let entry = dm(0x07, 1_700_000_000, stored);
+        let mut blob = [0u8; HISTORY_ENTRY_BLOB_LEN];
+        encode_entry_blob(&entry, &mut blob);
+        let decoded = decode_entry_blob(&blob).expect("slot must decode");
+
+        // Exactly what the boot-time hydrate does to a restored record.
+        let text_len = (decoded.text_len as usize).min(decoded.text.len());
+        let reloaded = std::string::String::from_utf8_lossy(&decoded.text[..text_len]);
+        assert!(
+            !reloaded.contains('\u{FFFD}'),
+            "reload must not synthesize a replacement character: {reloaded:?}"
+        );
+        assert_eq!(reloaded, "😀".repeat(16));
+        // Not merely lossy-clean: the stored bytes are valid UTF-8 outright.
+        core::str::from_utf8(&decoded.text[..text_len]).expect("stored text must be valid UTF-8");
+
+        // Same at the 3-byte/2-byte widths, where the cut would also straddle.
+        for (unit, fill) in [("€", 62usize), ("é", 63usize)] {
+            let msg = std::format!("{}{unit}", "a".repeat(fill));
+            let stored = crate::truncate_utf8(msg.as_bytes(), MAX_HISTORY_TEXT_LEN);
+            assert!(
+                core::str::from_utf8(stored).is_ok(),
+                "{unit:?} must not be split"
+            );
+            assert!(!std::string::String::from_utf8_lossy(stored).contains('\u{FFFD}'));
+            // The straddling codepoint is dropped whole, so only the ASCII
+            // fill is stored — never a partial sequence, never U+FFFD.
+            assert_eq!(stored, "a".repeat(fill).as_bytes());
+        }
+    }
+
+    #[test]
+    fn history_text_cap_keeps_a_codepoint_that_ends_exactly_at_the_limit() {
+        // 16 × 😀 = 64 bytes: the last codepoint ends exactly at the cap.
+        let msg = "😀".repeat(16);
+        let stored = crate::truncate_utf8(msg.as_bytes(), MAX_HISTORY_TEXT_LEN);
+        assert_eq!(stored, msg.as_bytes());
     }
 
     #[test]

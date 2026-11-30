@@ -31,6 +31,13 @@
 //! dirty span maps to an in-frame window" lives here as an exhaustive host
 //! test rather than as a claim about a cross-compiled binary.
 //!
+//! [`tx_text`] belongs to neither class: it is the wire-text budgeting half of
+//! `firmware/src/main.rs`'s `build_ui_dm` / `build_ui_grp_txt` — the 120-byte
+//! on-air text cap (DM body, channel `"<name>: <body>"` prefix included) and
+//! its UTF-8-boundary-safe truncation. The builders are cross-compiled and
+//! their tests never execute, so the policy lives here where the multi-byte
+//! boundary cases can actually be exercised on host.
+//!
 //! # `UiRuntime`'s own pure helpers
 //!
 //! [`MessageRecord`] (the plain conversation-history record `UiRuntime`
@@ -65,6 +72,7 @@ pub mod signal_meter;
 pub mod splash;
 pub mod theme;
 pub mod touch;
+pub mod tx_text;
 pub mod ui_task_boundary;
 
 /// Delivery status of an outbound (`is_ours: true`) [`MessageRecord`] — the
