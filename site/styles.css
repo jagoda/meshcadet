@@ -417,6 +417,10 @@ a {
 }
 
 .screenshot-card {
+  /* `min-width: auto` on a grid item means min-content, so a child image
+     could hold the card wider than its track and overlap its neighbours.
+     Zeroing it lets the card track the column width instead. */
+  min-width: 0;
   margin: 0;
   text-align: center;
 }
@@ -465,21 +469,23 @@ a {
 }
 
 /* Heltec gallery: the frames are portrait 240x320, so the columns are
-   narrower than the landscape grid's. `max-width` caps each image at its
-   native width (no upscaling past 240px) while `max-width: 100%` above still
-   lets them shrink on narrow screens. The one landscape Compose frame keeps
-   its 320px ceiling. */
+   narrower than the landscape grid's. Each image is capped at its native
+   width (no upscaling past 240px) but still shrinks to fit its grid track on
+   narrow screens — `min(native, 100%)`, not a bare `native` px value, which
+   would replace the `max-width: 100%` above (these selectors are more
+   specific) and overflow the track. The one landscape Compose frame keeps
+   its 320px ceiling, also clamped to the track. */
 .screenshot-grid-portrait {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   align-items: start;
 }
 
 .screenshot-grid-portrait .screenshot-card img {
-  max-width: 240px;
+  max-width: min(240px, 100%);
 }
 
 .screenshot-grid-portrait .screenshot-card-landscape img {
-  max-width: 320px;
+  max-width: min(320px, 100%);
 }
 
 .gallery-footnote {
