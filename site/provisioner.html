@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Provision MeshCadet — device status and provisioning over Web Serial</title>
-  <meta name="description" content="Connect a MeshCadet device — LilyGo T-Deck Plus or Heltec WiFi LoRa 32 V4 R2 + TFT kit — over USB, read its live provisioning status, identity, and MeshCore contact QR, manage contacts/channels/room servers/notification defaults/device name, set the admin PIN, and export or clear conversation history — straight from your browser, no toolchain install required. Everything runs client-side; nothing is uploaded." />
+  <title>Provision MeshCadet — T-Deck Plus and Heltec V4</title>
+  <meta name="description" content="Provision a LilyGo T-Deck Plus or Heltec WiFi LoRa 32 V4 R2 + TFT kit running MeshCadet over USB: contacts, channels, PIN, and history, all in your browser." />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -53,13 +53,13 @@
           <p class="eyebrow">Mission Control // Web Provisioner</p>
           <h1>Provision Mesh<span>Cadet</span></h1>
           <p class="tagline">
-            Connect a MeshCadet device over USB — either supported board,
-            the T-Deck Plus or the Heltec V4 R2 + TFT kit — to read its live
-            provisioning status and identity, scan a MeshCore contact QR,
-            manage contacts, channels, room servers, notification defaults,
-            and the device name, set the admin PIN, and export or clear
-            conversation history — straight from your browser. Everything
-            below runs entirely client-side; nothing is sent to a server.
+            Connect a MeshCadet device over USB — either supported board, the
+            LilyGo T-Deck Plus or the Heltec WiFi LoRa 32 V4 R2 + TFT kit — to
+            read its live provisioning status and identity, scan a MeshCore
+            contact QR, and manage contacts, channels, room servers,
+            notification defaults, and the device name. Set the admin PIN, then
+            export or clear conversation history. Everything below runs
+            entirely in your browser; nothing is sent to a server.
           </p>
         </div>
       </div>
@@ -326,7 +326,7 @@
             <input id="add-room-pubkey" class="text-input mono" type="text" placeholder="0123456789abcdef… (64 hex chars)" autocomplete="off" />
             <label class="version-label" for="add-room-name">Name (optional)</label>
             <input id="add-room-name" class="text-input" type="text" placeholder="Lobby" maxlength="64" autocomplete="off" />
-            <label class="version-label" for="add-room-password">Guest password (optional, ≤16 bytes UTF-8 — longer is truncated)</label>
+            <label class="version-label" for="add-room-password">Guest password (optional, ≤15 bytes UTF-8 — longer is truncated)</label>
             <input id="add-room-password" class="text-input mono" type="password" placeholder="••••" autocomplete="off" />
             <p class="muted">
               Handled entirely in this browser and sent straight to the
@@ -366,17 +366,17 @@
           <form id="notif-form" class="inline-form">
             <label class="checkbox-label">
               <input id="notif-visual" type="checkbox" />
-              Visual notifications (screen flash / LED)
+              Visual notifications (backlight blink while the screen is asleep)
             </label>
             <label class="checkbox-label">
               <input id="notif-audible" type="checkbox" />
-              Audible notifications (buzzer / speaker)
+              Audible notifications (speaker or buzzer)
             </label>
             <p class="muted footnote">
-              On the Heltec V4 + TFT kit the audible channel needs the
-              optional kit buzzer module; visual notifications work without
-              it. The firmware cannot detect whether that module is fitted,
-              so a silent Heltec is not evidence either way.
+              On the Heltec V4 the audible channel needs the optional kit buzzer
+              module; visual notifications work without it. The firmware cannot
+              detect whether that module is fitted, so a silent Heltec V4 is not
+              evidence either way.
             </p>
             <div class="cta-row">
               <button id="notif-save-button" class="btn btn-primary" type="submit">Save notification defaults</button>
@@ -422,8 +422,11 @@
         <div class="flash-panel" id="commit-panel" hidden>
           <h2>9. Commit provisioning</h2>
           <p>
-            Persist all of the above to flash. Run this after configuring
-            contacts, channels, and notification defaults.
+            Persist the staged contacts, channels (including which one is the
+            default channel), room servers, notification defaults, and admin
+            PIN to flash. Run this after configuring them. The device name and
+            region are written as you set them, and the lock settings have
+            their own save controls.
           </p>
           <p class="muted">
             <strong>Note:</strong> on a first-boot device, committing reboots

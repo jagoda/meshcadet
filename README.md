@@ -3,11 +3,11 @@
 🌐 **[Project website](https://jagoda.github.io/meshcadet/)**
 
 A polished, deliberately-limited **MeshCore-interop firmware** for the
-**LilyGo T-Deck Plus** and the **Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit**,
+**LilyGo T-Deck Plus** and the **Heltec WiFi LoRa 32 V4 R2 + TFT kit**,
 written in Rust (esp-idf / std, ESP32-S3 / Xtensa).
 
-MeshCadet is a fully compliant [MeshCore](https://github.com/meshcore-dev/MeshCore)
-citizen on the air — it interoperates byte-exact with an existing MeshCore mesh —
+MeshCadet speaks [MeshCore](https://github.com/meshcore-dev/MeshCore)
+byte-exact on the air and interoperates with an existing MeshCore mesh,
 while layering a deliberately constrained policy on top: allowlist-only contacts,
 no advertising or discovery, pull-only telemetry, and a curated emoji set. All of
 that constrained behavior lives in a policy + UI layer on top of a byte-exact
@@ -103,7 +103,7 @@ behavioral contract.
 
 MeshCadet runs on two boards from one protocol and policy layer:
 
-| | LilyGo T-Deck Plus | Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit |
+| | LilyGo T-Deck Plus | Heltec WiFi LoRa 32 V4 R2 + TFT kit |
 |---|---|---|
 | Shape and frame | landscape handheld, 320×240 | portrait module, 240×320; Compose is the one landscape screen |
 | Text entry | physical QWERTY, plus trackball and touch | touch only, with an on-screen QWERTY |
@@ -124,33 +124,38 @@ the PIN-gated admin menu, and the screen lock. What differs is how much of it
 has been **measured** on real hardware, which is what the caveats below
 record.
 
-### Heltec V4 R2 + TFT kit: what to expect
+### Heltec V4: what to expect
 
-- **No battery reporting.** The pack's ADC divider was never measured on
-  this board, so the Heltec build ships a stub that reports an unknown
-  battery status — no percentage, no charging state, no voltage — rather
-  than borrowing the T-Deck's 2:1 divider. One consequence: with no voltage
-  guard, a weak cell can brown out during a transmit.
+- **Battery reporting works on both boards, by different paths.** The T-Deck
+  Plus reads its pack through a 2:1 divider on GPIO4; it has no charge-status
+  pin, so charging is inferred from voltage, and its transmit path has no
+  low-voltage guard. The Heltec V4 reads its pack through a switched
+  390 kΩ/100 kΩ divider on GPIO1, enabled by GPIO37 only while sampling, with
+  unity calibration by default. Once that reading has settled and the device
+  is not on external power, the Heltec V4 blocks transmit below 3.3 V. Neither
+  board has a fuel-gauge IC, and a high-resistance cell can still sag under a
+  PA pulse, so use a supply that can carry the transmit current.
 - **GPS is unverified here.** The shared GPS driver opens the kit's GNSS
-  UART pins on the same boot path as the T-Deck, and the portrait GPS-status
-  screen exists, but no fix has been measured on this board. Treat its
+  UART pins on the same boot path as the T-Deck Plus, and the portrait
+  GPS-status screen exists, but no fix has been measured on this board. Treat its
   output as unproven until it is.
 - **No antenna-attached detection.** Nothing in the firmware can tell
   whether an antenna is fitted, so fit one before the first transmit —
   without it the PA dissipates the reflected power.
 - **Audible notifications need the kit's optional buzzer module.** The kit
-  has no I2S speaker, so the T-Deck's speaker does not apply here — the sound
-  comes from Heltec's buzzer module slotted into one of the expansion box's
+  has no I2S speaker, so the T-Deck Plus's speaker does not apply here — the
+  sound comes from Heltec's buzzer module slotted into one of the expansion box's
   five rear bays (passive piezo, ~4 kHz resonance, ≤ 5 mA at 3 V; driven as
   LEDC PWM on the kit's buzzer line at the notification tone frequency, idle
-  low). With the module fitted, the audible events match the T-Deck's exactly
-  (incoming DM, incoming group message, PIN error, PIN success; the ack and
+  low). With the module fitted, the audible events match the T-Deck Plus's
+  exactly (incoming DM, incoming group message, PIN error, PIN success; the ack and
   telemetry ticks stay muted by default on both boards). **Visual
   notifications do not need it:** with the screen asleep, an incoming message
   pulses the panel's backlight over the black fill, so a unit without the
   module still gives a visible cue. With no module fitted nothing sounds and
   nothing is harmed — the bay's line is a B2B slot, not a load. The firmware
-  only drives that line on the TFT-kit variant: a bare V4 leaves it alone.
+  only drives that line on the TFT-kit variant: a bare Heltec V4 leaves it
+  alone.
   **There is no runtime detection.** A bay with no module is electrically
   indistinguishable from a bay whose module is simply not sounding, so the
   firmware cannot tell which case it is looking at — a silent unit looks
@@ -167,16 +172,16 @@ record.
   output has not been measured on this unit, so treat it as nominal. There is
   no bypass on this board, and driving the radio harder instead is exactly the
   overdrive the board table refuses. It is not a higher-power radio.
-- **No published release carries a Heltec image yet.**
+- **Both boards ship in every release from 0.10.0 on.**
   `firmware/release-container/build.sh` takes the board as an argument
   (`tdeck-plus` or `heltec-v4`) and `.github/workflows/release.yml` runs it
-  once per board, so a release cut after that change publishes a board-named
-  image for each. Every release published so far predates it: its manifest
-  has no per-board `board` field, so the web flasher refuses it rather than
-  guessing which board an image was built for. Until one carries a Heltec
-  image, build it with `firmware/scripts/build-heltec-v4.sh`.
+  once per board, publishing `meshcadet-v<version>-<board>-merged.bin` and
+  `-app.bin` for each. The web flasher resolves the image for the board you
+  select. The current release is always the one at
+  [`releases/latest`](https://github.com/jagoda/meshcadet/releases/latest);
+  no version number is pinned here.
 - **Build it with the R2 overlay or it will refuse to start.** The repo
-  default `sdkconfig.defaults` is the T-Deck's 8 MB octal PSRAM
+  default `sdkconfig.defaults` is the T-Deck Plus's 8 MB octal PSRAM
   configuration, which on this quad-PSRAM part drives GPIO33-37 as an octal
   bus (GPIO33 is the panel's MOSI). `build-heltec-v4.sh` applies
   `sdkconfig.heltec-v4.defaults`; the firmware checks the initialised PSRAM
@@ -267,8 +272,8 @@ screen; `lock-config --disable` clears the flag and always works.
   safety-of-life device (see the [Disclaimer](#-disclaimer--no-warranty-no-guarantee-of-safety-use-at-your-own-risk)
   above).
 - **Notifications still fire while locked.** A message received while locked
-  still notifies — a chirp where an audible sink exists (the T-Deck's speaker,
-  or the Heltec with its optional buzzer module fitted), plus a backlight
+  still notifies — a chirp where an audible sink exists (the T-Deck Plus's
+  speaker, or the Heltec V4 with its optional buzzer module fitted), plus a backlight
   pulse while the screen is asleep — and bumps the lock screen's badge, but
   discloses a **count only** — no sender name, no message preview. An
   in-flight Compose draft survives a lock/unlock cycle, and the device boots
@@ -326,12 +331,12 @@ If a feature needs an interrupt on core 0, free one before adding it — the
 per-board ledgers in [`docs/interrupt-budget.md`](docs/interrupt-budget.md)
 name what holds each line, which allocation is marginal, and what to share.
 Core 1 is where the room is (2 of its 12 lines used on the Heltec, 3 on the
-T-Deck), at the cost of changing which core a consumer's ISR runs on. The
+T-Deck Plus), at the cost of changing which core a consumer's ISR runs on. The
 budget is machine-checked in `firmware-core/src/interrupt_budget.rs`: add the
 consumer to the ledger there and `cargo test -p firmware-core --locked` fails
 if the plan stops fitting. The kit's piezo buzzer is the counter-example worth
 copying: LEDC PWM with `LEDC_INTR_DISABLE` and no fade service, so it takes no
-CPU interrupt line at all (the T-Deck's I2S speaker holds one for its DMA
+CPU interrupt line at all (the T-Deck Plus's I2S speaker holds one for its DMA
 channel).
 
 ## Hardware prerequisites
@@ -341,8 +346,8 @@ works on each and the honest caveats):
 
 - A **[LilyGo T-Deck Plus](https://github.com/Xinyuan-LilyGO/T-Deck)**
   (ESP32-S3, SX1262 LoRa radio, touch display, physical keyboard, GPS module).
-- A **Heltec WiFi LoRa 32 V4 R2** (ESP32-S3, 2 MB quad PSRAM) with the
-  **TFT/touch expansion kit** fitted, and an antenna — the firmware cannot
+- A **Heltec V4** (ESP32-S3, 2 MB quad PSRAM) with the
+  **TFT expansion kit** fitted, and an antenna — the firmware cannot
   check whether one is attached.
 - A USB-C cable capable of data transfer (not charge-only) — used both to
   flash the board and to run the host provisioning CLI.
@@ -445,16 +450,16 @@ path skeleton on each rebuild. The copies are CSV files and empty directories,
 not real build artifacts, but repeated builds multiply them (observed: ~1.3 M
 files / ~15 GB, enough to exhaust filesystem inodes). It is **not** a recursive
 cargo build. `scripts/prune-nested-targets.sh` removes any `<...>/out/target`
-trees, exits 0 when there is nothing to do, and is called by the Heltec build
-scripts before every build; run it by hand if a plain `cargo build`/`cargo run`
+trees, exits 0 when there is nothing to do, and is called by the Heltec V4
+build scripts before every build; run it by hand if a plain `cargo build`/`cargo run`
 leaves `firmware/target` growing. An absolute `CARGO_TARGET_DIR` avoids the
 problem only if it points outside `firmware/`.
 
-#### Heltec V4 R2 + TFT kit
+#### Heltec V4
 
-The Heltec is a separate board target behind the `board-heltec-v4` feature,
-plus a quad-PSRAM `sdkconfig` overlay (the repo default is the T-Deck's octal
-configuration). The script applies both, and stamps which PSRAM mode the image
+The Heltec V4 is a separate board target behind the `board-heltec-v4` feature,
+plus a quad-PSRAM `sdkconfig` overlay (the repo default is the T-Deck Plus's
+octal configuration). The script applies both, and stamps which PSRAM mode the image
 was compiled with into the boot log:
 
 ```sh
@@ -464,8 +469,8 @@ bash scripts/build-heltec-v4.sh          # build only
 bash scripts/build-heltec-v4.sh --flash  # build, flash, then monitor
 ```
 
-What that build does and does not do yet — battery reporting, GPS, antenna
-detection, TX power — is recorded in
+The Heltec V4's battery-meter details, GPS, antenna detection, and TX power
+are recorded in
 [Supported boards](#supported-boards).
 
 #### Heltec touch calibration (the `diagnostics` build)

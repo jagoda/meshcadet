@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flash MeshCadet — web firmware installer</title>
-  <meta name="description" content="Flash MeshCadet firmware onto a LilyGo T-Deck Plus or a Heltec V4 R2 + TFT kit over USB, straight from your browser — no toolchain install required." />
+  <title>Flash MeshCadet — T-Deck Plus and Heltec V4 installer</title>
+  <meta name="description" content="Flash MeshCadet firmware onto a LilyGo T-Deck Plus or Heltec WiFi LoRa 32 V4 R2 + TFT kit over USB, straight from your browser, with no toolchain to install." />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -56,8 +56,8 @@
           <h1>Flash Mesh<span>Cadet</span></h1>
           <p class="tagline">
             Install MeshCadet firmware on a LilyGo T-Deck Plus or a Heltec
-            V4 R2 + TFT kit straight from your browser, over a USB cable —
-            no toolchain, no command line.
+            WiFi LoRa 32 V4 R2 + TFT kit straight from your browser, over a USB
+            cable — no toolchain, no command line.
           </p>
         </div>
       </div>
@@ -93,7 +93,7 @@
             <label class="path-option">
               <input type="radio" name="board" id="board-heltec-v4" value="heltec-v4" />
               <span class="path-option-body">
-                <strong>Heltec V4 R2 + TFT kit</strong>
+                <strong>Heltec V4</strong>
                 <span class="muted">
                   Portrait module: antenna at the top, no keyboard, touch
                   only, with an add-on TFT/touch display fitted.
@@ -113,7 +113,7 @@
               keyboard plus a trackball sit directly below it.
             </li>
             <li>
-              <strong>Heltec WiFi LoRa 32 V4 R2 + TFT kit</strong> — a small
+              <strong>Heltec V4</strong> — a small
               module with its antenna at the top. The screen is taller than
               it is wide, and there is no keyboard of any kind: every letter
               is typed on the touch screen. The TFT/touch display is a
@@ -123,39 +123,40 @@
           <p class="muted">
             Orientation settles it on its own: <strong>wider than tall is the
             T-Deck Plus</strong>, <strong>taller than wide is the
-            Heltec</strong>.
+            Heltec V4</strong>.
           </p>
           <p class="muted">
-            <strong>Release availability.</strong> No published release
-            carries a Heltec image yet. The release tooling builds one image
-            per board now, so a release cut after that change carries both —
-            but every release published so far predates it: its manifest has
-            no per-board <code>board</code> field, so this page refuses that
-            version for either board rather than guess which image to write.
-            Until a release includes the Heltec image, build it with
-            <code>firmware/scripts/build-heltec-v4.sh</code>.
+            <strong>Release availability.</strong> Every release from 0.10.0 on
+            publishes one merged and one app-only image per board, named
+            <code>meshcadet-v&lt;version&gt;-&lt;board&gt;-merged.bin</code> and
+            <code>-app.bin</code>. The version menu above lists the recent
+            releases this page can install, and the page resolves the image for
+            the board you selected. The current release is always the one at
+            <a href="https://github.com/jagoda/meshcadet/releases/latest" target="_blank" rel="noopener">releases/latest</a>;
+            no version number is pinned here, so this note cannot go stale.
           </p>
           <p class="note-box">
-            What the Heltec build does not give you: no battery level (its
-            voltage divider was never measured); audible notifications unless
-            the kit's optional buzzer module is fitted (the kit has no I2S
-            speaker — sound comes from the piezo in one of the expansion
-            box's rear bays); and GPS on the shared driver, unverified on
-            this board. Transmit is approximately
-            22&nbsp;dBm at the antenna through the module's FEM — that figure is
-            derived from the FEM's 13&nbsp;dB gain, a figure not traced to a
-            datasheet in this repository, and not measured on this unit. Fit an
-            antenna first, because the firmware cannot detect whether one is
-            attached.
+            <strong>Heltec V4 battery, GPS, and radio.</strong> Battery reporting
+            works, but through its own switched 390&nbsp;kΩ/100&nbsp;kΩ divider (GPIO1,
+            enabled by GPIO37), not the T-Deck Plus's 2:1 divider on GPIO4.
+            Once the reading has settled and the device is not on external
+            power, transmit is blocked below 3.3&nbsp;V. GPS runs on the shared
+            driver but is unverified on this board. Transmit is approximately
+            22&nbsp;dBm at the antenna through the module's FEM: that figure is
+            derived from the FEM's 13&nbsp;dB gain, not traced to a datasheet in
+            this repository, and not measured on this unit. Fit an antenna
+            first; the firmware cannot detect whether one is attached.
           </p>
           <p class="note-box">
             <strong>Notifications and the buzzer module.</strong> Visual
             notifications work without the module: with the screen asleep, an
-            incoming message pulses the panel's backlight over a blank panel.
-            The firmware cannot detect whether the module is fitted at all —
-            an empty bay is electrically indistinguishable from a fitted
-            module that is simply not sounding — so a silent unit is not
-            evidence either way. To test the part, the
+            incoming message blinks the panel's backlight over a blank panel.
+            Audible notifications need the kit's optional buzzer module; the kit
+            has no I2S speaker, so sound comes from the piezo in one of the
+            expansion box's rear bays. The firmware cannot detect whether the
+            module is fitted at all — an empty bay is electrically
+            indistinguishable from a fitted module that is simply not sounding —
+            so a silent unit is not evidence either way. To test the part, the
             <code>diagnostics</code> build plays one short burst at boot, on
             the first UI tick (see the repository README's Heltec diagnostics
             section).
@@ -277,11 +278,18 @@
 
         <p class="muted footnote">
           Prefer to flash manually, or want an older/newer version than
-          what's listed? Grab the merged image (<code>manifest.json</code>)
-          or the app-only update image (<code>manifest-update.json</code> +
-          <code>update-meta.json</code>) straight from the
+          what's listed? On the
           <a href="https://github.com/jagoda/meshcadet/releases" target="_blank" rel="noopener">GitHub Releases</a>
-          page instead.
+          page, every release from 0.10.0 on carries one merged image and one
+          app-only image per board, named
+          <code>meshcadet-v&lt;version&gt;-&lt;board&gt;-merged.bin</code> and
+          <code>meshcadet-v&lt;version&gt;-&lt;board&gt;-app.bin</code> (board is
+          <code>tdeck-plus</code> or <code>heltec-v4</code>). The merged image
+          is the complete Fresh-install image — bootloader, partition table,
+          and app; the app-only image is what Upgrade writes.
+          <code>manifest.json</code> describes the merged image's parts, while
+          <code>manifest-update.json</code> and <code>update-meta.json</code>
+          locate and gate the app image.
         </p>
 
         <p class="muted">

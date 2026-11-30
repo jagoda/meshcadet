@@ -35,8 +35,8 @@ all three in sync.
   same way and it shows up in nav + on the page without touching anything
   else. `#about` ("What it does") is a `.card-grid` of the core feature/policy
   points. `#screenshots` holds one gallery per board: a `.screenshot-grid`
-  of five device-resolution (320x240) T-Deck renders, then a
-  `.screenshot-grid-portrait` of seven 240x320 Heltec renders plus the
+  of five device-resolution (320x240) T-Deck Plus renders, then a
+  `.screenshot-grid-portrait` of seven 240x320 Heltec V4 renders plus the
   single landscape Compose frame (`.screenshot-card-landscape`) — each in a
   subtle rounded-corner + drop-shadow `.screenshot-card` frame
   (`styles.css`); the portrait grid caps its images at their native 240px so
@@ -60,7 +60,7 @@ all three in sync.
   dependency at all — see ADR-0011) plus a shared page-level status bar +
   expandable console. **Board selection is manual and required**: the page
   supports the T-Deck Plus (landscape, physical keyboard) and the Heltec V4
-  R2 + TFT kit (portrait, touch), both ESP32-S3 with the same native USB
+  (portrait, touch), both ESP32-S3 with the same native USB
   VID/PID (`303A:1001`), so nothing observable at connect time says which is
   plugged in — there is deliberately no default board, every connect button
   stays disabled until one is picked, and both paths verify the downloaded
@@ -70,13 +70,14 @@ all three in sync.
   boot failure. An on-page **"Which board do I have?"** helper (`#which-board`)
   answers it from the device itself — physical shape and screen orientation,
   keyboard presence, and whether the display was a kit the owner fitted — and
-  names the Heltec build's known gaps (no battery level, audible
-  notifications only with the optional kit buzzer module fitted, while visual
-  notifications pulse the panel backlight without it and the firmware cannot
-  detect whether the module is present, unverified GPS, no
-  antenna detection) and that no release
-  publishes a Heltec image yet, rather than leaving them for the user to
-  discover after flashing. `esptool-js` is vendored locally (`vendor/esptool-js.js`,
+  names the Heltec V4's hardware caveats (battery metering through its own
+  switched divider and 3.3 V transmit guard, audible notifications only with the
+  optional kit buzzer module fitted, while visual notifications blink the
+  panel backlight without it and the firmware cannot detect whether the
+  module is present, unverified GPS, no antenna detection), plus the fact
+  that every release from 0.10.0 on carries a board-named image for both
+  boards, rather than leaving them for the user to discover after flashing.
+  `esptool-js` is vendored locally (`vendor/esptool-js.js`,
   not CDN-imported — see that file's own header and `flash.js`'s header for
   why: meshcadet-flasher-cdn-import-unpinned-integrity, same rationale as
   `provisioner.js`'s `qrcode` vendoring below), since this page's entire
@@ -146,8 +147,8 @@ all three in sync.
   `isValidUpdateMeta` for `update-meta.json`. A build with no `board` field
   is the pre-per-board release shape and resolves only for the T-Deck Plus
   (`BOARDS[].acceptsBoardLessBuild`): those releases predate the Heltec V4,
-  so a board-less image can only be a T-Deck one; the Heltec entry refuses
-  it. Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
+  so a board-less image can only be a T-Deck Plus one; the Heltec V4 entry
+  refuses it. Tested under plain `node` via `flash-manifest.test.mjs` (which also asserts
   `flash.html`'s board radios match `BOARDS` and that no board is
   preselected), run by `pages-check.yml`'s `check` job — see
   `docs/adr/0011-unified-esptool-js-flasher.md`.
@@ -156,8 +157,8 @@ all three in sync.
   `upgrade_safe` and top-level `app_asset`/`app_offset` shape, and
   `resolveUpdateMetaApp` picks the SELECTED board's
   `{board, app_asset, app_offset}` out of `builds[]` (falling back to the
-  legacy top-level unsuffixed T-Deck app for old releases). Both fail closed
-  (Fresh install only) on anything else — a missing field, a wrong offset, a
+  legacy top-level unsuffixed T-Deck Plus app for old releases). Both fail
+  closed (Fresh install only) on anything else — a missing field, a wrong offset, a
   board/asset mismatch, or an asset name that doesn't match `release.yml`'s
   naming convention (guards against path traversal via a malformed/corrupted
   metadata file). Tested under plain `node` via `upgrade-gate.test.mjs`, run
@@ -229,8 +230,8 @@ all three in sync.
   so the two cannot drift).
 - `provisioner/command-pacing.js` — pure per-command timing policy:
   read-only vs. flash-bound vs. single-shot-stream classification, the
-  attempt/total budgets (2 s reads — above the T-Deck's measured ~1 s service
-  time — 3 s flash, 2 s/2.5 s for the optional device-info probe), the 1 s
+  attempt/total budgets (2 s reads — above the T-Deck Plus's measured ~1 s
+  service time — 3 s flash, 2 s/2.5 s for the optional device-info probe), the 1 s
   busy-device wait instead of an immediate read retry, the between-command
   settle rule (`decideLinkSettled`: every known duplicate copy answered AND a
   quiet window with no bytes), the 500 ms → 4 s capped mutating retry backoff,
@@ -443,7 +444,7 @@ all three in sync.
   <name>_promo_render` (`contact_list_promo_render`, `groups_promo_render`,
   `message_view_promo_render`, `compose_promo_render`, or
   `splash_promo_render`) after a markup, theme, or seed-data change.
-  `assets/heltec-*.png` are the Heltec gallery's images: byte-for-byte
+  `assets/heltec-*.png` are the Heltec V4 gallery's images: byte-for-byte
   **copies** of the review renders committed under `docs/renders/`, not a
   second render path — seven portrait 240x320 compositions
   (`heltec-splash`, `-unprovisioned`, `-message-view`, `-admin-menu`,

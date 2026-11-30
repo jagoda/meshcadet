@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MeshCadet — mesh-radio messaging firmware for the LilyGo T-Deck Plus and Heltec WiFi LoRa 32 V4</title>
-  <meta name="description" content="MeshCadet is a polished, deliberately-limited MeshCore-interop firmware for two boards — the landscape LilyGo T-Deck Plus and the portrait Heltec WiFi LoRa 32 V4 R2 + TFT/touch kit: allowlist-only contacts and channels, guest-only MeshCore Room Server support, no advertising, pull-only telemetry, on a byte-exact MeshCore protocol port." />
+  <title>MeshCadet — LilyGo T-Deck Plus and Heltec V4 firmware</title>
+  <meta name="description" content="MeshCadet is MeshCore-interop firmware for the LilyGo T-Deck Plus and Heltec WiFi LoRa 32 V4 R2 + TFT kit, with allowlist-only contacts and no advertising." />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -44,19 +44,19 @@
       <img class="hero-starfield" src="assets/starfield.png" alt="" aria-hidden="true" />
       <div class="wrap hero-inner">
         <div class="hero-copy">
-          <p class="eyebrow">Mission Control // LilyGo T-Deck Plus + Heltec WiFi LoRa 32 V4</p>
+          <p class="eyebrow">Mission Control // LilyGo T-Deck Plus + Heltec WiFi LoRa 32 V4 R2 + TFT kit</p>
           <h1>Mesh<span>Cadet</span></h1>
           <p class="tagline">
-            A polished, deliberately-limited <strong>MeshCore-interop</strong> firmware —
-            a fully compliant citizen on the mesh, with a constrained policy layer
-            on top: allowlist-only contacts, no advertising or discovery, pull-only
-            telemetry, and a curated emoji set.
+            A polished, deliberately limited <strong>MeshCore-interop</strong> firmware
+            with a constrained policy layer on top: allowlist-only contacts, no
+            advertising or discovery, pull-only telemetry, and a curated emoji
+            set. It speaks the MeshCore wire protocol byte for byte.
           </p>
           <p class="boards-note">
             Two boards, one protocol and policy layer: the landscape
             <strong>LilyGo T-Deck Plus</strong> (touch, physical keyboard, trackball)
-            and the portrait <strong>Heltec WiFi LoRa 32 V4 R2</strong> with its
-            TFT/touch kit (touch only, with an on-screen keyboard).
+            and the portrait <strong>Heltec V4</strong> with its TFT kit (touch only,
+            with an on-screen keyboard).
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" href="flash.html">Flash firmware</a>
@@ -98,7 +98,7 @@
               channels and room-server connections in one unified, visually
               distinguished list — plus a conversation view and a composer
               with a curated <code>:shortcode:</code> emoji set. Text comes
-              from the T-Deck Plus's physical keyboard or the Heltec's
+              from the T-Deck Plus's physical keyboard or the Heltec V4's
               on-screen one.</p>
           </div>
           <div class="card">
@@ -126,10 +126,10 @@
         <p class="section-intro">
           Both galleries below are host-rendered from the real screen markup,
           at each device's real frame — the same Slint components the firmware
-          ships, not mock-ups.
+          ships.
         </p>
 
-        <h3 class="gallery-heading">LilyGo T-Deck Plus — landscape 320&times;240</h3>
+        <h3 class="gallery-heading">T-Deck Plus — landscape 320&times;240</h3>
         <div class="screenshot-grid">
           <figure class="screenshot-card">
             <img src="assets/screenshot-splash.png" alt="MeshCadet boot splash screen: the radio-logo wordmark, Cadet mascot, and firmware version over a starfield backdrop." width="320" height="240" loading="lazy" />
@@ -153,7 +153,7 @@
           </figure>
         </div>
 
-        <h3 class="gallery-heading">Heltec WiFi LoRa 32 V4 R2 + TFT kit — portrait 240&times;320</h3>
+        <h3 class="gallery-heading">Heltec V4 — portrait 240&times;320</h3>
         <p class="gallery-note">
           Composed for a portrait 240&times;320 frame with a 44&nbsp;px touch
           floor: with no physical keyboard, Compose is the one landscape screen
@@ -161,42 +161,46 @@
         </p>
         <div class="screenshot-grid screenshot-grid-portrait">
           <figure class="screenshot-card">
-            <img src="assets/heltec-splash.png" alt="Heltec boot splash, portrait: the radio-logo wordmark and Cadet mascot above the horizon band, with the version line at the bottom of the frame." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-splash.png" alt="Heltec V4 boot splash, portrait: the radio-logo wordmark and Cadet mascot above the horizon band, with the version line at the bottom of the frame." width="240" height="320" loading="lazy" />
             <figcaption>Boot splash</figcaption>
           </figure>
           <figure class="screenshot-card">
-            <img src="assets/heltec-unprovisioned.png" alt="Heltec unprovisioned screen, portrait: the MeshCadet wordmark, an instruction to ask an admin to connect over USB, and the device's full public key wrapped over two lines." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-unprovisioned.png" alt="Heltec V4 unprovisioned screen, portrait: the MeshCadet wordmark, an instruction to ask an admin to connect over USB, and the device's full public key wrapped over two lines." width="240" height="320" loading="lazy" />
             <figcaption>Unprovisioned</figcaption>
           </figure>
           <figure class="screenshot-card">
-            <img src="assets/heltec-message-view.png" alt="Heltec conversation screen, portrait: a two-person message thread with delivery checkmarks and a full-width Write pill at the bottom." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-message-view.png" alt="Heltec V4 conversation screen, portrait: a two-person message thread with delivery checkmarks and a full-width Write pill at the bottom." width="240" height="320" loading="lazy" />
             <figcaption>Conversation</figcaption>
           </figure>
           <figure class="screenshot-card screenshot-card-landscape">
-            <img src="assets/heltec-compose-osk.png" alt="Heltec compose screen in landscape, with an on-screen QWERTY keyboard filling the lower half and a draft message above it." width="320" height="240" loading="lazy" />
+            <img src="assets/heltec-compose-osk.png" alt="Heltec V4 compose screen in landscape, with an on-screen QWERTY keyboard filling the lower half and a draft message above it." width="320" height="240" loading="lazy" />
             <figcaption>Compose (landscape, on-screen keyboard)</figcaption>
           </figure>
           <figure class="screenshot-card">
-            <img src="assets/heltec-pin-entry.png" alt="Heltec admin-PIN entry, portrait: a four-dot progress row over a 44-pixel numeric keypad." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-pin-entry.png" alt="Heltec V4 admin-PIN entry, portrait: a four-dot progress row over a 44-pixel numeric keypad." width="240" height="320" loading="lazy" />
             <figcaption>Admin PIN entry</figcaption>
           </figure>
           <figure class="screenshot-card">
-            <img src="assets/heltec-lock.png" alt="Heltec lock screen, portrait: a Locked header with a notification-count badge over the same numeric keypad." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-lock.png" alt="Heltec V4 lock screen, portrait: a Locked header with a notification-count badge over the same numeric keypad." width="240" height="320" loading="lazy" />
             <figcaption>Screen lock</figcaption>
           </figure>
           <figure class="screenshot-card">
-            <img src="assets/heltec-admin-menu.png" alt="Heltec admin menu, portrait: stacked settings rows, each a label above its control or stepper." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-admin-menu.png" alt="Heltec V4 admin menu, portrait: stacked settings rows, each a label above its control or stepper." width="240" height="320" loading="lazy" />
             <figcaption>Admin menu</figcaption>
           </figure>
           <figure class="screenshot-card">
-            <img src="assets/heltec-gps-status.png" alt="Heltec GPS status, portrait: fix state, satellite count, coordinates with their age, and the time-sync row." width="240" height="320" loading="lazy" />
+            <img src="assets/heltec-gps-status.png" alt="Heltec V4 GPS status, portrait: fix state, satellite count, coordinates with their age, and the time-sync row." width="240" height="320" loading="lazy" />
             <figcaption>GPS status</figcaption>
           </figure>
         </div>
         <p class="muted gallery-footnote">
-          Sample data in every render above. On this board the battery row has
-          no real reading behind it — the voltage divider was never measured —
-          and GPS runs on the shared driver but is unverified here.
+          Sample data in every render above. Battery reporting is real on both
+          boards: the T-Deck Plus reads its pack through a 2:1 divider on GPIO4,
+          with no charge-status pin, so charging is inferred from voltage; the
+          Heltec V4 reads its pack through a switched 390&nbsp;kΩ/100&nbsp;kΩ divider on
+          GPIO1, enabled by GPIO37, and blocks transmit below 3.3&nbsp;V once the
+          reading has settled and the device is not on external power. GPS runs
+          on the shared driver but is unverified on the Heltec V4.
         </p>
       </div>
     </section>
@@ -214,7 +218,7 @@
             <span class="step-number">1</span>
             <div class="step-body">
               <h3>Flash your board</h3>
-              <p>One-click firmware install, straight from this page —
+              <p>Firmware install straight from this page —
                 <a href="flash.html#which-board">pick your board</a> first
                 (the two images are not interchangeable), then connect over
                 USB.</p>
@@ -243,12 +247,12 @@
           </li>
         </ol>
         <p class="muted browser-note">
-          No published release carries a Heltec image yet. The release tooling
-          builds one image per board now, and every release so far predates
-          that change — its manifest has no per-board <code>board</code>
-          field, so the flasher refuses it for either board. Build the
-          Heltec image with <code>firmware/scripts/build-heltec-v4.sh</code>
-          until a release includes it.
+          <strong>Release availability.</strong> Every release from 0.10.0 on
+          carries a per-board image for both boards, and the web flasher picks
+          the image for the board you select. The current release is always the
+          one at
+          <a href="https://github.com/jagoda/meshcadet/releases/latest" target="_blank" rel="noopener">releases/latest</a>;
+          no version number is pinned here, so this note cannot go stale.
         </p>
         <p class="muted browser-note">
           Flashing and provisioning run in the browser over
@@ -270,9 +274,11 @@
           behavior — allowlist-only contacts, no advertising, pull-only
           telemetry — lives in a policy and UI layer on top of a byte-exact
           protocol port, so the device never has to fork or weaken the
-          underlying protocol to apply those limits. These are deliberate
-          design choices for a controlled, minimal comms device, not anything
-          the underlying protocol requires.
+          underlying protocol to apply those limits.
+        </p>
+        <p>
+          These are deliberate design choices for a controlled, minimal comms
+          device, not anything the underlying protocol requires.
         </p>
         <p>
           <strong>Room servers work the same way.</strong> A MeshCore Room
