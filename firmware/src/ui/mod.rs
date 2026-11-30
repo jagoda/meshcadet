@@ -472,6 +472,21 @@ pub enum UiEvent {
         room_hash: u8,
         reason: String,
     },
+    /// A channel (`SendGroupMsg`) whose selected hash is not in the boot-time
+    /// on-air channel set was refused before any frame, history row or
+    /// `PendingChannelAck` was created (ADR-0019 §D2).
+    ///
+    /// Rendered exactly like [`UiEvent::RoomPostRefused`] below: a
+    /// `"System: …"` record in the target conversation's thread, with no
+    /// unread bump and no notification — message content, not chrome, so no
+    /// markup/golden change (§D8). Defensive today because the Groups catalog
+    /// is built from the same boot config as the on-air set (§F5); it exists
+    /// so "never silently drop a channel send" is a property of the code
+    /// rather than of that equivalence.
+    GroupSendRefused {
+        channel_hash: u8,
+        reason: String,
+    },
     /// Boot has reached steady state (`main.rs::run()`'s dispatcher loop is
     /// about to start, or — unprovisioned boot — the USB-provisioning wait
     /// loop is about to start). Pre-split this was a direct
@@ -3567,6 +3582,34 @@ impl<'d> UiRuntime<'d> {
                     screen.set_channels(&channels);
                 }
                 self.refresh_message_view_for(room_hash, true);
+            }
+            UiEvent::GroupSendRefused { channel_hash, reason } => {
+                // Content-only refusal, following the `RoomPostRefused` arm
+                // immediately below: append a labelled system notice to the
+                // conversation the user just tried to send to. Deliberately
+                // no `notif.fire`/unread bump — a refusal is a "didn't
+                // happen", not a new incoming message.
+                log::warn!(
+                    "ui: channel 0x{:02x} send refused: {}",
+                    channel_hash,
+                    reason,
+                );
+                self.messages
+                    .entry(channel_hash)
+                    .or_default()
+                    .push(MessageRecord {
+                        text: format!("System: {reason}"),
+                        is_ours: false,
+                        delivery: DeliveryState::Pending, ack_hash: None,
+                        ts_ms: now_ms,
+                    });
+                if let ActiveScreen::ContactList(ref screen) = self.active_screen {
+                    let channels = build_channel_items(
+                        &self.channel_items, &self.messages, &self.unread,
+                    );
+                    screen.set_channels(&channels);
+                }
+                self.refresh_message_view_for(channel_hash, true);
             }
             UiEvent::RoomPostRefused { room_hash, reason } => {
                 // Nothing to retract — `on_send_message`'s room branch never

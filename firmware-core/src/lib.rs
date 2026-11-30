@@ -84,6 +84,7 @@ pub mod board;
 /// Boot-time board/pin-map diagnostic formatting — `diagnostics` only.
 #[cfg(feature = "diagnostics")]
 pub mod board_diag;
+pub mod channel_set;
 pub mod config_store;
 pub mod device_info;
 pub mod dispatcher;

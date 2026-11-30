@@ -69,8 +69,8 @@
 //! Runtime edits persist to NVS immediately (no separate commit/reboot, unlike
 //! first-boot provisioning).  The live radio loop continues to use the
 //! channel/contact set captured at boot; persisted edits take full effect on
-//! the next boot — consistent with the existing provisioning model, in which
-//! the provisioned channel set is not yet wired to the radio.
+//! the next boot.  Live edits are deliberately boot-deferred — they are
+//! *not* applied to the radio loop in place (ADR-0019 §Consequences).
 //!
 //! # The `mc_rts` single-writer invariant (screen-lock plan D2)
 //!
@@ -602,7 +602,7 @@ fn handle_frame(
                 // otherwise panic the thread (panic=abort → device reboot),
                 // surfacing to the host as a hung / empty channel enumeration.
                 // `key_len_resolved()` is the shared clamp — see its doc comment
-                // and `ProvisionedConfig::resolve_channel_secret`'s identical use.
+                // and `ChannelSet::from_config`'s identical use on the radio path.
                 let hash = channel_hash_var(&ch.secret[..ch.key_len_resolved()]);
                 let name_len = (ch.name_len as usize).min(ch.name.len());
                 let name = &ch.name[..name_len];

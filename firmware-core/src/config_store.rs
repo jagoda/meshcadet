@@ -255,9 +255,9 @@ impl Channel {
     /// guard of its own). Every call site that turns `key_len` into a slice
     /// bound on `secret` (`channel_hash_var(&secret[..key_len])` in both
     /// `provisioning_server.rs` and `admin_server.rs`) MUST go through this
-    /// method rather than casting `key_len` directly, mirroring
-    /// [`ProvisionedConfig::resolve_channel_secret`]'s identical clamp for
-    /// the radio TX/RX path — an unclamped cast is exactly the "malformed
+    /// method rather than casting `key_len` directly, matching the clamp
+    /// `firmware_core::channel_set::ChannelSet::from_config` applies to the
+    /// radio TX/RX path — an unclamped cast is exactly the "malformed
     /// NVS blob → out-of-bounds slice → panic → device reboot" defect fixed
     /// at the wire layer (`decode_add_channel`); this is the same fix
     /// applied at the persistence-layer boundary too, so a corrupted blob
@@ -470,14 +470,16 @@ impl ProvisionedConfig {
         self.channels[..count].iter().find(|ch| ch.primary)
     }
 
-    /// Resolve the on-air channel secret + significant key length (16 or 32
-    /// bytes) that GRP_TXT TX/RX should use, or `None` if no channel is
-    /// provisioned at all.
+    /// Legacy singular resolver: the primary channel's secret + significant
+    /// key length (16 or 32 bytes), else the first provisioned channel's.
     ///
-    /// Prefers [`Self::primary_channel`]; falls back to the first
-    /// provisioned channel if none is flagged primary. `key_len` is clamped
-    /// to 16 or 32 defensively, so a malformed NVS blob can never yield a
-    /// length a caller could use to panic a slice.
+    /// The radio no longer uses this — ADR-0019 §D1 replaced the on-air
+    /// single-secret choice with `ChannelSet::from_config`, which projects
+    /// *every* provisioned channel. Kept (and host-tested) only until Stage C
+    /// retires it; do not wire a new radio-path caller to it.
+    ///
+    /// `key_len` is clamped to 16 or 32 defensively, so a malformed NVS blob
+    /// can never yield a length a caller could use to panic a slice.
     ///
     /// DEFECT FIX (`meshcadet-grptxt-rx-open-on-published-test-channel-secret`):
     /// the caller used to substitute a compiled-in placeholder secret
