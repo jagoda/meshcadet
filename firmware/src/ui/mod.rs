@@ -198,6 +198,9 @@ use firmware_core::ui::admin_menu::{battery_display_fields_changed, notif_prefs_
 #[cfg(not(feature = "board-heltec-v4"))]
 use firmware_core::ui::buzzer::{audible_steps, square_wave_sample};
 use firmware_core::ui::compose::send_nav_deferral_elapsed;
+// ADR-0019 §D4's compose-target chain — see `compose_target_hash` and
+// `navigate_to_compose` (the last-used write).
+use firmware_core::ui::compose_target;
 // Driver gating: the physical-keyboard Return-to-send rule is only reachable from
 // `step()`'s keyboard block, which is T-Deck-only (the Heltec's GO key goes
 // through `ComposeSendLatch` below, which applies the same rule in
@@ -1067,6 +1070,16 @@ pub struct UiRuntime<'d> {
     /// Used to title the compose screen and to route a composed message back to
     /// the right contact/channel and re-open the thread after Send/cancel.
     active_convo: Option<(u8, bool)>,
+    /// The most recent **channel** Compose was opened for — ADR-0019 §D4's
+    /// `last_used` step. RAM-only by design: a persisted value re-introduces a
+    /// stale-value failure mode on every boot, and a UI-thread write into
+    /// `ProvisionedConfig` would reopen the admin thread's two-writer race
+    /// (§D4's four reasons). Written by [`Self::navigate_to_compose`] for a
+    /// channel; read only through [`Self::compose_target_hash`], which
+    /// validates it against the boot catalog so a channel removed since boot
+    /// cannot resurrect. Never persisted — no config field, no `CFG_VERSION`
+    /// bump.
+    last_compose_channel: Option<u8>,
     /// Draft text handed off from the compose Send callback (a `'static`
     /// closure) to `step()`, which expands shortcodes, sends, and re-opens the
     /// thread.
@@ -1802,6 +1815,7 @@ impl<'d> UiRuntime<'d> {
             pending_nav_hash,
             pin_digits: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             active_convo: None,
+            last_compose_channel: None,
             pending_compose_text: std::rc::Rc::new(std::cell::RefCell::new(None)),
             #[cfg(feature = "board-heltec-v4")]
             pending_osk_key: std::rc::Rc::new(std::cell::RefCell::new(None)),
@@ -5289,6 +5303,48 @@ impl<'d> UiRuntime<'d> {
         }
     }
 
+    /// The channel a conversation-less compose would address — ADR-0019 §D4's
+    /// read side.
+    ///
+    /// Runs the pure [`compose_target::resolve`] chain over the live state:
+    /// the explicit conversation (if it is a channel), this runtime's
+    /// `last_compose_channel`, `default` (the caller's
+    /// `ChannelSet::default_hash()`), and the boot channel catalog
+    /// (`channel_items`, rooms excluded — a room is not a channel). Steps 2–4
+    /// are validated against that catalog, so stale volatile state degrades to
+    /// the next step instead of selecting a channel the dispatcher cannot
+    /// resolve.
+    ///
+    /// No current call site: the T-Deck has no conversation-less compose entry
+    /// (`navigate_to_compose` requires an `active_convo` that came from a
+    /// tapped row), which is exactly why §D4's later steps are specified as
+    /// host-tested pure logic and the state is RAM-only. It exists so the
+    /// moment such an entry is added there is one reader for the last-used
+    /// field, and so the chain is never re-derived (or persisted) by mistake.
+    #[allow(dead_code)]
+    pub fn compose_target_hash(&self, default: Option<u8>) -> Option<u8> {
+        // Stack catalog, no heap: the boot catalog is at most MAX_CHANNELS
+        // true channels (rooms are filtered out below).
+        let mut catalog = [0u8; firmware_core::config_store::MAX_CHANNELS];
+        let mut len = 0usize;
+        for item in self.channel_items.iter().filter(|c| !c.is_room) {
+            if len == catalog.len() {
+                break;
+            }
+            catalog[len] = item.hash;
+            len += 1;
+        }
+
+        compose_target::resolve(
+            self.active_convo
+                .filter(|&(_, is_channel)| is_channel)
+                .map(|(hash, _)| hash),
+            self.last_compose_channel,
+            default,
+            &catalog[..len],
+        )
+    }
+
     /// Navigate from the active MessageView to the Compose screen.
     ///
     /// Addresses the compose draft to [`Self::active_convo`].  Back/cancel
@@ -5309,6 +5365,12 @@ impl<'d> UiRuntime<'d> {
             }
         };
         log::info!("ui: navigate_to_compose hash={:#04x} channel={}", hash, is_channel);
+        if is_channel {
+            // ADR-0019 §D4: remember the last channel Compose was opened for
+            // (`last_used` in the compose-target chain). RAM only — see the
+            // field's doc for why this is never persisted.
+            self.last_compose_channel = Some(hash);
+        }
         self.hide_active_screen();
 
         let screen = screens::ComposeScreen::new()?;

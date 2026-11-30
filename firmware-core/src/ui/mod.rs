@@ -51,6 +51,7 @@ pub mod battery_indicator;
 pub mod buzzer;
 pub mod chsc6x;
 pub mod compose;
+pub mod compose_target;
 pub mod contact_list;
 pub mod flush_window;
 pub mod gps_status;
