@@ -8,6 +8,55 @@ Versioning is managed by [release-please](https://github.com/googleapis/release-
 The entry below documents everything landed before release-please's first
 `chore(release): vX.Y.Z` PR.
 
+## [0.11.0](https://github.com/jagoda/meshcadet/compare/v0.10.0...v0.11.0) (2026-11-30)
+
+
+### Added
+
+* **firmware-core:** enforce exactly one default channel (ADR-0019 stage C) ([f7376b6](https://github.com/jagoda/meshcadet/commit/f7376b645bdbc8e577dc3d4ccf0fdd6436b10c7b))
+* **firmware-core:** make the default channel an invariant and stop calling it primary (ADR-0019 stage C) ([0a5645d](https://github.com/jagoda/meshcadet/commit/0a5645d4446c98cda58fb3fd93e3fd784435c822))
+* **firmware:** route channel sends through the resolved ChannelSet (ADR-0019 stage B) ([c633408](https://github.com/jagoda/meshcadet/commit/c633408d57b263528ca5b8258eb668b5a651593e))
+* **firmware:** RX fan-out over every provisioned channel (ADR-0019 stage A) ([63f7203](https://github.com/jagoda/meshcadet/commit/63f720313a3945e76819df07a9bc18d4619639d7))
+* **firmware:** transmit and decrypt on every provisioned channel (ADR-0019 stages A+B) ([7cb553f](https://github.com/jagoda/meshcadet/commit/7cb553f908316a40b65eb486ab1dc2c7c80d0c46))
+* **protocol:** report the board slug over USB (FRAME_QUERY_DEVICE_INFO) ([7980534](https://github.com/jagoda/meshcadet/commit/798053472a742e184428096e96445161ffabc26c))
+* **provisioner:** channel share URI, generator warning, name-length refusal (ADR-0019 stage D) ([3ebd42d](https://github.com/jagoda/meshcadet/commit/3ebd42dfb4219dd44c5910ab423f848a4a199db1))
+* **provisioning:** add a device-info query so status reports the board ([2a22e27](https://github.com/jagoda/meshcadet/commit/2a22e27545b04895ef5307ee54820d32bfdc9388))
+* **site:** make channel keys shareable and stop truncating channel names (ADR-0019 stage D) ([ebd86e8](https://github.com/jagoda/meshcadet/commit/ebd86e8d01999c738353080f35be1a9cdc85ab79))
+* **site:** put the provisioner's diagnostic log behind #diagnostic_log ([f3068b2](https://github.com/jagoda/meshcadet/commit/f3068b26be7fe32f8c6e2e13f1c6bba88192ab2b))
+* **ui:** compose target resolution with a RAM-only last-used channel ([72c7e72](https://github.com/jagoda/meshcadet/commit/72c7e72324f7656b1798cbb7f3e8fc28fd0bc319))
+* **ui:** share the emoji picker with the Heltec compose screen, colour cells included ([2e5321c](https://github.com/jagoda/meshcadet/commit/2e5321cd84d20803c2cf44e0f23dfb55aa3a5f1a))
+* **ui:** shared emoji picker with colour cells on the Heltec compose ([b4d808d](https://github.com/jagoda/meshcadet/commit/b4d808d4e133d0e839c8457436ca32efbb5c6026))
+
+
+### Fixed
+
+* **firmware-scripts:** follow a symlinked .embuild and keep a missing esptool non-fatal ([6dbe48b](https://github.com/jagoda/meshcadet/commit/6dbe48b44cb761fd507af551c9bb86673965f05a))
+* **firmware:** drain USB-Serial-JTAG RX at driver install ([3dc710c](https://github.com/jagoda/meshcadet/commit/3dc710c86c78e8a385960989976c6792693ba786))
+* **firmware:** drain USB-Serial-JTAG RX at driver install ([43acb24](https://github.com/jagoda/meshcadet/commit/43acb245f28377f793313b25af3e85582959d26a))
+* **firmware:** enable PSRAM with CONFIG_SPIRAM so a clean target builds Heltec ([520404f](https://github.com/jagoda/meshcadet/commit/520404f4b5e9e26cd4677f52a1b92da14a78f46a))
+* **firmware:** say "N provisioned", not "N on air", in the boot channel line ([118cda5](https://github.com/jagoda/meshcadet/commit/118cda587e2b3e6e44ba6709cd03ba957bfbe286))
+* **firmware:** set CONFIG_SPIRAM so a from-clean Heltec build links ([0658298](https://github.com/jagoda/meshcadet/commit/0658298723bd3159f74decc7f0b365654eb06eff))
+* **firmware:** stop a successful build being reported as a failure, and correct the channel log wording ([5973159](https://github.com/jagoda/meshcadet/commit/59731593bd4495559e5ce14f4d1fd8bfa33e806d))
+* **provisioner:** bound Web Serial waits and add opt-in diagnostic log ([698a4f8](https://github.com/jagoda/meshcadet/commit/698a4f89e91110388adc24304e99fd0d0860effd))
+* **site:** accept pre-slug app images on the Upgrade path for legacy releases ([626048d](https://github.com/jagoda/meshcadet/commit/626048dcecd589bd3aefd8ddf91897759970ccce))
+* **site:** bound the provisioner's Web Serial calls so a dead handle cannot hang the page ([76f0271](https://github.com/jagoda/meshcadet/commit/76f02715152ee1de8e8b5a696e224d53461826bc))
+* **site:** gate provisioner diagnostics behind #diagnostic_log ([f42dfdb](https://github.com/jagoda/meshcadet/commit/f42dfdb33c3bd890be7bbb6c12a19a44ef9347ea))
+* **site:** install pre-slug app images on the Upgrade path for a legacy release ([6604eca](https://github.com/jagoda/meshcadet/commit/6604eca18e7f128fb15b4ef9aefd7374d160442a))
+* **site:** remove setSignals diagnostic actions ([b8ac397](https://github.com/jagoda/meshcadet/commit/b8ac397f26c4f75e62c20d2c8ab1f3cfe1ae9276))
+* **site:** stop portrait gallery images overflowing their grid tracks ([a6fdc28](https://github.com/jagoda/meshcadet/commit/a6fdc28b2f091ab0d755db45f9c9433ebe50a673))
+* **site:** stop portrait gallery images overflowing their grid tracks ([33dbe6b](https://github.com/jagoda/meshcadet/commit/33dbe6b87d91320560882405c1bd9b7857677a89))
+* **text:** clamp every text budget on a UTF-8 character boundary ([82c35db](https://github.com/jagoda/meshcadet/commit/82c35db2c15102e93a812c8f8083a558a0e6ab8b))
+* **text:** clamp every text budget on a UTF-8 character boundary ([bae54bd](https://github.com/jagoda/meshcadet/commit/bae54bd2bd2aa02169a88182e6d264721aa42836))
+
+
+### Documentation
+
+* **adr:** add ADR-0019 multi-channel group messaging ([c7749d6](https://github.com/jagoda/meshcadet/commit/c7749d6536ccb342f44cdad932cf5f6e79b32925))
+* **adr:** add ADR-0019 multi-channel group messaging ([1891e56](https://github.com/jagoda/meshcadet/commit/1891e5687206008c7bfb2fc043ad8a3da08fd1b4))
+* **adr:** ADR-0019 multi-channel group messaging — every channel transmits and decrypts ([106c329](https://github.com/jagoda/meshcadet/commit/106c32928fa451b6abded0b0d28978c7226c9933))
+* present the channel flag as "default", not primary (ADR-0019 stage C) ([f23a592](https://github.com/jagoda/meshcadet/commit/f23a592d6d1e2885db09ac6564a36a35636bd57c))
+* **ui:** mark the Heltec picker render as a synthetic-cell probe ([35fe42b](https://github.com/jagoda/meshcadet/commit/35fe42b12777a360268f5aedd3491846c67762f5))
+
 ## [0.10.0](https://github.com/jagoda/meshcadet/compare/v0.9.0...v0.10.0) (2026-11-29)
 
 
