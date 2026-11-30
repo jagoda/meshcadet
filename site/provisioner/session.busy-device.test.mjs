@@ -5,7 +5,13 @@
 //     before the first frame, with a bounded fallback that still sends;
 //   * flash-bound commands get the longer attempt budget (so a 2 s
 //     flash-bound reply does not trigger a duplicate send);
-//   * mutating retries back off instead of flooding a busy device;
+//   * mutating retries back off and read retries wait a service quantum
+//     instead of flooding a busy device;
+//   * the READ attempt budget exceeds the measured ~1 s service time, and a
+//     missed attempt logs `DEVICE busy:` without shortening the NEXT
+//     command's budget;
+//   * a command is only handed to the next one after every duplicate reply
+//     has drained and the link has been quiet for the settle window;
 //   * EXPORT_HISTORY is sent exactly once and then waited on — never re-sent
 //     while a stream may be in progress;
 //   * a between-command buffered stray reply is discarded before the next
@@ -28,11 +34,13 @@ import {
   encodeFrame,
   FRAME_COMMIT_PROVISIONING,
   FRAME_EXPORT_HISTORY,
+  FRAME_QUERY_REGION,
   FRAME_QUERY_STATUS,
   FRAME_RSP_HISTORY_DONE,
   FRAME_RSP_HISTORY_ENTRY,
   FRAME_RSP_IDENTITY,
   FRAME_RSP_OK,
+  FRAME_RSP_REGION,
   FRAME_RSP_STATUS,
   FRAME_SET_NOTIF_DEFAULTS,
   HISTORY_MSG_TYPE_DM,
@@ -478,4 +486,163 @@ test("a complete stray reply buffered before the next command is discarded, not 
   );
 
   await session.disconnect();
+});
+
+// ── Between-command settle gate (the backlog that hid EXPORT_HISTORY) ────
+
+const EMPTY_REGION = new Uint8Array([0]); // name_len = 0
+
+test("a second connect read is not sent while the first command's duplicate reply is outstanding", async () => {
+  const sent = [];
+  let statusWrites = 0;
+  let duplicateDelivered = false;
+  let duplicateAt = 0;
+  const { port, push } = makeFakePort((chunk) => {
+    const { frameType } = decodeFrame(chunk);
+    sent.push({ frameType, at: Date.now() });
+    if (frameType === FRAME_QUERY_STATUS) {
+      statusWrites += 1;
+      if (statusWrites === 2) {
+        // Answer the RETRY promptly, then deliver the FIRST copy's late
+        // duplicate status+identity pair — exactly the traffic that used to
+        // land behind the next connect command and grow the backlog.
+        setTimeout(() => push(concat(statusFrame, identityFrame)), 5);
+        setTimeout(() => {
+          duplicateDelivered = true;
+          duplicateAt = Date.now();
+          push(concat(statusFrame, identityFrame));
+        }, 40);
+      }
+      return;
+    }
+    if (frameType === FRAME_QUERY_REGION) {
+      // The regression assertion: the page must have drained the duplicate
+      // and observed a quiet window before writing this frame.
+      assert.equal(
+        duplicateDelivered,
+        true,
+        "QUERY_REGION was sent before the previous command's duplicate reply arrived"
+      );
+      setTimeout(() => push(encodeFrame(FRAME_RSP_REGION, EMPTY_REGION)), 5);
+    }
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession({
+    retryAttemptMs: 30,
+    retryTotalMs: 600,
+    deviceBusyWaitMs: 20,
+    settleQuietMs: 60,
+    settleTimeoutMs: 1_000,
+    readStallTimeoutMs: 5_000,
+    reenumerationWindowMs: 60_000,
+  });
+  const diag = [];
+  session.enableDiagnostics((line) => diag.push(line));
+  await session.connect();
+
+  const { status } = await session.queryStatus();
+  assert.equal(status.provisioned, true);
+  assert.equal(statusWrites, 2, "the first QUERY_STATUS attempt must have timed out and been retried");
+
+  const region = await session.queryRegion();
+  assert.equal(region.name_len, 0);
+
+  const regionSend = sent.find((entry) => entry.frameType === FRAME_QUERY_REGION);
+  assert.ok(regionSend, "QUERY_REGION must have been sent");
+  assert.ok(
+    regionSend.at >= duplicateAt + 50,
+    `QUERY_REGION must wait out the quiet window after the duplicate reply ` +
+      `(duplicate at ${duplicateAt}, region at ${regionSend.at})`
+  );
+  assert.ok(
+    diag.some((line) => line.includes("DEVICE busy: QUERY_STATUS") && line.includes("unanswered after 30 ms")),
+    `expected the DEVICE busy notice for the missed first attempt, got:\n${diag.join("\n")}`
+  );
+  assert.ok(
+    diag.some((line) => line.includes("SETTLE") && line.includes("drained 1 duplicate copy")),
+    `expected the settle DIAG line to report the drained duplicate, got:\n${diag.join("\n")}`
+  );
+
+  await session.disconnect();
+});
+
+test("a missed first attempt does not shorten the NEXT command's attempt budget", async () => {
+  const sent = [];
+  let statusWrites = 0;
+  const { port, push } = makeFakePort((chunk) => {
+    const { frameType } = decodeFrame(chunk);
+    sent.push({ frameType, at: Date.now() });
+    if (frameType === FRAME_QUERY_STATUS) {
+      statusWrites += 1;
+      if (statusWrites === 2) {
+        setTimeout(() => push(concat(statusFrame, identityFrame)), 5);
+        // Drainable duplicate so the settle gate does not need its full bound.
+        setTimeout(() => push(concat(statusFrame, identityFrame)), 20);
+      }
+      return;
+    }
+    if (frameType === FRAME_QUERY_REGION) {
+      // 50 ms is inside this command's own 60 ms attempt, but well past any
+      // "the previous command was busy, so shorten the next one" regression.
+      setTimeout(() => push(encodeFrame(FRAME_RSP_REGION, EMPTY_REGION)), 50);
+    }
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession({
+    retryAttemptMs: 60,
+    retryTotalMs: 600,
+    deviceBusyWaitMs: 20,
+    settleQuietMs: 10,
+    settleTimeoutMs: 1_000,
+    readStallTimeoutMs: 5_000,
+    reenumerationWindowMs: 60_000,
+  });
+  await session.connect();
+
+  await session.queryStatus();
+  await session.queryRegion();
+
+  const regionSends = sent.filter((entry) => entry.frameType === FRAME_QUERY_REGION);
+  assert.equal(
+    regionSends.length,
+    1,
+    `the command after a busy one must keep its full 60 ms attempt (got ${regionSends.length} sends)`
+  );
+
+  await session.disconnect();
+});
+
+test("the connect sequence still issues its reads one at a time, never via Promise.all", () => {
+  const source = readFileSync(new URL("../provisioner.js", import.meta.url), "utf8");
+  const start = source.indexOf("async function queryAndRender()");
+  const end = source.indexOf("async function refreshLists", start);
+  assert.ok(start !== -1 && end > start, "queryAndRender and refreshLists must exist in that order");
+  const block = source.slice(start, end);
+  assert.ok(
+    !block.includes("Promise.all"),
+    "queryAndRender must not fan its seven reads out concurrently — the device serves one at a time"
+  );
+  let last = -1;
+  for (const call of [
+    "await session.queryStatus()",
+    "await renderRegion()",
+    "await renderBoard()",
+    "await renderCardUri()",
+    "await refreshLists()",
+  ]) {
+    const at = block.indexOf(call);
+    assert.ok(at > last, `expected ${call} to be awaited after the previous step`);
+    last = at;
+  }
+
+  const listsStart = source.indexOf("async function refreshLists()", start);
+  const listsEnd = source.indexOf("\n}\n", listsStart);
+  const lists = source.slice(listsStart, listsEnd);
+  assert.ok(!lists.includes("Promise.all"), "refreshLists must await listContacts/listChannels/listRooms in turn");
+  const contactsAt = lists.indexOf("await session.listContacts()");
+  const channelsAt = lists.indexOf("await session.listChannels()");
+  const roomsAt = lists.indexOf("await session.listRooms()");
+  assert.ok(contactsAt !== -1 && contactsAt < channelsAt && channelsAt < roomsAt);
 });

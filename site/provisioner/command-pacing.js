@@ -10,15 +10,24 @@
 // frame can be applied again by the device, so flooding it with retries is not
 // free — it is an extra flash write per repeat.
 //
-// This module centralises the resulting three policies, all pure and
-// host-tested (`command-pacing.test.mjs`) instead of being buried in the
-// session class:
+// Measured on a T-Deck Plus (firmware v0.11.0), even a READ takes roughly one
+// second — the admin server does an `EspNvs` open/read/drop per command — so a
+// 500 ms read attempt retried every healthy command and built a queue the
+// device could not drain. The read budget was raised above that service time,
+// and commands are now gated so only one is ever in flight and the link must
+// settle before the next is issued.
+//
+// This module centralises the resulting policies, all pure and host-tested
+// (`command-pacing.test.mjs`) instead of being buried in the session class:
 //
 //   1. Which command class a frame belongs to, and therefore which
-//      per-attempt/overall budget it gets.
-//   2. The backoff schedule between retries of mutating (flash-bound)
-//      frames.
-//   3. The liveness/timeout decision for a single-shot streaming command
+//      per-attempt/overall budget it gets (reads above the measured service
+//      time, flash-bound longer still).
+//   2. The backoff/busy wait between retries, and the exact notice logged when
+//      a first attempt goes unanswered.
+//   3. The between-command settle rule: every duplicate request copy answered
+//      AND a quiet window with no new bytes.
+//   4. The liveness/timeout decision for a single-shot streaming command
 //      (`EXPORT_HISTORY`), whose frame must never be re-sent.
 //
 // No build step: plain ES module, loaded directly by the browser and by
@@ -50,13 +59,81 @@ export const COMMAND_FLASH = "flash";
 export const COMMAND_STREAM = "stream";
 
 /**
- * Read-only budget, unchanged from the session's original
- * `RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS` and from the host CLI's defaults.
- * Reads allocate nothing in flash, so an immediate retry is harmless and
- * keeps status/rendering as responsive as it was before this policy.
+ * Read-only attempt budget.
+ *
+ * This is NO LONGER the host CLI's 500 ms default, and that is the point:
+ * measured on a T-Deck Plus running firmware v0.11.0, the admin server
+ * services roughly one command per second (`EspNvs` open/read/drop per
+ * command). A 500 ms attempt therefore timed out on EVERY read of a healthy
+ * device and re-sent it, so each connect command went out 2-3 times. Seven
+ * connect commands (QUERY_STATUS, QUERY_REGION, QUERY_DEVICE_INFO,
+ * QUERY_ADVERT, QUERY_CONTACTS, QUERY_CHANNELS, QUERY_ROOMS) then left a
+ * growing queue of duplicate frames on the device: in one session the
+ * answers arrived at 13:25:08.489, 09.547, 10.393, 11.494, 12.543, 13.591
+ * and 14.639 — successive service gaps of 0.846 s to 1.101 s — while the
+ * page was sending every 500 ms. An EXPORT_HISTORY sent once, correctly, at
+ * 13:25:36.900 then had to wait behind a QUERY_ROOMS duplicate from
+ * 13:25:14 before the device could even start it.
+ *
+ * 2_000 ms is ~1.8x the largest observed service gap (1.101 s) and ~2x the
+ * roughly one-second nominal rate, so a healthy device is never retried.
+ * The observed 1.101 s was itself measured UNDER a self-inflicted backlog,
+ * which makes it a pessimistic upper bound for one queued command, not a
+ * best case; 2 s still covers a device servicing two commands deep. Retrying
+ * a read is not free here — every duplicate is another NVS-heavy handler run
+ * that delays everything queued behind it — so the budget must sit above the
+ * service time, not be tuned by retrying into it.
  */
-export const FAST_ATTEMPT_MS = 500;
+export const FAST_ATTEMPT_MS = 2_000;
+/**
+ * Read-only overall budget. With the 2 s attempt above and the 1 s
+ * busy-device wait below, this permits at most four sends (attempts start at
+ * ~0, 3 s, 6 s and 9 s) — against roughly twenty 500 ms sends under the old
+ * pair — and only after the device has already missed a full service quantum
+ * four times.
+ */
 export const FAST_TOTAL_MS = 10_000;
+
+/**
+ * How long to wait before re-sending a READ whose attempt was not answered
+ * inside `FAST_ATTEMPT_MS`. This is the device's measured service quantum
+ * (~1 s): one command is already mid-NVS-operation when the timeout fires, so
+ * the next copy must wait for that work to finish instead of arriving on top
+ * of it. Requirement 3 of this fix: log the busy device and WAIT; never
+ * shorten the next command's budget to compensate.
+ */
+export const DEVICE_BUSY_WAIT_MS = 1_000;
+
+/**
+ * Quiet window that closes the gap between two commands.
+ *
+ * The page already knows how many duplicate copies of the previous request it
+ * sent (`sends - 1`), and waits for that many extra recognized replies. The
+ * quiet window is the second, independent half of the settle rule: no BYTE at
+ * all may arrive for this long before the next frame goes out. 250 ms is far
+ * above USB/CDC chunk-boundary jitter (the frames of one reply arrive within
+ * milliseconds of each other) and far below the ~1 s device service interval,
+ * so it costs at most ~0.25 s per command (~1.75 s across the seven-command
+ * connect sequence) while still proving no stale frame is trickling in.
+ */
+export const SETTLE_QUIET_MS = 250;
+/**
+ * Hard bound on the settle wait. A duplicate copy that the device accepted
+ * always produces its reply within about one service interval, so a few
+ * seconds is ample; if the device has dropped it entirely, proceeding after
+ * this bound (with a DIAG line) is better than stalling the page. Kept below
+ * the 5 s read-stall guard so a settle wait is never misdiagnosed as a dead
+ * link.
+ */
+export const SETTLE_MAX_WAIT_MS = 4_000;
+/** Re-evaluation slice while waiting on known outstanding duplicates. */
+export const SETTLE_POLL_MS = 100;
+
+/** Settle verdicts (see `decideLinkSettled`). */
+export const SETTLE_SETTLED = "settled";
+export const SETTLE_WAITING_QUIET = "waiting-quiet";
+export const SETTLE_WAITING_DUPLICATES = "waiting-duplicates";
+export const SETTLE_OVERDUE = "overdue";
 
 /**
  * Flash-bound budget.
@@ -77,6 +154,24 @@ export const FAST_TOTAL_MS = 10_000;
  */
 export const FLASH_ATTEMPT_MS = 3_000;
 export const FLASH_TOTAL_MS = 12_000;
+
+/**
+ * `QUERY_DEVICE_INFO`'s own budget — deliberately short overall because
+ * firmware that predates the frame answers SILENCE once provisioned
+ * (`admin_server`'s unknown-frame arm emits no reply), so a full read budget
+ * would make every status refresh against an older device look hung.
+ *
+ * Measured on the same v0.11.0 session as the reads above, QUERY_DEVICE_INFO
+ * was answered 0.846 s after its send (13:25:09.547 -> 13:25:10.393) while
+ * logging "3 attempts": the old 400 ms attempt was below the device's service
+ * time and queued 2-3 copies like every other read. One 2 s attempt covers
+ * that measured reply with 2.4x headroom; the 2.5 s total leaves no room for a
+ * second copy after the 1 s busy wait, so the optional probe is effectively
+ * single-shot against a busy device while still failing in 2 s on firmware
+ * that does not implement it.
+ */
+export const DEVICE_INFO_ATTEMPT_MS = 2_000;
+export const DEVICE_INFO_TOTAL_MS = 2_500;
 
 /**
  * Streaming (`EXPORT_HISTORY`) policy. The frame is sent exactly once; a
@@ -113,8 +208,10 @@ export const STREAM_POLL_MS = 1_000;
  * then capped at 4 s. The first retry's 500 ms is the same scale as the old
  * fixed attempt, so a transient lost frame still recovers promptly; later
  * retries space out because the device's admin thread is busy doing exactly
- * the flash work this command queued. Read-only commands keep immediate
- * retries (schedule 0) and streaming commands are never retried at all.
+ * the flash work this command queued. Read-only commands have no backoff of
+ * their own (schedule 0) but `retryWaitMs` adds `DEVICE_BUSY_WAIT_MS` to them,
+ * so they do not retry into a busy device either; streaming commands are never
+ * retried at all.
  */
 export const MUTATING_BACKOFF_MS = Object.freeze([500, 1_000, 2_000, 4_000]);
 
@@ -207,10 +304,11 @@ export function budgetForCommand(
 /**
  * Backoff before retrying after `failedAttempt` (1-based) failed.
  *
- * Only mutating/flash-bound frames back off; read-only commands return 0
- * (immediate retry, unchanged) and streaming commands return 0 because they
- * must never reach a retry path at all. The schedule is capped, so a command
- * with a long total budget cannot grow an unbounded sleep.
+ * Only mutating/flash-bound frames have their own backoff; read-only commands
+ * return 0 here (their actual retry delay is `retryWaitMs`'s busy-service
+ * quantum) and streaming commands return 0 because they must never reach a
+ * retry path at all. The schedule is capped, so a command with a long total
+ * budget cannot grow an unbounded sleep.
  */
 export function retryBackoffMs(kind, failedAttempt) {
   if (kind !== COMMAND_FLASH) {
@@ -221,6 +319,91 @@ export function retryBackoffMs(kind, failedAttempt) {
   }
   const index = Math.min(failedAttempt - 1, MUTATING_BACKOFF_MS.length - 1);
   return MUTATING_BACKOFF_MS[index];
+}
+
+/**
+ * Actual wait before the next send, given the class's backoff. Reads add the
+ * busy-device wait to their (otherwise zero) backoff, so a timed-out read
+ * waits a full service quantum instead of immediately adding another
+ * NVS-heavy handler run to the device's queue. Flash-bound frames already
+ * back off and are never made to wait LESS than their schedule; streaming
+ * frames never reach a retry path at all.
+ */
+export function retryWaitMs(kind, backoffMs, { busyWaitMs = DEVICE_BUSY_WAIT_MS } = {}) {
+  if (kind !== COMMAND_READ) {
+    return backoffMs;
+  }
+  return Math.max(backoffMs, busyWaitMs);
+}
+
+/**
+ * One-line notice for a command whose FIRST attempt went unanswered. The
+ * session prefixes this with a timestamp via its DIAG event hook, producing
+ * the exact `DEVICE busy: <command> unanswered after N ms` line operators
+ * are told to look for.
+ */
+export function deviceBusyNotice({ command, attemptMs }) {
+  return `DEVICE busy: ${command} unanswered after ${attemptMs} ms`;
+}
+
+/**
+ * How long the settle wait may last for a given number of outstanding duplicate
+ * copies: one quiet close-out window for the final copy, plus one service
+ * quantum and one quiet window for every copy that still has to arrive, capped
+ * by `SETTLE_MAX_WAIT_MS`. With no duplicates, only the one quiet window is
+ * needed — a device that keeps emitting unrelated log bytes cannot be waited
+ * out anyway, so proceeding after the window is better than burning the full
+ * cap.
+ */
+export function settleMaxWaitMs({
+  pendingDuplicateReplies = 0,
+  quietMs = SETTLE_QUIET_MS,
+  busyWaitMs = DEVICE_BUSY_WAIT_MS,
+  capMs = SETTLE_MAX_WAIT_MS,
+} = {}) {
+  if (pendingDuplicateReplies <= 0) {
+    return quietMs;
+  }
+  return Math.min(capMs, quietMs + pendingDuplicateReplies * (busyWaitMs + quietMs));
+}
+
+/**
+ * Decide whether the link between two commands has settled.
+ *
+ * Traffic-only inputs, deliberately: the session knows (a) when a byte last
+ * arrived (`lastTrafficAtMs`), and (b) how many duplicate request copies the
+ * just-finished command sent beyond the one whose reply it consumed
+ * (`pendingDuplicateReplies`). The rule is both halves, as required:
+ *
+ *   settled  <=>  every known duplicate has produced a recognized reply
+ *                 AND no byte has arrived for `quietMs`.
+ *
+ * The quiet window alone is not enough right after a busy command: a
+ * duplicate the device has queued behind the current one may still be a full
+ * service interval away. Counting the copies the page transmitted is what
+ * makes "the device has caught up" observable without any device-side
+ * signal. `"overdue"` bounds the wait when the device dropped a copy
+ * entirely; the caller logs it and proceeds rather than stalling.
+ */
+export function decideLinkSettled({
+  nowMs,
+  lastTrafficAtMs,
+  pendingDuplicateReplies = 0,
+  quietMs = SETTLE_QUIET_MS,
+  waitStartedAtMs = nowMs,
+  maxWaitMs = SETTLE_MAX_WAIT_MS,
+}) {
+  const quietElapsed = nowMs - lastTrafficAtMs;
+  if (pendingDuplicateReplies <= 0 && quietElapsed >= quietMs) {
+    return SETTLE_SETTLED;
+  }
+  if (nowMs - waitStartedAtMs >= maxWaitMs) {
+    return SETTLE_OVERDUE;
+  }
+  if (pendingDuplicateReplies > 0) {
+    return SETTLE_WAITING_DUPLICATES;
+  }
+  return SETTLE_WAITING_QUIET;
 }
 
 /** Streaming-wait verdicts (see `decideStreamWait`). */

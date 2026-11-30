@@ -213,12 +213,15 @@ all three in sync.
   `MAX_VALID_FRAME_PAYLOAD_LEN` in `host/src/session.rs`. Regression-guarded
   by `provisioner/session.smoke.test.mjs` (a mocked-Web-Serial orchestration
   test — no Rust counterpart to golden-vector against, unlike `codec.js`),
-  run by `pages-check.yml`'s `check` job. Busy-device pacing (this mission)
-  is factored into the three pure modules below: `waitForHostRxArmed()`
-  gates the first frame on firmware's readiness marker, flash-bound commands
-  get a longer budget with mutating-backoff retries, `exportHistory` is sent
-  exactly once and waited on instead of retried, and every command starts by
-  discarding buffered stray replies from earlier traffic.
+  run by `pages-check.yml`'s `check` job. Busy-device pacing is factored
+  into the pure modules below: `waitForHostRxArmed()` gates the first frame on
+  firmware's readiness marker, read attempts sit above the measured ~1 s
+  service time, flash-bound commands get a longer budget with
+  mutating-backoff retries, `exportHistory` is sent exactly once and waited on
+  instead of retried, every command starts by discarding buffered stray
+  replies, and a command only hands the queue to the next one after every
+  duplicate reply has drained and the line has been quiet for the settle
+  window.
 - `provisioner/ready-marker.js` — the exact `serial: host RX armed`
   readiness-marker contract (firmware-core's `HOST_RX_ARMED_MARKER`) plus
   the ≤4 s fallback used by `session.waitForHostRxArmed()`. Host-tested
@@ -226,8 +229,12 @@ all three in sync.
   so the two cannot drift).
 - `provisioner/command-pacing.js` — pure per-command timing policy:
   read-only vs. flash-bound vs. single-shot-stream classification, the
-  attempt/total budgets, the 500 ms → 4 s capped mutating retry backoff, and
-  the streaming liveness/deadline decision. Host-tested
+  attempt/total budgets (2 s reads — above the T-Deck's measured ~1 s service
+  time — 3 s flash, 2 s/2.5 s for the optional device-info probe), the 1 s
+  busy-device wait instead of an immediate read retry, the between-command
+  settle rule (`decideLinkSettled`: every known duplicate copy answered AND a
+  quiet window with no bytes), the 500 ms → 4 s capped mutating retry backoff,
+  and the streaming liveness/deadline decision. Host-tested
   (`provisioner/command-pacing.test.mjs`).
 - `provisioner/stray-frame.js` — pure classification of a received reply as
   expected, device error, recognized-but-unexpected stray (bounded discard)
@@ -235,8 +242,10 @@ all three in sync.
   the between-command frame-hygiene drain. Host-tested
   (`provisioner/stray-frame.test.mjs`).
   `provisioner/session.busy-device.test.mjs` covers the transport half:
-  marker wait/fallback, no duplicate flash-bound send, mutating backoff,
-  one-shot history export, and pre-buffered stray discard.
+  marker wait/fallback, no duplicate flash-bound send, mutating backoff, a
+  second connect read held back until the first command's duplicate reply and
+  quiet window settle, a missed first attempt not shortening the next
+  command's budget, one-shot history export, and pre-buffered stray discard.
 - `provisioner/diag-flag.js` — the developer-only diagnostic-log switch:
   the pure `isDiagnosticLogEnabled(hash)` decision (exact `#diagnostic_log`
   only) plus a one-shot `location.hash` read. No query parameter, no product
