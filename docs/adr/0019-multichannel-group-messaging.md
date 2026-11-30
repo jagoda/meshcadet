@@ -80,7 +80,7 @@ provisioning wire format carries a *list* (`MAX_CHANNELS = 8`,
 (`config_store.rs:523`), `list-channels` streams every entry
 (`firmware/src/admin_server.rs:582-601`, `host/src/main.rs:830-849`), the web
 provisioner renders all of them with a `Primary` column
-(`site/provisioner.js:677-691`), and the T-Deck's Groups tab lists every one
+(`site/provisioner.js:919-934`), and the T-Deck's Groups tab lists every one
 as a tappable conversation with a full compose box behind it
 (`firmware/src/main.rs:1585-1610`, `firmware/src/ui/mod.rs:3952`).
 
@@ -126,7 +126,7 @@ that already handles a list.
 | 21 | `firmware-core/src/dispatcher.rs:77/84` + `firmware/src/main.rs:3335` | dedup gate, upstream of decode | **no change** (see F4) |
 | 22 | `firmware/src/ui/mod.rs:3952` `SendGroupMsg { channel_hash, … }` | UI already carries a per-conversation hash | **no change** — the UI is already multi-channel |
 | 23 | `host/src/main.rs:830-849` `list-channels`, `:888-929` add/del | already list/add/remove freely | **no change** (§D7) |
-| 24 | `site/provisioner.js:677-691` channel table; `site/provisioner/codec.js:404-413` | already a list | **no change** except the two tooling defects (§D9) |
+| 24 | `site/provisioner.js:919-934` channel table; `site/provisioner/codec.js:404-413` | already a list | **no change** except the two tooling defects (§D9) |
 
 The blast radius is therefore **three functions and one boot local**: the
 config-store resolver, the two `main.rs` call sites, and the `Option<&[u8]>`
@@ -730,7 +730,7 @@ and nothing will.
 Two defects recon found, specified as fixes:
 
 **(a) The per-click random secret generator is a per-device divergence trap.**
-`site/provisioner.js:695-713` fills the field with a fresh
+`site/provisioner.js:944-954` fills the field with a fresh
 `crypto.getRandomValues` secret on every click. Nothing says that this key
 now exists on *one* device only, and a second click silently destroys a key
 the operator may have just pasted from another device. Operators provisioning
@@ -752,7 +752,7 @@ What the UI must say, and when:
 3. **In the empty channel table:** "No channels configured. Add the *same*
    secret on every device that should share a channel."
 4. **Extend the existing acknowledgement gate**
-   (`channel-secret-ack`, `provisioner.html:239-249`): it already warns the
+   (`channel-secret-ack`, `provisioner.html:296-306`): it already warns the
    key cannot be removed later; add that it also cannot be *shared* later,
    because the device never reads a secret back (`RSP_CHANNEL` carries the
    hash only, ADR-0002 §"the channel secret stays on-device").
@@ -798,7 +798,7 @@ sharing both exist. Reuse their format and code path:
     `channelSecretConfirmed` is true, rendering the QR with an explicit
     "this QR is a copy of the channel key — anyone who photographs it can
     read and write this channel" line. Cleared by `resetChannelSecretUi`
-    (`provisioner.js:728-733`).
+    (`provisioner.js:970-975`).
 - **Parse side** exists in both (a pure function with a round-trip test
   mirroring `contact-uri.test.mjs`'s shape), wired to nothing user-facing in
   this ADR; a "paste a channel invite" input can follow.
@@ -810,7 +810,7 @@ sharing both exist. Reuse their format and code path:
   (`protocol/src/provisioning.rs:846`), `codec.js:405` does the same
   (`.subarray(0, MAX_NAME_LEN)`), `host/src/main.rs:899` passes the name
   through unchecked, and the browser input advertises
-  `maxlength="64"` (`site/provisioner.html:252`) — a *character* cap where
+  `maxlength="64"` (`site/provisioner.html:309`) — a *character* cap where
   the limit is a *byte* cap, and twice the real value. Fix: refuse, don't
   truncate, mirroring the one place the repo already does it right
   (`Cmd::Identity`'s `MAX_NAME_LEN` check, `host/src/main.rs:686-690`):
@@ -820,7 +820,7 @@ sharing both exist. Reuse their format and code path:
   enforces the same 32-byte bound for the device name), refusing on submit
   with the byte count. Keep the wire encoder's clamp as defence in depth.
   **Same class, same fix, `add-contact`:** the contact-name input has the
-  identical `maxlength="64"` (`provisioner.html:198`) and
+  identical `maxlength="64"` (`provisioner.html:255`) and
   `encodeAddContact` the identical silent clamp (`codec.js:376`).
 - **X-2 No channel share affordance** — (b) above.
 - **X-3 The Groups snapshot clamps `key_len` differently from everything
@@ -978,7 +978,7 @@ true.
    `--primary` help text (`host/src/main.rs:203-207` → "Mark this channel as
    the default: the channel compose opens on. Every provisioned channel
    sends and receives."), the browser checkbox label and table column
-   (`provisioner.html:215,254-255`, `Primary` → `Default`, plus "the first
+   (`provisioner.html:272,310-312`, `Primary` → `Default`, plus "the first
    channel added becomes the default" in the empty state), the browser's
    `add-channel` success text ("Channel added." → "Channel added. Reboot the
    device to put it on air."), and the ADR-0002 §7 sentence from X-6.
@@ -1222,8 +1222,8 @@ re-measured from a device, and no upstream source is vendored.
 - `host/src/main.rs:205,686-690,830-849,888-929,1251-1300,1388-1432,` 
   `1560-1720` — CLI surfaces, name-length precedent, URI builders/parsers.
 - `site/provisioner/contact-uri.js:24-46`; `site/provisioner/validation.js:54-`
-  `101`; `site/provisioner/codec.js:375-413`; `site/provisioner.js:677-713,`
-  `728-733`; `site/provisioner.html:198,236-258` — the tooling surfaces and
+  `101`; `site/provisioner/codec.js:375-413`; `site/provisioner.js:919-954,`
+  `970-975`; `site/provisioner.html:255,296-317` — the tooling surfaces and
   the two defects.
 - `docs/adr/0001-charter.md:75-95` (wire interop, no public channels),
   `docs/adr/0002-provisioning-wire-format.md:24,83,421-422` (channel list,

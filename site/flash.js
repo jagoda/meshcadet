@@ -89,7 +89,11 @@
 // finding closes off). Exports `ESPLoader`/`Transport`, the same two
 // classes esp-web-tools' own src/flash.ts drives internally.
 import { ESPLoader, Transport } from "./vendor/esptool-js.js";
-import { isValidUpdateMeta, resolveUpdateMetaApp } from "./upgrade-gate.js";
+import {
+  allowsPreSlugLegacy,
+  isValidUpdateMeta,
+  resolveUpdateMetaApp,
+} from "./upgrade-gate.js";
 import { boardBySlug, resolveFreshInstall } from "./flash-manifest.js";
 import {
   verifyBoardSlug,
@@ -787,15 +791,41 @@ async function runUpgradeFlash() {
     // esp_app_desc_t at 0x20 and no partition table at all, so its fit is
     // checked against the `factory` bounds mirrored in partition-layout.js
     // (from firmware/partitions.csv, drift-guarded by its test).
-    const descriptor = verifyBoardSlug(appBytes, board, [APP_IMAGE_DESC_OFFSET]);
+    //
+    // A LEGACY (pre-per-board) update-meta.json is this path's counterpart of
+    // the Fresh path's board-less manifest.json, and gets the same one
+    // compatibility rule: those releases' images predate the static board
+    // slug, so their `version` is ESP-IDF's "1" fallback rather than a board
+    // slug, and `allowPreSlugLegacy` is what admits them. Without it every
+    // pre-per-board release would be offered for Upgrade by the gates above
+    // (ADR-0009 D2 resolves their app asset for the T-Deck Plus) and then
+    // always refused here, after the download.
+    //
+    // Scope is unchanged: allowsPreSlugLegacy (upgrade-gate.js) is true only
+    // for the legacy meta shape AND a board whose BOARDS entry accepts
+    // pre-per-board images (the T-Deck Plus alone today — resolveUpdateMetaApp
+    // already refused a legacy meta for every other board). A board-qualified
+    // update-meta.json never sets it, and `verifyBoardSlug` keeps a KNOWN
+    // board slug authoritative, so a Heltec image stays refused.
+    const descriptor = verifyBoardSlug(appBytes, board, [APP_IMAGE_DESC_OFFSET], {
+      allowPreSlugLegacy: allowsPreSlugLegacy(currentUpdateMeta, board),
+    });
     if (!descriptor.ok) {
       throw new Error(descriptor.message);
     }
-    logToConsole(
-      `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
-        16
-      )} matches the selected ${board}.`
-    );
+    if (descriptor.preSlugLegacy) {
+      logToConsole(
+        `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+          16
+        )} is a pre-slug value, not a board slug. This version's update-meta.json has no per-board entry, which can only mean the T-Deck Plus (those releases predate the Heltec V4) — accepting it for the T-Deck Plus.`
+      );
+    } else {
+      logToConsole(
+        `Board identity: esp_app_desc.version "${descriptor.version}" at 0x${descriptor.offset.toString(
+          16
+        )} matches the selected ${board}.`
+      );
+    }
 
     const fit = verifyAppOnlyImageFits(appBytes);
     if (!fit.ok) {

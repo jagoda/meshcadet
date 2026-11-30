@@ -347,7 +347,11 @@ entirely, so `site/flash-manifest.js` treats it as a T-Deck Plus image (and
 refuses it for the Heltec V4). Those images also predate the static board
 slug, so `site/esp-app-descriptor.js` accepts their pre-slug
 `esp_app_desc.version` only on that board-less T-Deck path; a known board
-slug is still authoritative. Partition table and bootloader are shared, so
+slug is still authoritative. The Upgrade path has the same rule for the same
+releases: a legacy (no `builds[]`) `update-meta.json` resolves only for the
+T-Deck Plus (ADR-0009 D2), and `site/upgrade-gate.js`'s
+`allowsPreSlugLegacy` is what licenses its pre-slug app image — both paths
+authorise "predates the slug", never "a different board". Partition table and bootloader are shared, so
 `layout_hash` and `upgrade_safe` stay identical across a release's boards,
 while the per-board app assets differ. See `docs/release-reproducibility.md`
 for the per-board rebuild commands.
