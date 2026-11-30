@@ -121,6 +121,8 @@ pub mod room_reflood_reset_requires_route;
 pub mod room_session_erase;
 pub mod room_watermark_persist;
 pub mod screen_markup_drift;
+/// PSRAM enablement guard over every board's resolved sdkconfig stack.
+pub mod sdkconfig_psram;
 pub mod slint_thread_affinity;
 pub mod ui_event_parity;
 /// Upstream wire-conformance vector generator (issue #214) — see the module doc.

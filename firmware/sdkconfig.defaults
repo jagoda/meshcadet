@@ -93,10 +93,47 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=49152
 # instead of an assumption about the toolchain.
 CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y
 
-# ── T-Deck Plus hardware ─────────────────────────────────────────────────────────
-# 8 MB octal PSRAM — needed for UI framebuffers and rotating conversation history.
-CONFIG_ESP32S3_SPIRAM_SUPPORT=y
+# ── PSRAM (T-Deck Plus default; the Heltec overlays flip only the bus mode) ──────
+#
+# 8 MB octal PSRAM on the T-Deck Plus (and on the Heltec V4 R8) — needed for UI
+# framebuffers and rotating conversation history. `firmware-core`'s board table
+# declares the same mode per board (`T_DECK_PLUS_PROFILE` /
+# `HELTEC_V4_R8_PROFILE` = Octal, `HELTEC_V4_R2_PROFILE` = Quad); the Heltec R2
+# overlay is the only build that needs QUAD.
+#
+# `CONFIG_SPIRAM=y` is the ONLY switch that enables PSRAM under the pinned
+# ESP-IDF v5.2.2 (`components/esp_psram/esp32s3/Kconfig.spiram`: `config
+# SPIRAM`, `default "n"`). Everything else in the SPI RAM menu — including the
+# `SPIRAM_MODE_*` choice right below — is inside `menu "SPI RAM config"`,
+# which `depends on SPIRAM`: setting a mode with SPIRAM unset is inert.
+#
+# Defect (reported from a clean Heltec build that failed to LINK with
+# `undefined reference to esp_psram_is_initialized` / `esp_psram_get_size`):
+# this file used to set the LEGACY `CONFIG_ESP32S3_SPIRAM_SUPPORT=y` and never
+# `CONFIG_SPIRAM=y`. The legacy name is not a Kconfig symbol at all in 5.2.2
+# (`grep '^config ESP32S3_SPIRAM_SUPPORT'` over components/ and Kconfig finds
+# nothing); the only thing that ever gave it meaning was kconfgen's
+# deprecated-option rename table
+# (`components/esp_hw_support/sdkconfig.rename.esp32s3`: `CONFIG_ESP32S3_SPIRAM_SUPPORT`
+# -> `CONFIG_SPIRAM`), a TEXTUAL rewrite of sdkconfig/defaults files. A
+# from-clean target directory resolved `# CONFIG_SPIRAM is not set` (the
+# rewrite did not fire on that first configure, and once an sdkconfig exists it
+# outranks the defaults, so the n is sticky). With SPIRAM unset,
+# `components/esp_psram/CMakeLists.txt` never adds `esp_psram.c` — the file
+# that defines those two functions — while `include/esp_psram.h` declares them
+# unconditionally, which is exactly why `cargo check` and a T-Deck-only
+# `check-all-features.sh` step could not see it. Warm `firmware/target` dirs
+# masked it: their sdkconfig already carried `CONFIG_SPIRAM=y`.
+# `xtask verify-sdkconfig-psram` now guards this file and every overlay, so
+# restoring the legacy spelling fails CI instead of a fresh-clone build.
+#
+# `SPIRAM_SPEED_*` is deliberately NOT pinned: Kconfig's own default is
+# `SPIRAM_SPEED_40M` (same file, `choice SPIRAM_SPEED`), which is what every
+# shipped board image has used, so writing it here would only restate a
+# default.
+CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
+# CONFIG_SPIRAM_MODE_QUAD is not set
 
 # 240 MHz for LoRa timing accuracy and UI responsiveness.
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

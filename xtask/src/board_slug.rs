@@ -88,6 +88,12 @@ pub struct BoardBuild {
     pub overlay: Option<&'static str>,
     /// Required `esp_app_desc.version` — this board's slug.
     pub slug: &'static str,
+    /// This board's PSRAM bus mode, matching `firmware-core`'s
+    /// `BoardProfile.psram` (`T_DECK_PLUS_PROFILE` and `HELTEC_V4_R8_PROFILE`
+    /// are octal, `HELTEC_V4_R2_PROFILE` is quad). Guarded against the
+    /// sdkconfig stack by [`crate::sdkconfig_psram::check`]; it lives here so
+    /// the board matrix stays the single place a board's build is described.
+    pub psram: crate::sdkconfig_psram::PsramMode,
     /// The board model this build compiles for. Its
     /// [`BoardId::slug`](firmware_core::board::BoardId::slug) is the single
     /// source of truth for `slug`, checked by [`check`] — the firmware reports
@@ -105,6 +111,7 @@ pub const BOARD_BUILDS: &[BoardBuild] = &[
         cargo_feature: None,
         overlay: None,
         slug: "tdeck-plus",
+        psram: crate::sdkconfig_psram::PsramMode::Octal,
         board_id: BoardId::TDeckPlus,
     },
     BoardBuild {
@@ -112,6 +119,7 @@ pub const BOARD_BUILDS: &[BoardBuild] = &[
         cargo_feature: Some("board-heltec-v4"),
         overlay: Some("sdkconfig.heltec-v4.defaults"),
         slug: "heltec-v4",
+        psram: crate::sdkconfig_psram::PsramMode::Quad,
         board_id: BoardId::HeltecV4,
     },
     BoardBuild {
@@ -119,6 +127,7 @@ pub const BOARD_BUILDS: &[BoardBuild] = &[
         cargo_feature: Some("heltec-probe"),
         overlay: Some("sdkconfig.heltec-probe.defaults"),
         slug: "heltec-v4",
+        psram: crate::sdkconfig_psram::PsramMode::Quad,
         board_id: BoardId::HeltecV4,
     },
 ];
@@ -749,6 +758,7 @@ board-heltec-v4 = []
             cargo_feature: Some("board-heltec-v4"),
             overlay: Some("sdkconfig.heltec-v4.defaults"),
             slug: "heltec-v5",
+            psram: crate::sdkconfig_psram::PsramMode::Quad,
             board_id: BoardId::HeltecV4,
         };
         let violation = slug_model_mismatch(&typo).expect("a drifted slug must be reported");

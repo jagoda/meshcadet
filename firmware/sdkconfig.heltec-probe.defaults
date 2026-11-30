@@ -32,6 +32,13 @@
 # The R2 part is quad PSRAM. Kconfig treats the three `SPIRAM_MODE_*` choices as
 # one radio group, so the octal symbol is explicitly unset rather than merely
 # overridden.
+#
+# As in the production Heltec overlay, PSRAM itself is enabled by the base
+# `sdkconfig.defaults` (`CONFIG_SPIRAM=y`) and inherited here; this file only
+# picks the bus mode. `xtask verify-sdkconfig-psram` resolves that inherited
+# stack per board, so this probe cannot silently regress to "no PSRAM" (which
+# would make the probe's 0 MB reading meaningless — see the R2-vs-R8 decision
+# table above) or to the wrong mode.
 CONFIG_SPIRAM_MODE_QUAD=y
 # CONFIG_SPIRAM_MODE_OCT is not set
 

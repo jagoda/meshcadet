@@ -533,10 +533,11 @@ jobs:
       - uses: actions/checkout@v7
 
       # `test`'s job-level `if:` (above) only runs `cargo test --workspace`
-      # — which is where all 17 xtask static guards (pm_apb_lock_gate,
+      # — which is where all 18 xtask static guards (pm_apb_lock_gate,
       # lock_gate, lock_integrity_fixes, render_asleep_gate,
       # ui_event_parity, power_provenance, slint_thread_affinity, the
-      # glyph/font-table/emoji-subset trio, and the seven room_* guards)
+      # glyph/font-table/emoji-subset trio, sdkconfig_psram, and the seven
+      # room_* guards)
       # actually execute, as #[test]s — when `needs.changes.outputs.full`
       # and `.host` are both false. A firmware-only diff (this job's own
       # trigger condition) sets exactly that, so without this step every

@@ -32,6 +32,25 @@ TARGET=xtensa-esp32s3-espidf
 echo "=== firmware cross-compile check: target=$TARGET ==="
 echo ""
 
+# ── PSRAM sdkconfig preflight (host-only, milliseconds) ─────────────────────────
+#
+# This script only ever builds the T-Deck sdkconfig: the board-specific steps
+# below deliberately do NOT pass a `sdkconfig.<board>.defaults` overlay (it
+# would force an ESP-IDF C rebuild for the rest of the script), so a board
+# overlay that resolves `# CONFIG_SPIRAM is not set` is invisible here — and a
+# warm `firmware/target` dir keeps whatever its sdkconfig already said, so the
+# only place the defect ever showed was a clean clone / CI cache miss, at LINK
+# time in board_pins.rs (`undefined reference to esp_psram_is_initialized`).
+#
+# `xtask verify-sdkconfig-psram` resolves every board's base+overlay stack
+# statically, from CLEAN semantics (`CONFIG_SPIRAM` defaults to n, and the whole
+# SPI RAM menu depends on it), so it fails on the clean interpretation of these
+# files even when this machine's target dir is warm. It needs no ESP toolchain.
+echo "--- preflight: xtask verify-sdkconfig-psram"
+(cd "$SCRIPT_DIR/.." && cargo run --quiet --locked -p xtask --bin xtask -- verify-sdkconfig-psram)
+echo "    PASS"
+echo ""
+
 # Default (production) — no features active.
 echo "--- [1/9] default (production): cargo build --target $TARGET"
 cargo build --target "$TARGET"
@@ -84,7 +103,9 @@ echo ""
 # overlay (that would force an ESP-IDF C rebuild for the rest of the script and
 # change every other configuration's sdkconfig). The runtime PSRAM assertion in
 # the firmware, and `scripts/build-heltec-v4.sh`, are what make the overlay a
-# required part of an actual device build.
+# required part of an actual device build. The overlay's *resolved* PSRAM
+# enablement is gated by the `xtask verify-sdkconfig-psram` preflight at the top
+# of this script, precisely because this step cannot see it.
 echo "--- [6/9] board-heltec-v4: cargo build --target $TARGET --features board-heltec-v4"
 cargo build --target "$TARGET" --features board-heltec-v4
 echo "    PASS"
