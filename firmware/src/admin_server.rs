@@ -92,6 +92,19 @@
 //!
 //! Reads of `mc_rts` (`FRAME_QUERY_LOCK`, below) are unrestricted — the
 //! invariant is about writes, not reads.
+//!
+//! # Undecodable host RX is observable, not silent
+//!
+//! Every byte the frame loop discards without producing a frame — leading
+//! non-magic bytes during resync, a bad CRC/magic candidate, an oversized
+//! length, or a partial frame dropped when the RX buffer fills — is fed to
+//! `firmware_core::serial_rx::UndecodableRxWindow`. The first event logs
+//! immediately; subsequent events are aggregated and summarised at most once
+//! per `UNDECODABLE_RX_LOG_INTERVAL_MS` with the discarded byte/event counts
+//! and the leading bytes of the first candidate. Channel-secret frames are
+//! redacted (`firmware_core::prov_diag`). This is deliberately rate-limited:
+//! a desynced stream otherwise produces one warning per discarded byte, and
+//! the previous per-error warning had no byte context at all.
 
 use std::io::Write;
 use std::sync::mpsc::SyncSender;
@@ -279,6 +292,14 @@ pub fn run(
     // per-tick pushes `main.rs` batches into a periodic log line.
     let mut evt_dropped: u32 = 0;
 
+    // Rate-limited window for host bytes that arrive but never decode to a
+    // valid frame (bad CRC/magic, an oversized length, or a partial frame
+    // dropped when the RX buffer fills). Without this, a desynced or
+    // truncated inbound stream is discarded silently — the symptom that made
+    // the pre-driver RX latch look like "the device ignores us". See
+    // `firmware_core::serial_rx`'s module doc for the reporting contract.
+    let mut undecodable_rx = firmware_core::serial_rx::UndecodableRxWindow::new();
+
     // Stack HWM immediately after setup, before the frame loop — the exact
     // point an on-hardware boot crashed as a `pthread`-task stack overflow
     // (see `main.rs`'s `admin_server` spawn site and the
@@ -315,6 +336,7 @@ pub fn run(
         // ── Frame synchronisation ────────────────────────────────────────────
         let sync = find_magic_start(&rx_buf[..rx_len]);
         if sync > 0 {
+            log_undecodable_rx(&mut undecodable_rx, sync as u32, &rx_buf[..sync]);
             rx_buf.copy_within(sync..rx_len, 0);
             rx_len -= sync;
             continue;
@@ -333,7 +355,8 @@ pub fn run(
             &rx_buf[..rx_len],
             firmware_core::rx_loop_guard::MAX_VALID_REQUEST_PAYLOAD_LEN,
         ) {
-            log::warn!("admin_server: oversized plen in candidate frame — resyncing");
+            log_undecodable_rx(&mut undecodable_rx, 1, &rx_buf[..rx_len]);
+            log::debug!("admin_server: oversized plen in candidate frame — resyncing");
             if rx_len > 0 {
                 rx_buf.copy_within(1..rx_len, 0);
                 rx_len -= 1;
@@ -394,13 +417,19 @@ pub fn run(
                 // the same comparison that silently drifted out of parity
                 // with the sibling loop — hence the shared call instead of
                 // a third hand transcription.
+                let buffered = rx_len;
                 if firmware_core::rx_loop_guard::flush_if_rx_buffer_full(&mut rx_len, RX_BUF_LEN) {
-                    log::warn!("admin_server: RX buffer full with no valid frame — flushing");
+                    // The flush is a partial frame being dropped — feed the
+                    // discarded bytes to the same rate-limited warning as a
+                    // bad CRC instead of leaving it silent.
+                    log_undecodable_rx(&mut undecodable_rx, buffered as u32, &rx_buf[..buffered]);
+                    log::debug!("admin_server: RX buffer full with no valid frame — flushing");
                 }
             }
             Err(e) => {
                 // Bad CRC or magic mismatch.  Discard the first byte and resync.
-                log::warn!("admin_server: frame decode error: {:?}", e);
+                log::debug!("admin_server: frame decode error: {:?}", e);
+                log_undecodable_rx(&mut undecodable_rx, 1, &rx_buf[..rx_len]);
                 if rx_len > 0 {
                     rx_buf.copy_within(1..rx_len, 0);
                     rx_len -= 1;
@@ -1587,6 +1616,55 @@ fn send_error(out: &mut impl Write, code: u8, msg: &[u8]) -> anyhow::Result<()> 
     let mut payload_buf = [0u8; 128];
     let plen = encode_rsp_error(code, msg, &mut payload_buf);
     send_frame(out, FRAME_RSP_ERROR, &payload_buf[..plen])
+}
+
+/// Rate-limited warning for host bytes that arrived but did not decode to a
+/// valid frame.
+///
+/// The first event logs immediately; later events are counted and summarised
+/// at most once per `firmware_core::serial_rx::UNDECODABLE_RX_LOG_INTERVAL_MS`.
+/// The sample is redacted when it can contain a channel-secret frame (same
+/// policy as `provisioning_server`'s raw-RX diagnostic). Called for a bad
+/// CRC/magic mismatch, an oversized length candidate, leading non-magic bytes
+/// discarded during resync, and a partial frame dropped when the buffer fills.
+fn log_undecodable_rx(
+    window: &mut firmware_core::serial_rx::UndecodableRxWindow,
+    discarded_bytes: u32,
+    candidate: &[u8],
+) {
+    let Some(summary) = window.record(crate::uptime_ms(), discarded_bytes, candidate) else {
+        return;
+    };
+
+    if summary.redacted() {
+        log::warn!(
+            "admin_server: undecodable host RX: {} byte(s) discarded in {} event(s); \
+             first bytes: [redacted: channel-secret frame]",
+            summary.bytes(),
+            summary.events(),
+        );
+        return;
+    }
+
+    let mut hex_buf = [0u8; firmware_core::serial_rx::RX_SAMPLE_BYTES * 2];
+    let hex = firmware_core::serial_rx::hex_lower_into(summary.sample(), &mut hex_buf)
+        .unwrap_or("?");
+    if hex.is_empty() {
+        log::warn!(
+            "admin_server: undecodable host RX: {} byte(s) discarded in {} event(s); \
+             first bytes: (none)",
+            summary.bytes(),
+            summary.events(),
+        );
+    } else {
+        log::warn!(
+            "admin_server: undecodable host RX: {} byte(s) discarded in {} event(s); \
+             first bytes: {}",
+            summary.bytes(),
+            summary.events(),
+            hex,
+        );
+    }
 }
 
 /// Find the index of the first byte that could start a `PROV_MAGIC` sequence.

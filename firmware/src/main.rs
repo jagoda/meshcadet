@@ -3,7 +3,8 @@
 //!
 //! # Boot sequence
 //! 1. esp-idf runtime init (`link_patches`, default logger).
-//! 1.5. Install USB-Serial-JTAG interrupt-driven driver (production — enables stdin).
+//! 1.5. Install USB-Serial-JTAG interrupt-driven driver + drain pre-driver RX
+//!    (production — enables stdin and emits the `serial: host RX armed` marker).
 //! 2. Load (or generate + persist) Ed25519 identity from NVS — OR, in a `hil`
 //!    build, derive a fixed compiled Ed25519 seed (`hil_keys.rs`).
 //! 3. Initialise SX1262 at the locked preset.
@@ -725,6 +726,39 @@ fn send_ui_event(evt_tx: &SyncSender<ui::UiEvent>, dropped: &mut u32, event: ui:
     firmware_core::ui::ui_task_boundary::send_or_count(evt_tx, event, dropped);
 }
 
+/// Non-blocking read of the USB-Serial-JTAG **hardware RX FIFO** through the
+/// VFS polling path.
+///
+/// Must be called before `esp_vfs_usb_serial_jtag_use_driver`: the polling
+/// VFS read uses `usb_serial_jtag_ll_read_rxfifo` and therefore sees a packet
+/// the driver's ISR never latched. The driver's `usb_serial_jtag_read_bytes`
+/// only drains its (still empty) ring buffer.
+#[cfg(not(feature = "hil"))]
+fn read_usj_hw_fifo_nonblocking(buf: &mut [u8]) -> usize {
+    use std::io::Read;
+    let mut stdin = std::io::stdin();
+    stdin.read(buf).unwrap_or(0)
+}
+
+/// Non-blocking read of the USB-Serial-JTAG driver ring buffer.
+#[cfg(not(feature = "hil"))]
+fn read_usj_driver_ring_nonblocking(buf: &mut [u8]) -> usize {
+    // SAFETY: the driver is installed in `run()` before this is called, and
+    // `buf` is a valid writable slice for `buf.len()` bytes.
+    let n = unsafe {
+        esp_idf_svc::sys::usb_serial_jtag_read_bytes(
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            buf.len() as u32,
+            0, // non-blocking
+        )
+    };
+    if n > 0 {
+        n as usize
+    } else {
+        0
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     // ── CORE-0 INTERRUPT BUDGET: read `docs/interrupt-budget.md` before adding
     //    a peripheral driver to this function. ────────────────────────────────
@@ -768,17 +802,71 @@ fn run() -> anyhow::Result<()> {
             )
         };
         if ret == 0 {
-            unsafe { esp_idf_svc::sys::esp_vfs_usb_serial_jtag_use_driver() };
             // Disable CR→LF translation on the VFS RX path so that binary
             // 0x0D/0x0A bytes in provisioning frames are not mangled.
             // Belt-and-suspenders: provisioning_server and admin_server now
             // read via usb_serial_jtag_read_bytes (bypassing VFS entirely),
-            // but this guards any remaining VFS reader.
+            // but this guards any remaining VFS reader — and the pre-driver
+            // drain below reads through VFS while it is still in polling mode.
             unsafe {
                 esp_idf_svc::sys::esp_vfs_dev_usb_serial_jtag_set_rx_line_endings(
                     esp_idf_svc::sys::esp_line_endings_t_ESP_LINE_ENDINGS_LF,
                 );
             }
+
+            // ── Pre-driver RX drain (client-facing: `serial: host RX armed`) ──
+            //
+            // Nothing has read from the port before this point: the only
+            // prior call configures the VFS line-ending mode and touches no
+            // FIFO bytes.
+            //
+            // WHAT LATCHES: a host that writes immediately after opening the
+            // port (the web client does, within milliseconds of the
+            // `port.open()` reset) can deliver a full USB OUT packet BEFORE
+            // this install call. The peripheral holds that packet in its RX
+            // FIFO and sets `SERIAL_OUT_RECV_PKT` /
+            // `serial_out_ep_data_avail`; while the FIFO holds data it NAKs
+            // every later OUT packet. ESP-IDF's install path clears
+            // `SERIAL_OUT_RECV_PKT` (with the other status bits) *before* it
+            // allocates the ISR, so the already-pending packet's receive flag
+            // is gone, no ISR ever runs to read it, and RX stays dead for the
+            // rest of the boot — while TX keeps working normally. This is the
+            // same defect as espressif/arduino-esp32 issue #13138 (in
+            // `HWCDC::begin()`). The upstream-correct fix is to stop clearing
+            // `SERIAL_OUT_RECV_PKT` in `usb_serial_jtag.c` so the ISR drains
+            // the pending packet once the interrupt is enabled; NOTICE policy
+            // forbids patching or vendoring ESP-IDF, so we drain locally.
+            //
+            // WHY THIS UNLATCHES IT: reading the hardware FIFO clears
+            // `serial_out_ep_data_avail`, which lets the peripheral accept the
+            // host's next OUT packet; the ISR installed above then moves it
+            // into the driver ring buffer and RX resumes. The VFS is still in
+            // its polling mode here — the `use_driver` switch is below — and
+            // that polling path reads the hardware FIFO directly via
+            // `usb_serial_jtag_ll_read_rxfifo`. The driver's
+            // `usb_serial_jtag_read_bytes` would only see the (still empty)
+            // ring buffer, which is why the first drain must go through VFS.
+            // The second drain empties the ring for anything the newly
+            // enabled ISR latched during install.
+            //
+            // BOUND: 64 bytes (`PRE_DRIVER_RX_DRAIN_CAP_BYTES`). A blocked
+            // peripheral holds at most one 64-byte USB full-speed packet —
+            // every later OUT packet is NAKed while that one is pending — so
+            // this is the entire recoverable backlog, and the fixed cap makes
+            // the loop terminate no matter how the endpoint behaves.
+            //
+            // WHY ONLY BOOT-WRITING CLIENTS ARE AFFECTED: the Rust CLI opens
+            // the port and waits for the device, so it never writes inside
+            // this window; a browser `port.open()` resets the chip and its
+            // first `QUERY_STATUS` follows within milliseconds.
+            let mut drained = firmware_core::serial_rx::PreDriverRxDrain::new();
+            drained.read_until_idle(read_usj_hw_fifo_nonblocking);
+
+            unsafe { esp_idf_svc::sys::esp_vfs_usb_serial_jtag_use_driver() };
+
+            // Catch a packet the ISR latched while the VFS FIFO drain ran.
+            drained.read_until_idle(read_usj_driver_ring_nonblocking);
+
             // Disable LF→CRLF translation on the VFS TX path. admin_server
             // writes provisioning response frames via std::io::stdout(), which
             // routes through this VFS console. The default LF→CRLF expansion
@@ -795,6 +883,30 @@ fn run() -> anyhow::Result<()> {
             log::info!(
                 "USB-Serial-JTAG driver installed — raw-binary RX enabled (512B ring buffer)"
             );
+
+            let mut hex_buf = [0u8; firmware_core::serial_rx::MAX_HEX_CHARS];
+            // Same redaction policy as `provisioning_server`'s raw-RX
+            // diagnostic: a host that writes during boot can send an
+            // ADD_CHANNEL/DEL_CHANNEL frame, whose payload is channel-secret
+            // material. Keep the count (useful) and suppress the bytes.
+            let hex = if firmware_core::prov_diag::buffer_holds_secret_bearing_frame(
+                drained.bytes(),
+            ) {
+                "[redacted: channel-secret frame]"
+            } else {
+                firmware_core::serial_rx::hex_lower_into(drained.bytes(), &mut hex_buf)
+                    .unwrap_or("?")
+            };
+            log::info!(
+                "USB-Serial-JTAG: drained {} pre-driver RX byte(s): {}",
+                drained.len(),
+                hex,
+            );
+            // CLIENT-FACING CONTRACT: the web provisioner (and any other
+            // client that can write during boot) waits for this exact line
+            // before sending its first frame. Do not reword; see
+            // `firmware_core::serial_rx::HOST_RX_ARMED_MARKER`.
+            log::info!("{}", firmware_core::serial_rx::HOST_RX_ARMED_MARKER);
         } else {
             log::warn!(
                 "usb_serial_jtag_driver_install failed (0x{:08x}) — \
