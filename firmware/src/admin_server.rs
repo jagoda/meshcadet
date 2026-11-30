@@ -27,18 +27,18 @@
 //! | `FRAME_QUERY_ROOMS`     | host→device | stream `RSP_ROOM` per configured room-server contact, then `RSP_ROOMS_DONE` |
 //! | `FRAME_ADD_ROOM`        | host→device | upsert a room-server contact (`role = ROLE_ROOM`) by pubkey plus its `RoomExtra` (guest password, fresh session state), erase its dedicated session-store blob (a re-add is a full replace — FINDING D), persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_DEL_ROOM`        | host→device | remove a room-server contact AND its `RoomExtra`, erase its dedicated session-store blob (FINDING D), persist to NVS, reply `RSP_OK` / `RSP_ERROR` — the dispatcher's live `room_runtime` entry is pruned only on the NEXT REBOOT (FINDING E, reboot-required MVP, mirrors `FRAME_CLEAR_HISTORY`'s posture) |
-//! | `FRAME_SET_NOTIF_DEFAULTS`| host→device | update notif defaults, persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
-//! | `FRAME_SET_PIN`         | host→device | set/reset PIN, persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
-//! | `FRAME_SET_DEVICE_NAME` | host→device | set device display name, persist to identity store, reply `RSP_OK` / `RSP_ERROR` |
-//! | `FRAME_COMMIT_PROVISIONING`| host→device | re-persist live config, reply `RSP_OK` (no reboot) |
-//! | `FRAME_EXPORT_HISTORY`  | host→device | stream all history entries, then send DONE |
+//! | `FRAME_SET_NOTIF_DEFAULTS`| host→device | update notif defaults, persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_SET_PIN`         | host→device | set/reset PIN, persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_SET_DEVICE_NAME` | host→device | set device display name, persist to identity store (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_COMMIT_PROVISIONING`| host→device | re-persist live config **unconditionally**, reply `RSP_OK` (no reboot) |
+//! | `FRAME_EXPORT_HISTORY`  | host→device | stream all history entries, then send DONE; `RSP_ERROR(STORAGE_ERROR)` instead if the history store is absent or unreadable |
 //! | `FRAME_CLEAR_HISTORY`   | host→device | erase ALL persisted conversation history (every DM + channel, both directions), reply `RSP_OK` / `RSP_ERROR` — flash effect immediate, UI in-memory state needs a reboot to reflect it (see handler doc comment) |
 //! | `FRAME_QUERY_ADVERT`    | host→device | build + sign this device's self-advert card, reply `RSP_ADVERT` with the raw card bytes — written straight to this serial reply, **never** enqueued onto `txq`/the radio dispatcher (see handler doc comment) |
 //! | `FRAME_QUERY_LOCK`      | host→device | reply `RSP_LOCK` with the CURRENT `lock_flags`/`lock_timeout_s` (read fresh from `mc_rts` every call — the on-device admin menu can change them without going through this thread) and whether a screen-lock PIN is stored (`mc_lock`) |
 //! | `FRAME_QUERY_REGION`    | host→device | reply `RSP_REGION` with the region name read fresh from the dedicated `mc_region` store (`name_len == 0` ⇒ no region configured), or `RSP_ERROR(REGION_INVALID)` if the stored name cannot be keyed |
 //! | `FRAME_QUERY_DEVICE_INFO`| host→device | reply `RSP_DEVICE_INFO` with this build's board slug (the same string the image carries in `esp_app_desc.version`), device-info protocol version and capability flags — the provisioned half of the pair whose unprovisioned half lives in `provisioning_server.rs` |
-//! | `FRAME_SET_REGION`      | host→device | set/clear the MeshCore region name in the dedicated `mc_region` store (immediate persist, `name_len == 0` clears), reply `RSP_OK` / `RSP_ERROR` — takes effect on air at the NEXT BOOT (the emission scope is a boot-time snapshot) |
-//! | `FRAME_SET_LOCK_PIN`    | host→device | set/reset the screen-lock PIN (distinct from the admin PIN above), persist to the dedicated `mc_lock` NVS store, forward `UiEvent::LockPinChanged` to the UI thread so it takes effect live rather than only at next boot, reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_SET_REGION`      | host→device | set/clear the MeshCore region name in the dedicated `mc_region` store (immediate persist, `name_len == 0` clears, skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` — takes effect on air at the NEXT BOOT (the emission scope is a boot-time snapshot) |
+//! | `FRAME_SET_LOCK_PIN`    | host→device | set/reset the screen-lock PIN (distinct from the admin PIN above), persist to the dedicated `mc_lock` NVS store (skipped when unchanged), forward `UiEvent::LockPinChanged` to the UI thread so it takes effect live rather than only at next boot, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_SET_LOCK_CONFIG` | host→device | forward the new enable-flags/timeout to the UI thread as `UiEvent::LockConfigChanged` over the cloned `evt_tx` — **not** persisted by this thread (the `mc_rts` single-writer invariant, see this file's own module doc below); `RSP_OK` means "accepted and forwarded," not "persisted". An ENABLE bit is refused with `RSP_ERROR(LOCK_PIN_REQUIRED)` when no screen-lock PIN is stored — the lockout fence; `--disable` (no enable bit) is always forwarded, including from the inconsistent state |
 //!
 //! `QUERY_STATUS` is the host CLI's connect-and-verify command (`meshcadet
@@ -71,6 +71,19 @@
 //! channel/contact set captured at boot; persisted edits take full effect on
 //! the next boot.  Live edits are deliberately boot-deferred — they are
 //! *not* applied to the radio loop in place (ADR-0019 §Consequences).
+//!
+//! # Idempotent `SET_*` persistence
+//!
+//! Every persisting `SET_*` arm compares the incoming value with the current
+//! one first (`firmware_core::admin_set`) and skips the NVS write when nothing
+//! would change, logging the no-op.  The reply is `RSP_OK` either way: the
+//! protocol contract stays "the requested state is durable", so the host
+//! cannot (and must not need to) distinguish a redundant request from a real
+//! write.  This exists because a *retrying* host — the web page retried one
+//! mutating frame five times in a single history-export field capture — would
+//! otherwise turn every retry into a whole-blob flash write.  `COMMIT_PROVISIONING`
+//! is the deliberate exception (see its arm): commit is an explicit
+//! "re-persist the live config" request, not an idempotent setter.
 //!
 //! # The `mc_rts` single-writer invariant (screen-lock plan D2)
 //!
@@ -134,7 +147,9 @@ use protocol::provisioning::{
 };
 use protocol::{encode_rsp_history_entry, Identity, MAX_ADVERT_CARD_LEN, MAX_RSP_HISTORY_ENTRY_PAYLOAD};
 
+use firmware_core::admin_set;
 use firmware_core::device_info;
+use firmware_core::history_admin::{self, ExportOutcome};
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
 use firmware_core::ui::ui_task_boundary::send_or_count;
@@ -1070,12 +1085,24 @@ fn handle_frame(
         FRAME_SET_NOTIF_DEFAULTS => {
             match decode_set_notif_defaults(payload) {
                 Ok(n) => {
-                    config.notif_defaults = NotifDefaults { visual: n.visual, audible: n.audible };
-                    log::info!(
-                        "admin_server: SET_NOTIF_DEFAULTS visual={} audible={}",
-                        n.visual, n.audible
-                    );
-                    persist_setting(config, nvs_partition, out)?;
+                    let incoming = NotifDefaults { visual: n.visual, audible: n.audible };
+                    if !admin_set::notif_defaults_changed(&config.notif_defaults, &incoming) {
+                        // A host retry of the same frame must not rewrite the
+                        // whole config blob: same `RSP_OK` reply, no flash wear.
+                        log::info!(
+                            "admin_server: SET_NOTIF_DEFAULTS — unchanged \
+                             (visual={} audible={}), skipping NVS write",
+                            n.visual, n.audible
+                        );
+                        send_ok(out)?;
+                    } else {
+                        config.notif_defaults = incoming;
+                        log::info!(
+                            "admin_server: SET_NOTIF_DEFAULTS visual={} audible={}",
+                            n.visual, n.audible
+                        );
+                        persist_setting(config, nvs_partition, out)?;
+                    }
                 }
                 Err(e) => {
                     log::warn!("admin_server: SET_NOTIF_DEFAULTS decode: {:?}", e);
@@ -1086,10 +1113,25 @@ fn handle_frame(
         FRAME_SET_PIN => {
             match decode_set_pin(payload) {
                 Ok(p) => {
-                    config.pin     = p.pin;
-                    config.pin_len = p.pin_len;
-                    log::info!("admin_server: SET_PIN len={}", p.pin_len);
-                    persist_setting(config, nvs_partition, out)?;
+                    if !admin_set::admin_pin_changed(
+                        &config.pin,
+                        config.pin_len,
+                        &p.pin,
+                        p.pin_len,
+                    ) {
+                        // Never log the PIN itself, only its length — the
+                        // unchanged case is still a no-op flash-wise.
+                        log::info!(
+                            "admin_server: SET_PIN len={} — unchanged, skipping NVS write",
+                            p.pin_len
+                        );
+                        send_ok(out)?;
+                    } else {
+                        config.pin     = p.pin;
+                        config.pin_len = p.pin_len;
+                        log::info!("admin_server: SET_PIN len={}", p.pin_len);
+                        persist_setting(config, nvs_partition, out)?;
+                    }
                 }
                 Err(e) => {
                     log::warn!("admin_server: SET_PIN decode: {:?}", e);
@@ -1131,31 +1173,50 @@ fn handle_frame(
         FRAME_SET_LOCK_PIN => {
             match decode_set_lock_pin(payload) {
                 Ok(p) => {
-                    match crate::lock_store::save(nvs_partition.clone(), &p.pin, LOCK_PIN_LEN as u8) {
-                        Ok(()) => {
-                            log::info!("admin_server: SET_LOCK_PIN — stored");
-                            if !send_or_count(
-                                evt_tx,
-                                UiEvent::LockPinChanged {
-                                    lock_pin: p.pin,
-                                    lock_pin_len: LOCK_PIN_LEN as u8,
-                                },
-                                evt_dropped,
-                            ) {
-                                log::warn!(
-                                    "admin_server: SET_LOCK_PIN — UiEvent queue full/disconnected \
-                                     ({} dropped so far); NVS write stands, live UI update skipped \
-                                     (takes effect at next boot)",
-                                    *evt_dropped,
-                                );
+                    // Idempotent persist (see this file's "Idempotent `SET_*`
+                    // persistence" doc): a retried `set-lock-pin` with the same
+                    // digits must not rewrite `mc_lock`. The live UI forward
+                    // below still runs either way — it is idempotent and this
+                    // thread owns `mc_lock` outright, so the forward is the
+                    // "make the live copy match what is stored" step, not the
+                    // write itself. `lock_store::load` degrades a read fault to
+                    // "no PIN set" (logged there), which fails toward WRITING
+                    // rather than silently skipping a requested change.
+                    let (stored_pin, stored_len) = crate::lock_store::load(nvs_partition.clone());
+                    if admin_set::lock_pin_changed(&stored_pin, stored_len, &p.pin) {
+                        match crate::lock_store::save(
+                            nvs_partition.clone(),
+                            &p.pin,
+                            LOCK_PIN_LEN as u8,
+                        ) {
+                            Ok(()) => log::info!("admin_server: SET_LOCK_PIN — stored"),
+                            Err(e) => {
+                                log::error!("admin_server: SET_LOCK_PIN — NVS save failed: {:?}", e);
+                                return send_error(out, err::STORAGE_ERROR, b"NVS save failed");
                             }
-                            send_ok(out)?;
                         }
-                        Err(e) => {
-                            log::error!("admin_server: SET_LOCK_PIN — NVS save failed: {:?}", e);
-                            return send_error(out, err::STORAGE_ERROR, b"NVS save failed");
-                        }
+                    } else {
+                        log::info!(
+                            "admin_server: SET_LOCK_PIN — unchanged (PIN already stored), \
+                             skipping NVS write"
+                        );
                     }
+                    if !send_or_count(
+                        evt_tx,
+                        UiEvent::LockPinChanged {
+                            lock_pin: p.pin,
+                            lock_pin_len: LOCK_PIN_LEN as u8,
+                        },
+                        evt_dropped,
+                    ) {
+                        log::warn!(
+                            "admin_server: SET_LOCK_PIN — UiEvent queue full/disconnected \
+                             ({} dropped so far); the stored PIN stands, live UI update skipped \
+                             (takes effect at next boot)",
+                            *evt_dropped,
+                        );
+                    }
+                    send_ok(out)?;
                 }
                 Err(e) => {
                     log::warn!("admin_server: SET_LOCK_PIN decode: {:?}", e);
@@ -1255,16 +1316,33 @@ fn handle_frame(
         FRAME_SET_DEVICE_NAME => {
             match decode_set_device_name(payload) {
                 Ok(n) => {
-                    match crate::identity_store::set_name(nvs_partition.clone(), &n.name[..n.name_len as usize]) {
-                        Ok(()) => {
-                            *device_name = n.name;
-                            *device_name_len = n.name_len;
-                            log::info!("admin_server: SET_DEVICE_NAME len={}", n.name_len);
-                            send_ok(out)?;
-                        }
-                        Err(e) => {
-                            log::error!("admin_server: identity_store::set_name failed: {:?}", e);
-                            return send_error(out, err::STORAGE_ERROR, b"NVS save failed");
+                    // Idempotent persist — compare against the in-thread mirror,
+                    // which is loaded from this same store at boot and updated
+                    // on every successful write, so it IS the current stored
+                    // value (and the value QUERY_STATUS reports).
+                    if !admin_set::name_changed(
+                        &device_name[..],
+                        *device_name_len,
+                        &n.name,
+                        n.name_len,
+                    ) {
+                        log::info!(
+                            "admin_server: SET_DEVICE_NAME len={} — unchanged, skipping NVS write",
+                            n.name_len
+                        );
+                        send_ok(out)?;
+                    } else {
+                        match crate::identity_store::set_name(nvs_partition.clone(), &n.name[..n.name_len as usize]) {
+                            Ok(()) => {
+                                *device_name = n.name;
+                                *device_name_len = n.name_len;
+                                log::info!("admin_server: SET_DEVICE_NAME len={}", n.name_len);
+                                send_ok(out)?;
+                            }
+                            Err(e) => {
+                                log::error!("admin_server: identity_store::set_name failed: {:?}", e);
+                                return send_error(out, err::STORAGE_ERROR, b"NVS save failed");
+                            }
                         }
                     }
                 }
@@ -1303,18 +1381,50 @@ fn handle_frame(
         FRAME_SET_REGION => {
             match region_admin::handle_set_region(payload) {
                 SetRegionOutcome::Apply(v) => {
-                    match crate::region_store::save(nvs_partition.clone(), &v.name, v.name_len) {
-                        Ok(()) => {
-                            log::info!(
-                                "admin_server: SET_REGION len={} — stored (takes effect on air \
-                                 at the next boot)",
-                                v.name_len,
-                            );
-                            send_ok(out)?;
-                        }
+                    // Idempotent persist (see this file's "Idempotent `SET_*`
+                    // persistence" doc): read the stored name fresh and skip
+                    // the write when the validated frame changes nothing.
+                    // `load_name` needs no cached copy — this arm is rare. A
+                    // read FAILURE must not suppress the write (that would
+                    // silently drop a requested change): log it and persist,
+                    // which is the path that reports a real STORAGE_ERROR.
+                    let stored = crate::region_store::load_name(nvs_partition.clone());
+                    let unchanged = match &stored {
+                        Ok((stored_name, stored_len)) => !admin_set::name_changed(
+                            stored_name,
+                            *stored_len,
+                            &v.name,
+                            v.name_len,
+                        ),
                         Err(e) => {
-                            log::error!("admin_server: SET_REGION — region_store::save failed: {:?}", e);
-                            return send_error(out, err::STORAGE_ERROR, b"NVS save failed");
+                            log::warn!(
+                                "admin_server: SET_REGION — could not read the stored region \
+                                 ({:?}); persisting the requested change",
+                                e
+                            );
+                            false
+                        }
+                    };
+                    if unchanged {
+                        log::info!(
+                            "admin_server: SET_REGION len={} — unchanged, skipping NVS write",
+                            v.name_len
+                        );
+                        send_ok(out)?;
+                    } else {
+                        match crate::region_store::save(nvs_partition.clone(), &v.name, v.name_len) {
+                            Ok(()) => {
+                                log::info!(
+                                    "admin_server: SET_REGION len={} — stored (takes effect on air \
+                                     at the next boot)",
+                                    v.name_len,
+                                );
+                                send_ok(out)?;
+                            }
+                            Err(e) => {
+                                log::error!("admin_server: SET_REGION — region_store::save failed: {:?}", e);
+                                return send_error(out, err::STORAGE_ERROR, b"NVS save failed");
+                            }
                         }
                     }
                 }
@@ -1345,12 +1455,29 @@ fn handle_frame(
         }
         // ── COMMIT_PROVISIONING ──────────────────────────────────────────────
         // The host CLI's `commit` command.  On a provisioned device every edit
-        // already persists immediately, so commit is an idempotent confirmation:
-        // re-persist the live config and acknowledge with RSP_OK.  This is the
-        // direct fix for the HIL "commit → timeout (accumulated 0 bytes)"
-        // symptom — commit previously fell through to the unknown-frame arm,
-        // which logs at debug and sends NO response, so the host blocked until
-        // its retry deadline and reported a 0-byte timeout.
+        // already persists immediately, so on the wire commit is a
+        // confirmation: re-persist the live config and acknowledge with
+        // RSP_OK.  This is the direct fix for the HIL "commit → timeout
+        // (accumulated 0 bytes)" symptom — commit previously fell through to
+        // the unknown-frame arm, which logs at debug and sends NO response, so
+        // the host blocked until its retry deadline and reported a 0-byte
+        // timeout.
+        //
+        // WHY THIS STAYS UNCONDITIONAL (unlike every other persisting
+        // `SET_*` arm — see this file's "Idempotent `SET_*` persistence"
+        // doc): commit has no incoming value to compare, and its entire
+        // contract is "make flash match the live config NOW".  That is the
+        // host's one repair path when live and flash have diverged (e.g. an
+        // earlier whole-blob persist failed on a full/degraded NVS while the
+        // in-memory edit already stood — `persist_setting`/`persist_or_rollback`
+        // deliberately keep the live edit on failure).  An unchanged-value
+        // skip would only be able to compare live-vs-live and would therefore
+        // always skip, silently turning commit into a no-op precisely when an
+        // operator needs it to force a re-sync.  Commit is an explicit,
+        // operator-initiated command, so paying one flash write on an explicit
+        // request is correct; the redundant *automatic* re-sends the page made
+        // during the history-export capture were a client retry-pacing defect
+        // (fixed in the page), not grounds to weaken commit's contract.
         //
         // Unlike the first-boot `provisioning_server`, we do NOT reboot: the
         // device is already provisioned and actively running the radio/UI, so a
@@ -1363,9 +1490,10 @@ fn handle_frame(
         FRAME_EXPORT_HISTORY => {
             // Lock the shared history store so this multi-op NVS read
             // sequence is mutually excluded with main-thread appends,
-            // honouring the module-level mutex discipline.
-            let mut export_err: Option<esp_idf_svc::sys::EspError> = None;
-            {
+            // honouring the module-level mutex discipline. `uptime_ms` is
+            // the esp_timer monotonic clock the rest of the tree times with.
+            let started_ms = crate::uptime_ms();
+            let result: Option<Result<u8, esp_idf_svc::sys::EspError>> = {
                 // `mut`/`ref mut`: unlike the retired NVS store (whose
                 // `EspNvs` handle was cheaply `Arc`-cloned per call, so reads
                 // only ever needed `&self`), the flash store's `EspPartition`
@@ -1373,28 +1501,61 @@ fn handle_frame(
                 // I/O, not a shared handle) — this is a mechanical adjustment
                 // for the new store, not a change to the export handler's
                 // frame semantics (still oldest-first entries, same
-                // FRAME_RSP_HISTORY_ENTRY/DONE wire shape).
+                // FRAME_RSP_HISTORY_ENTRY wire shape).
                 let mut guard = history
                     .lock()
                     .expect("HISTORY mutex poisoned in admin_server");
-                if let Some(ref mut store) = *guard {
-                    let result = store.export_entries(|idx, entry, is_ours| {
+                match guard.as_mut() {
+                    Some(store) => Some(store.export_entries(|idx, entry, is_ours| {
                         let mut pbuf = [0u8; MAX_RSP_HISTORY_ENTRY_PAYLOAD + 1];
                         let plen = encode_rsp_history_entry(idx, entry, is_ours, &mut pbuf);
                         if let Err(e) = send_frame(out, FRAME_RSP_HISTORY_ENTRY, &pbuf[..plen]) {
                             log::warn!("admin_server: write HISTORY_ENTRY failed: {}", e);
                         }
-                    });
-                    if let Err(e) = result {
-                        export_err = Some(e);
-                    }
+                    })),
+                    None => None,
                 }
-                // guard drops here, releasing the mutex before the DONE frame.
+                // guard drops here, releasing the mutex before the terminator.
+            };
+            let elapsed_ms = crate::uptime_ms().saturating_sub(started_ms);
+            // Log the failing case HERE (one line naming which case it was):
+            // `decide_export` consumes the result, and with it the error detail.
+            match &result {
+                None => log::error!(
+                    "admin_server: EXPORT_HISTORY — HISTORY store not initialised; \
+                     replying STORAGE_ERROR"
+                ),
+                Some(Err(e)) => log::error!(
+                    "admin_server: EXPORT_HISTORY — export_entries failed: {:?}; \
+                     replying STORAGE_ERROR",
+                    e
+                ),
+                Some(Ok(_)) => {}
             }
-            // Always send DONE (so host doesn't hang), even if some entries failed.
-            send_frame(out, FRAME_RSP_HISTORY_DONE, &[])?;
-            if let Some(e) = export_err {
-                log::warn!("admin_server: export_entries NVS error: {:?}", e);
+            // The terminator carries the outcome: DONE only for a COMPLETED
+            // export (including a genuinely empty one — `Ok(0)` is the one
+            // truthful DONE-with-no-entries). A store that is absent or
+            // unreadable gets `RSP_ERROR(STORAGE_ERROR)` instead, exactly as
+            // `CLEAR_HISTORY` handles its own store-unavailable/erase-failed
+            // cases, so a host can tell "no history" from "history
+            // unreadable" (the ambiguity that made the field capture
+            // undiagnosable). The host's `export_history` already bails with
+            // the device's message on RSP_ERROR, so this is actionable there.
+            match history_admin::decide_export(result) {
+                ExportOutcome::Done { entries } => {
+                    log::info!(
+                        "admin_server: EXPORT_HISTORY — {} entries in {} ms",
+                        entries,
+                        elapsed_ms
+                    );
+                    send_frame(out, FRAME_RSP_HISTORY_DONE, &[])?;
+                }
+                ExportOutcome::StoreUnavailable => {
+                    send_error(out, err::STORAGE_ERROR, b"history store not initialised")?;
+                }
+                ExportOutcome::ReadFailed => {
+                    send_error(out, err::STORAGE_ERROR, b"history export failed")?;
+                }
             }
         }
         // ── CLEAR_HISTORY ─────────────────────────────────────────────────────
