@@ -224,6 +224,20 @@ fi
   cargo run --locked -p xtask --bin xtask -- verify-board-slugs
 )
 
+# ── Per-board PSRAM preflight ─────────────────────────────────────────────
+#
+# `sdkconfig.defaults` must state CONFIG_SPIRAM=y (not the pre-5.x
+# CONFIG_ESP32S3_SPIRAM_SUPPORT spelling, whose only effect is kconfgen's
+# deprecated-option rename) or a CLEAN target directory resolves
+# `# CONFIG_SPIRAM is not set` and the board-heltec-v4 image fails to link
+# (`undefined reference to esp_psram_is_initialized`). A release container is
+# nothing but clean builds, so guard the whole board matrix here rather than
+# relying on a warm `target/` dir.
+(
+  cd "$BUILD_ROOT"
+  cargo run --locked -p xtask --bin xtask -- verify-sdkconfig-psram
+)
+
 echo "=== cargo build --release --locked${CARGO_FEATURE:+ --features ${CARGO_FEATURE}} (target pinned by firmware/.cargo/config.toml) ==="
 CARGO_BUILD_ARGS=(build --release --locked)
 if [[ -n "$CARGO_FEATURE" ]]; then

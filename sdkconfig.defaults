@@ -10,8 +10,14 @@
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=49152
 
 # T-Deck Plus has 8 MB octal PSRAM; enable it for UI framebuffers + history.
-CONFIG_ESP32S3_SPIRAM_SUPPORT=y
+# `CONFIG_SPIRAM=y` is the switch that actually enables it under ESP-IDF 5.2.2;
+# the legacy `CONFIG_ESP32S3_SPIRAM_SUPPORT` is not a Kconfig symbol there (it
+# only ever worked through kconfgen's deprecated-rename rewrite, which did not
+# fire on a from-clean target dir). See firmware/sdkconfig.defaults, the
+# authoritative copy, for the full defect note and the board-mode table.
+CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
+# CONFIG_SPIRAM_MODE_QUAD is not set
 
 # CPU at full tilt for LoRa timing + UI responsiveness.
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

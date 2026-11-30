@@ -26,6 +26,16 @@
 #
 # Kconfig treats the `SPIRAM_MODE_*` choices as one radio group, so the octal
 # symbol is explicitly unset rather than merely overridden.
+#
+# This overlay deliberately does NOT restate `CONFIG_SPIRAM=y`: the base file
+# owns PSRAM enablement for every board (it is the same SoC subsystem on the
+# R2, the R8 and the T-Deck), and this file inherits it. That inheritance is
+# guarded — `xtask verify-sdkconfig-psram` resolves every board's stack
+# (base, then overlay, later files winning) and fails unless CONFIG_SPIRAM=y
+# with the mode the board table declares. The guard exists because a Heltec
+# build from a CLEAN target directory once failed to link (`undefined
+# reference to esp_psram_is_initialized` / `esp_psram_get_size`) after the
+# base file stopped actually enabling PSRAM; see that file's PSRAM block.
 CONFIG_SPIRAM_MODE_QUAD=y
 # CONFIG_SPIRAM_MODE_OCT is not set
 

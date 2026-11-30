@@ -135,6 +135,18 @@
 //!   checked-in overlay must be claimed by the matrix. Runs in the default
 //!   battery below and standalone — `firmware/release-container/build.sh` calls
 //!   it before building — as well as as a `cargo test`.
+//!
+//! One check guards the PSRAM half of those same sdkconfig files, so a
+//! from-clean target directory cannot resolve `# CONFIG_SPIRAM is not set` and
+//! fail later at LINK time:
+//!
+//! - **verify-sdkconfig-psram** — `xtask::sdkconfig_psram`: every board's
+//!   resolved sdkconfig stack must state `CONFIG_SPIRAM=y` (and the bus mode
+//!   that board's hardware actually has), and no defaults file may rely on the
+//!   pre-ESP-IDF-5 `CONFIG_ESP32S3_SPIRAM_SUPPORT` spelling, whose only effect
+//!   is kconfgen's deprecated-option rename. Runs in the default battery
+//!   below, as a `cargo test`, and as `check-all-features.sh`'s preflight;
+//!   dispatched alone it prints the board → PSRAM-mode matrix.
 
 use std::process::ExitCode;
 
@@ -271,6 +283,14 @@ fn main() -> ExitCode {
     // can print the whole board→slug matrix without the rest of the battery).
     if args.iter().any(|a| a == "verify-board-slugs") {
         return verify_board_slugs(&repo_root);
+    }
+
+    // `verify-sdkconfig-psram` is the PSRAM half of the same static sdkconfig
+    // guard (see `xtask::sdkconfig_psram`). Dispatched alone for the same
+    // reason — `firmware/check-all-features.sh` runs it as a preflight before
+    // spending minutes on a cross-compile.
+    if args.iter().any(|a| a == "verify-sdkconfig-psram") {
+        return verify_sdkconfig_psram(&repo_root);
     }
 
     // `verify-partition-budget` requires the `esp` cross-toolchain and a
@@ -680,6 +700,29 @@ fn main() -> ExitCode {
         }
     }
 
+    let sdkconfig_psram = xtask::sdkconfig_psram::check(&repo_root);
+    if sdkconfig_psram.is_empty() {
+        println!(
+            "xtask verify-sdkconfig-psram: OK — every board's sdkconfig stack resolves \
+             CONFIG_SPIRAM=y with the PSRAM mode its board table declares, and no defaults file \
+             relies on the legacy CONFIG_ESP32S3_SPIRAM_SUPPORT spelling ({}).",
+            xtask::board_slug::BOARD_BUILDS
+                .iter()
+                .map(|b| format!("{}={}", b.name, b.psram.label()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    } else {
+        ok = false;
+        eprintln!(
+            "xtask verify-sdkconfig-psram: FAILED — {} violation(s):",
+            sdkconfig_psram.len()
+        );
+        for v in &sdkconfig_psram {
+            eprintln!("  - {v}");
+        }
+    }
+
     if ok {
         ExitCode::SUCCESS
     } else {
@@ -718,6 +761,50 @@ fn verify_board_slugs(repo_root: &std::path::Path) -> ExitCode {
     } else {
         eprintln!(
             "xtask verify-board-slugs: FAILED — {} violation(s):",
+            violations.len()
+        );
+        for v in &violations {
+            eprintln!("  - {v}");
+        }
+        ExitCode::FAILURE
+    }
+}
+
+/// `verify-sdkconfig-psram`, dispatched alone: print each board build's
+/// resolved PSRAM stack, then the guard's verdict.
+fn verify_sdkconfig_psram(repo_root: &std::path::Path) -> ExitCode {
+    println!(
+        "xtask verify-sdkconfig-psram: board → PSRAM mode matrix \
+         (xtask::board_slug::BOARD_BUILDS' `psram` field)"
+    );
+    for build in xtask::board_slug::BOARD_BUILDS {
+        let stack = match build.overlay {
+            Some(overlay) => format!(
+                "{} + {}/{overlay}",
+                xtask::board_slug::BASE_DEFAULTS_REL,
+                xtask::board_slug::OVERLAY_DIR_REL,
+            ),
+            None => xtask::board_slug::BASE_DEFAULTS_REL.to_string(),
+        };
+        println!(
+            "  {:<13} feature={:<16} psram={:<6} sdkconfig={stack}",
+            build.name,
+            build.cargo_feature.unwrap_or("(default)"),
+            build.psram.label(),
+        );
+    }
+
+    let violations = xtask::sdkconfig_psram::check(repo_root);
+    if violations.is_empty() {
+        println!(
+            "xtask verify-sdkconfig-psram: OK — every board's sdkconfig stack states \
+             CONFIG_SPIRAM=y plus its own PSRAM bus mode, and none relies on the legacy \
+             CONFIG_ESP32S3_SPIRAM_SUPPORT spelling."
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "xtask verify-sdkconfig-psram: FAILED — {} violation(s):",
             violations.len()
         );
         for v in &violations {
