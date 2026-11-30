@@ -409,6 +409,95 @@ isNull(
   "rejects a part missing its path"
 );
 
+// ── The real v0.10.0 manifest: first release with a two-segment minor ─────
+//
+// Verbatim from the published (mirrored) firmware/v0.10.0/manifest.json —
+// the first release that is BOTH per-board and `v0.10.0`. Every fixture
+// above uses a single-digit minor (v0.1.0 … v0.4.0), so nothing else in this
+// file exercises `mergedAssetRe` against a version whose minor is two digits:
+// a regex tightened to `v\d\.\d\.\d` (or any parser that splits the tag
+// naively) would pass every existing case and refuse this real release
+// outright. It also pins the cross-resolve rule against the real
+// per-board asset names rather than synthetic ones.
+const REAL_V010_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.10.0",
+  builds: [
+    {
+      chipFamily: CHIP,
+      board: "tdeck-plus",
+      parts: [{ path: "meshcadet-v0.10.0-tdeck-plus-merged.bin", offset: 0 }],
+    },
+    {
+      chipFamily: CHIP,
+      board: "heltec-v4",
+      parts: [{ path: "meshcadet-v0.10.0-heltec-v4-merged.bin", offset: 0 }],
+    },
+  ],
+};
+
+{
+  const tdeck = resolveFreshInstall(REAL_V010_MANIFEST, CHIP, "tdeck-plus");
+  const heltec = resolveFreshInstall(REAL_V010_MANIFEST, CHIP, "heltec-v4");
+  ok(tdeck.ok, "resolves the real v0.10.0 T-Deck Plus build (two-digit minor)");
+  ok(heltec.ok, "resolves the real v0.10.0 Heltec V4 build (two-digit minor)");
+  eq(
+    tdeck.parts,
+    [{ path: "meshcadet-v0.10.0-tdeck-plus-merged.bin", offset: 0 }],
+    "v0.10.0 resolves the T-Deck Plus merged image at offset 0"
+  );
+  eq(
+    heltec.parts,
+    [{ path: "meshcadet-v0.10.0-heltec-v4-merged.bin", offset: 0 }],
+    "v0.10.0 resolves the Heltec V4 merged image at offset 0"
+  );
+  eq(tdeck.legacyBoardLess, false, "the real v0.10.0 manifest is board-qualified, not the legacy shape");
+  eq(heltec.legacyBoardLess, false, "the real v0.10.0 manifest is board-qualified, not the legacy shape");
+  ok(
+    !tdeck.parts.some((part) => part.path.includes("heltec")) &&
+      !heltec.parts.some((part) => part.path.includes("tdeck")),
+    "the real v0.10.0 manifest never cross-resolves one board's image onto the other"
+  );
+}
+
+// ── The real v0.9.0 manifest: the legacy shape, still flashable ───────────
+//
+// Verbatim from the published (mirrored) firmware/v0.9.0/manifest.json — the
+// newest release that predates per-board images, so the Fresh path's
+// board-less rule and the pre-slug descriptor rule are what keep it in the
+// version dropdown at all. The Upgrade path derives the same rule from that
+// release's update-meta.json (see esp-app-descriptor.test.mjs); this is the
+// Fresh half, unchanged by that fix.
+const REAL_V090_MANIFEST = {
+  name: "MeshCadet",
+  version: "v0.9.0",
+  builds: [
+    {
+      chipFamily: CHIP,
+      parts: [{ path: "meshcadet-v0.9.0-merged.bin", offset: 0 }],
+    },
+  ],
+};
+
+{
+  const tdeck = resolveFreshInstall(REAL_V090_MANIFEST, CHIP, "tdeck-plus");
+  ok(tdeck.ok, "the real v0.9.0 board-less manifest still resolves for the T-Deck Plus");
+  eq(
+    tdeck.parts,
+    [{ path: "meshcadet-v0.9.0-merged.bin", offset: 0 }],
+    "…to its unsuffixed legacy merged image at offset 0"
+  );
+  eq(tdeck.legacyBoardLess, true, "…reported as the board-less legacy shape");
+
+  const heltec = resolveFreshInstall(REAL_V090_MANIFEST, CHIP, "heltec-v4");
+  eq(heltec.ok, false, "the real v0.9.0 manifest is still refused for the Heltec V4");
+  ok(heltec.message.includes('no "board" field'), "…naming the missing board field");
+  isNull(
+    resolveFreshInstallParts(REAL_V090_MANIFEST, CHIP, "heltec-v4"),
+    "…and returns no parts for it"
+  );
+}
+
 // ── The board table matches the page's selector ───────────────────────────
 
 {

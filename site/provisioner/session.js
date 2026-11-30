@@ -19,7 +19,11 @@
 // erase) — upholding the ADR-0007 client-side security model: the PIN is
 // scrubbed from this module's own buffer after send and never logged, and
 // exported history (which surfaces private message text) is returned to the
-// caller only — this module never persists, transmits, or logs it.
+// caller only — this module never persists, transmits, or logs it. The one
+// explicit exception is the opt-in diagnostic sink installed by the page's
+// "Enable diagnostic log" checkbox (`enableDiagnostics`), which records every
+// raw received chunk by design; the page warns about it, and a history export
+// must not be run in that mode.
 //
 // This mission (meshcadet-room-web-provisioner) mirrors the room-server
 // provisioning verbs already proven end-to-end through the host CLI
@@ -107,6 +111,16 @@ import {
   MAX_RSP_HISTORY_ENTRY_PAYLOAD,
   MAX_ADVERT_CARD_LEN,
 } from "./codec.js";
+import {
+  formatAttempt,
+  formatError,
+  formatEvent,
+  formatRxChunk,
+  formatSignalRequest,
+  formatSignalSample,
+  formatTxFrame,
+} from "./diag-log.js";
+import { REENUMERATION_WINDOW_MS, describeLinkSilence, shouldSuspectReenumeration } from "./link-health.js";
 
 // Matches the host CLI's `--baud` default (`host/src/main.rs`).
 const BAUD_RATE = 115200;
@@ -123,6 +137,8 @@ const FRAME_TIMEOUT_MS = 5_000;
 // so waiting the full 10 s to learn "no answer" would make every
 // `queryAndRender()` against an older device look hung. Mirrors
 // `DEVICE_INFO_ATTEMPT_MS`/`DEVICE_INFO_TOTAL_MS` (`host/src/session.rs`).
+// Passed through the same bounded `#sendFrame`/`#recvUntilExpected` machinery
+// as every other command — never around it.
 export const DEVICE_INFO_ATTEMPT_MS = 400;
 export const DEVICE_INFO_TOTAL_MS = 1_500;
 
@@ -270,6 +286,37 @@ export class DeviceError extends Error {
   }
 }
 
+/**
+ * Thrown when a command has been waiting for the whole
+ * `REENUMERATION_WINDOW_MS` and the device has produced neither a byte nor a
+ * frame since `port.open()`. This is the "stale USB handle" signature (the
+ * device reset and re-appeared under a new handle), not an ordinary slow
+ * reply: retrying is pointless and repeatedly re-opening the port against a
+ * churning device is the plausible host-USB-wedge amplifier. `provisioner.js`
+ * closes the port and shows this message instead of retrying.
+ */
+export class ReenumerationSuspectedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ReenumerationSuspectedError";
+    this.code = "REENUMERATED";
+  }
+}
+
+/**
+ * Thrown when `reader.read()` has been pending with a command waiting for the
+ * whole `READ_STALL_TIMEOUT_MS` (or when the read stream itself errored).
+ * `provisioner.js` treats this like `ReenumerationSuspectedError`: close the
+ * port, stop, and tell the user to unplug/replug rather than retry.
+ */
+export class LinkStalledError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "LinkStalledError";
+    this.code = "LINK_STALLED";
+  }
+}
+
 function hex2(n) {
   return n.toString(16).toUpperCase().padStart(2, "0");
 }
@@ -289,6 +336,34 @@ function hex2(n) {
  * such call left for this helper to route or exclude.
  */
 const UNBOUNDED_CALL_TIMEOUT_MS = 2_000;
+
+/**
+ * Bound on `port.open()` itself. `connect()` used to await it bare, so a
+ * wedged USB handle (the re-enumeration case this mission is about) could
+ * leave the Connect button spinning forever before any retry/timeout logic
+ * below was ever reached. Opening a healthy port is a sub-second operation,
+ * so 10 s is generous; a timeout is surfaced as a connect failure and the
+ * port is closed best-effort.
+ */
+const OPEN_TIMEOUT_MS = 10_000;
+
+/**
+ * Bound on one `reader.read()` wait. Web Serial exposes no abort signal for
+ * `read()`, so a handle that has gone stale after a device re-enumeration
+ * can leave the promise pending forever. This guard races every read against
+ * this timeout.
+ *
+ * A timeout is only treated as fatal when a command has genuinely been
+ * waiting for data for the whole window (`#readNext`); when the session is
+ * simply idle — no command in flight — the same underlying read is re-raced
+ * instead, because an idle serial line is healthy and must not be declared
+ * dead. Chosen well above every per-command timer (`RETRY_ATTEMPT_MS` 500 ms
+ * is what normally notices a missing reply) but short enough that a dead
+ * handle is named in seconds rather than hanging the tab. A command that has
+ * received a boot banner but no frame is diagnosed by this same guard once
+ * its silence reaches the bound.
+ */
+const READ_STALL_TIMEOUT_MS = 5_000;
 
 /** Thrown by `withTimeout` when `promise` does not settle within `ms`. */
 class TimeoutError extends Error {
@@ -464,11 +539,53 @@ export class ProvisionerSession {
   #retryAttemptMs;
   #retryTotalMs;
   #frameTimeoutMs;
+  #readStallTimeoutMs;
+  #reenumerationWindowMs;
+
+  // ── Diagnostic mode (checkbox) — inactive unless a sink is installed ──
 
   /**
-   * @param {{retryAttemptMs?: number, retryTotalMs?: number, frameTimeoutMs?: number}} [opts]
-   *   Overrides for this session's retry/timeout budget. Tests only —
-   *   production code (`provisioner.js`) always constructs
+   * Sink for opt-in diagnostic lines (`provisioner.js`'s `<pre>`). `null`
+   * unless `enableDiagnostics()` has been called, and every hook below
+   * checks this BEFORE doing any formatting or taking a timestamp, so the
+   * default (checkbox unticked) path is unchanged: no extra clock reads, no
+   * extra calls, no extra output.
+   */
+  #diagSink = null;
+
+  // ── Link-health bookkeeping ──────────────────────────────────────────
+
+  /** When `port.open()` resolved; 0 when disconnected. */
+  #connectedAt = 0;
+  /** Raw bytes received since `port.open()` (never reset per command). */
+  #bytesSinceConnect = 0;
+  /** Complete frames decoded since `port.open()` (never reset per command). */
+  #framesSinceConnect = 0;
+  /** Raw bytes received since the CURRENT command started (reset at entry). */
+  #bytesThisCommand = 0;
+  /** Complete frames decoded since the CURRENT command started (reset at entry). */
+  #framesThisCommand = 0;
+  /** Number of `#sendRecvWithRetry` calls currently in flight (0 or 1 normally). */
+  #commandDepth = 0;
+  /** When the oldest in-flight command started; 0 when `#commandDepth === 0`. */
+  #commandStartedAt = 0;
+  /** Latched once re-enumeration has been reported, so it is said once. */
+  #reenumerationReported = false;
+  /** `disconnect()` idempotence: concurrent callers share one teardown. */
+  #disconnectPromise = null;
+  /**
+   * Optional UI notification for a fatal link error (dead read/write, read
+   * stall, suspected re-enumeration). Tests never install one; the page uses
+   * it to run the same bounded `disconnect()`/UI-reset path no matter which
+   * command discovered the failure. Errors are also latched in `#fatalError`
+   * so later commands fail fast even if no handler is installed.
+   */
+  #fatalLinkErrorHandler = null;
+
+  /**
+   * @param {{retryAttemptMs?: number, retryTotalMs?: number, frameTimeoutMs?: number, readStallTimeoutMs?: number, reenumerationWindowMs?: number}} [opts]
+   *   Overrides for this session's retry/timeout/link-health budgets.
+   *   Tests only — production code (`provisioner.js`) always constructs
    *   `new ProvisionerSession()` with no arguments and gets the real
    *   `RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS`/`FRAME_TIMEOUT_MS` defaults.
    */
@@ -476,10 +593,14 @@ export class ProvisionerSession {
     retryAttemptMs = RETRY_ATTEMPT_MS,
     retryTotalMs = RETRY_TOTAL_MS,
     frameTimeoutMs = FRAME_TIMEOUT_MS,
+    readStallTimeoutMs = READ_STALL_TIMEOUT_MS,
+    reenumerationWindowMs = REENUMERATION_WINDOW_MS,
   } = {}) {
     this.#retryAttemptMs = retryAttemptMs;
     this.#retryTotalMs = retryTotalMs;
     this.#frameTimeoutMs = frameTimeoutMs;
+    this.#readStallTimeoutMs = readStallTimeoutMs;
+    this.#reenumerationWindowMs = reenumerationWindowMs;
   }
 
   /** Whether this browser exposes the Web Serial API at all. */
@@ -499,6 +620,81 @@ export class ProvisionerSession {
   /** The underlying `SerialPort`, or `null` if not connected. Exposed so callers can match it against `navigator.serial`'s `"disconnect"` event's `event.target`. */
   get port() {
     return this.#port;
+  }
+
+  // ── Opt-in diagnostic surface (page checkbox) ─────────────────────────
+
+  /**
+   * Install the sink diagnostic lines are appended to and turn diagnostic
+   * hooks on. Called by `provisioner.js` only when the page's diagnostic
+   * checkbox is ticked. Passing `null` disables the hooks again.
+   *
+   * Nothing in the protocol path branches on diagnostic mode: the hooks only
+   * *observe* and format. The one safety-relevant behavior that works with or
+   * without diagnostics is the read-stall/re-enumeration guard, which is a
+   * transport fix, not a diagnostic feature.
+   */
+  enableDiagnostics(sink) {
+    this.#diagSink = typeof sink === "function" ? sink : null;
+  }
+
+  /** Disable diagnostic hooks (the default state). */
+  disableDiagnostics() {
+    this.#diagSink = null;
+  }
+
+  /**
+   * Install a handler invoked once when a fatal link failure is latched
+   * (dead read/write stream, read stall, suspected re-enumeration). The page
+   * uses it to close the port and reset its UI from every command's failure
+   * path, not just the one that happened to notice. Handlers are fire-and-
+   * forget: a rejected handler never affects the transport error.
+   */
+  setFatalLinkErrorHandler(handler) {
+    this.#fatalLinkErrorHandler = typeof handler === "function" ? handler : null;
+  }
+
+  /**
+   * Change modem-control lines from the diagnostic actions only, logging the
+   * request and the `getSignals()` sample taken immediately afterwards.
+   * Deliberately NOT called anywhere in the default connect path — the three
+   * earlier rounds on post-open signal calls are documented above `connect()`
+   * and are not re-run automatically.
+   *
+   * Bounded by `UNBOUNDED_CALL_TIMEOUT_MS` like every other otherwise-
+   * unbounded Web Serial call, so a wedged signal write cannot hang the
+   * diagnostic button.
+   */
+  async diagSetSignals(signals, phase = "after setSignals()") {
+    if (this.#diagSink === null) {
+      throw new Error("diagnostic mode is not enabled");
+    }
+    if (!this.#port) {
+      throw new Error("not connected");
+    }
+    this.#diagEvent("SIGNALS", `request setSignals(${formatSignalRequest(signals)}) — ${phase}`);
+    await withTimeout(this.#port.setSignals(signals), UNBOUNDED_CALL_TIMEOUT_MS, "setSignals()");
+    await this.#diagLogSignals(phase);
+  }
+
+  /**
+   * Clear the fatal-link latch so a manual diagnostic action can make ONE more
+   * deliberate exchange on the same open port (e.g. after a suspected
+   * re-enumeration, to run "Reset into app"). Diagnostic mode only; the
+   * default page never calls this and closes the port on a fatal link error.
+   *
+   * This does not revive a dead read loop or a doubly-latched failure: if the
+   * handle is genuinely gone, the manual action fails again and the latch is
+   * set again. It only removes the "stop before writing" short-circuit for the
+   * one experiment the user explicitly asked for.
+   */
+  clearFatalLinkErrorForDiagnostics() {
+    if (this.#diagSink === null) {
+      throw new Error("diagnostic mode is not enabled");
+    }
+    this.#fatalError = null;
+    this.#reenumerationReported = false;
+    this.#diagEvent("DIAG", "fatal-link latch cleared for this manual diagnostic action");
   }
 
   /**
@@ -605,13 +801,34 @@ export class ProvisionerSession {
    * `docs/provisioning-connect-verification-kit.md` for the full account,
    * what this campaign fixed, what it eliminated, and the one open next
    * step (native Chromium `.deb` vs. Flatpak Chromium on the same host).
+   *
+   * ── Evidence, not another theory ──
+   *
+   * This method still does exactly `open()` and nothing else. The page's
+   * diagnostic checkbox now logs every received byte (text + hex) and the
+   * `getSignals()` sample taken immediately after `open()`, and offers manual
+   * "Reset into app"/"Release lines only" actions — see
+   * `provisioner/diag-log.js` and `provisioner.js`.
+   * That is the only new evidence this file contributes to the DTR/RTS
+   * question; no signal call was added to the default path.
    */
   async connect() {
     const port = await navigator.serial.requestPort();
-    await port.open({ baudRate: BAUD_RATE });
+    let writer = null;
+    let reader = null;
+    try {
+      await withTimeout(port.open({ baudRate: BAUD_RATE }), OPEN_TIMEOUT_MS, "port.open()");
+      writer = port.writable.getWriter();
+      reader = port.readable.getReader();
+    } catch (err) {
+      // Every partial-connect path releases whatever was claimed and closes
+      // the port: a failed connect must not leave a stale claim behind.
+      await this.#closePortAfterFailedConnect(port, reader, writer);
+      throw err;
+    }
     this.#port = port;
-    this.#writer = port.writable.getWriter();
-    this.#reader = port.readable.getReader();
+    this.#writer = writer;
+    this.#reader = reader;
     this.#accBuf = new Uint8Array(0);
     this.#cumulativeBytesThisCommand = 0;
     this.#bytesArrivedThisAttempt = 0;
@@ -619,64 +836,116 @@ export class ProvisionerSession {
     this.#rebootCount = 0;
     this.#rebootScanCarry = "";
     this.#fatalError = null;
+    this.#connectedAt = Date.now();
+    this.#bytesSinceConnect = 0;
+    this.#framesSinceConnect = 0;
+    this.#bytesThisCommand = 0;
+    this.#framesThisCommand = 0;
+    this.#commandDepth = 0;
+    this.#commandStartedAt = 0;
+    this.#reenumerationReported = false;
+    this.#diagEvent("CONNECT", `port.open({ baudRate: ${BAUD_RATE} }) resolved`);
+    if (this.#diagSink !== null) {
+      await this.#diagLogSignals("immediately after open()");
+    }
     this.#readLoopPromise = this.#readLoop();
   }
 
   /**
    * Close the port and release all resources. Safe to call when not
-   * connected.
+   * connected, and safe to call concurrently (an in-flight teardown is
+   * shared, not run twice).
    *
    * Every `await` below is bounded by `UNBOUNDED_CALL_TIMEOUT_MS`
    * (`withTimeout`) — `reader.cancel()`/`port.close()` are Web Serial calls
    * the browser gives no timeout of its own for, same class of gap as
-   * `#sendFrame`'s `writer.write()` (this mission's audit — Task 4). Without
-   * this, a wedged stream at teardown time would hang `disconnect()` itself,
-   * stranding the user with no recovery but a page reload — the exact
-   * failure mode a "disconnect and reconnect" recovery path exists to
-   * prevent. A timeout here still lets teardown proceed:
-   * `releaseLock()` on a reader with a still-pending read forces that read
-   * to reject (unblocking a stuck `#readLoop`), so cleanup keeps moving even
-   * when the underlying call never actually settles.
+   * `#sendFrame`'s `writer.write()`. Without this, a wedged stream at
+   * teardown time would hang `disconnect()` itself, stranding the user with
+   * no recovery but a page reload. A timeout here still lets teardown
+   * proceed: the reader/writer locks are released and `port.close()` is
+   * still attempted, so the page never keeps a stale claim just because one
+   * step did not acknowledge. Every step's result is logged to the opt-in
+   * diagnostic log (and failures still go to `console.warn`, as before), so
+   * a user can tell "close acknowledged" from "close timed out — close the
+   * tab if the port does not come back".
    */
   async disconnect() {
-    if (!this.#port) {
+    if (this.#disconnectPromise) {
+      return this.#disconnectPromise;
+    }
+    if (!this.#port && !this.#reader && !this.#writer) {
       return;
     }
+    this.#disconnectPromise = this.#disconnect();
     try {
-      await withTimeout(this.#reader.cancel(), UNBOUNDED_CALL_TIMEOUT_MS, "reader.cancel()");
-    } catch (err) {
-      // Port may already be gone (device unplugged), or cancel() itself
-      // stalled — either way, disconnect() must still finish tearing down
-      // rather than hanging indefinitely.
-      console.warn(`MeshCadet provisioner: ${err.message} — continuing teardown anyway`, err);
+      await this.#disconnectPromise;
+    } finally {
+      this.#disconnectPromise = null;
     }
-    try {
-      await withTimeout(this.#readLoopPromise, UNBOUNDED_CALL_TIMEOUT_MS, "read loop shutdown");
-    } catch {
-      // #readLoop's own read() rejects when cancel()/disconnect races it (its
-      // catch already swallows and returns) — this is defensive only. A
-      // timeout here just means the loop's pending read() never unblocked;
-      // continue tearing down regardless, per reader.cancel() above.
+  }
+
+  async #disconnect() {
+    const port = this.#port;
+    const reader = this.#reader;
+    const writer = this.#writer;
+    this.#diagEvent("CLOSE", "disconnect() starting — cancel reader, release locks, close port");
+    if (reader) {
+      try {
+        await withTimeout(reader.cancel(), UNBOUNDED_CALL_TIMEOUT_MS, "reader.cancel()");
+        this.#diagEvent("CLOSE", "reader.cancel() ok");
+      } catch (err) {
+        // Port may already be gone (device unplugged), or cancel() itself
+        // stalled — either way, disconnect() must still finish tearing down
+        // rather than hanging indefinitely.
+        this.#diagEvent("CLOSE", `reader.cancel() did not acknowledge: ${err.message} — continuing teardown`);
+        console.warn(`MeshCadet provisioner: ${err.message} — continuing teardown anyway`, err);
+      }
     }
-    try {
-      this.#reader.releaseLock();
-    } catch {
-      // Throws if a read is still genuinely pending (cancel()/the read loop
-      // never actually settled) — nothing more this method can do about an
-      // already-wedged stream; continue tearing down the rest of the state.
+    if (this.#readLoopPromise) {
+      try {
+        await withTimeout(this.#readLoopPromise, UNBOUNDED_CALL_TIMEOUT_MS, "read loop shutdown");
+        this.#diagEvent("CLOSE", "read loop stopped");
+      } catch (err) {
+        // #readLoop's own read() rejects when cancel()/disconnect races it
+        // (its catch already swallows and returns) — this is defensive. A
+        // timeout here just means the loop's pending read() never unblocked;
+        // continue tearing down regardless.
+        this.#diagEvent("CLOSE", `read loop did not stop: ${err.message} — continuing teardown`);
+      }
     }
-    try {
-      this.#writer.releaseLock();
-    } catch {
-      // Same as reader.releaseLock() above, write side.
+    if (reader) {
+      try {
+        reader.releaseLock();
+        this.#diagEvent("CLOSE", "reader.releaseLock() ok");
+      } catch (err) {
+        // Throws if a read is still genuinely pending (cancel()/the read
+        // loop never actually settled) — nothing more this method can do
+        // about an already-wedged stream; continue tearing down.
+        this.#diagEvent("CLOSE", `reader.releaseLock() failed: ${err.message} — continuing teardown`);
+      }
     }
-    try {
-      await withTimeout(this.#port.close(), UNBOUNDED_CALL_TIMEOUT_MS, "port.close()");
-    } catch (err) {
-      // Already closed (e.g. device physically unplugged), or close()
-      // itself stalled — either way, fall through and clear our own state
-      // so the user can still attempt a fresh connect().
-      console.warn(`MeshCadet provisioner: ${err.message} — continuing teardown anyway`, err);
+    if (writer) {
+      try {
+        writer.releaseLock();
+        this.#diagEvent("CLOSE", "writer.releaseLock() ok");
+      } catch (err) {
+        this.#diagEvent("CLOSE", `writer.releaseLock() failed: ${err.message} — continuing teardown`);
+      }
+    }
+    if (port) {
+      try {
+        await withTimeout(port.close(), UNBOUNDED_CALL_TIMEOUT_MS, "port.close()");
+        this.#diagEvent("CLOSE", "port.close() ok — USB claim released");
+      } catch (err) {
+        // Already closed (e.g. device physically unplugged), or close()
+        // itself stalled — fall through and clear our own state so the user
+        // can still attempt a fresh connect().
+        this.#diagEvent(
+          "CLOSE",
+          `port.close() did not acknowledge: ${err.message} — if the device does not reappear, close this tab`
+        );
+        console.warn(`MeshCadet provisioner: ${err.message} — continuing teardown anyway`, err);
+      }
     }
     this.#port = null;
     this.#reader = null;
@@ -688,7 +957,48 @@ export class ProvisionerSession {
     this.#rebootCount = 0;
     this.#rebootScanCarry = "";
     this.#fatalError = null;
+    this.#connectedAt = 0;
+    this.#bytesSinceConnect = 0;
+    this.#framesSinceConnect = 0;
+    this.#bytesThisCommand = 0;
+    this.#framesThisCommand = 0;
+    this.#commandDepth = 0;
+    this.#commandStartedAt = 0;
+    this.#reenumerationReported = false;
     this.#rejectAllWaiters(new Error("session disconnected"));
+  }
+
+  /**
+   * Best-effort teardown for a connect() that failed before this session
+   * owned a fully wired port. Releases any lock `port.writable`/
+   * `port.readable` already handed out, then closes the port — so a failed
+   * `getWriter()`/`getReader()` (or a timed-out `open()`) cannot leave a
+   * stale USB claim behind for the next attempt.
+   */
+  async #closePortAfterFailedConnect(port, reader, writer) {
+    if (reader) {
+      try {
+        reader.releaseLock();
+      } catch {
+        // No lock, or still-pending read — nothing more to do here.
+      }
+    }
+    if (writer) {
+      try {
+        writer.releaseLock();
+      } catch {
+        // Same, write side.
+      }
+    }
+    try {
+      await withTimeout(port.close(), UNBOUNDED_CALL_TIMEOUT_MS, "port.close() after failed connect");
+      this.#diagEvent("CLOSE", "port.close() after failed connect ok");
+    } catch (err) {
+      this.#diagEvent(
+        "CLOSE",
+        `port.close() after failed connect did not acknowledge: ${err.message} — close this tab if the port does not reappear`
+      );
+    }
   }
 
   /**
@@ -950,9 +1260,13 @@ export class ProvisionerSession {
    * OPTIONAL FRAME, SHORT BUDGET: firmware that predates it answers silence on
    * a provisioned device (and `RSP_ERROR` on the unprovisioned server), so
    * this call is bounded by `DEVICE_INFO_ATTEMPT_MS`/`DEVICE_INFO_TOTAL_MS` —
-   * never the session's full `RETRY_TOTAL_MS`. Callers treat a rejection as
-   * "board unknown (firmware predates device-info)", not as a failed status
-   * read — see `provisioner.js`'s `renderBoard`.
+   * never the session's full `RETRY_TOTAL_MS`. The override is passed to
+   * `#sendRecvWithRetry`, which still runs the normal `#sendFrame` write bound
+   * and `#recvUntilExpected` read bound (and the fatal-link/re-enumeration
+   * guards); it only shortens this one probe's attempt and overall deadlines.
+   * Callers treat a rejection as "board unknown (firmware predates
+   * device-info)", not as a failed status read — see `provisioner.js`'s
+   * `renderBoard`.
    */
   async queryDeviceInfo() {
     return this.#exclusive(async () => {
@@ -1119,6 +1433,10 @@ export class ProvisionerSession {
    * text**. This method returns them to the caller and does nothing else —
    * it never logs, persists, or transmits them. The caller must keep them
    * client-side (see `provisioner.js`'s explicit user-initiated download).
+   *
+   * The opt-in diagnostic sink is the one exception at the page level (it
+   * logs every raw received chunk when enabled, by design); `provisioner.js`
+   * warns about it, and this method's own code never routes entries to it.
    */
   async exportHistory() {
     // Retry only the initial command (a timing race is healed before the
@@ -1179,9 +1497,23 @@ export class ProvisionerSession {
       release = resolve;
     });
     await previous;
+    // Track the whole command scope, not just #sendRecvWithRetry's own
+    // request/response window: a streamed command (queryStatus's trailing
+    // IDENTITY, list*, exportHistory) keeps waiting for frames after that
+    // helper returns, and a dead read during those waits must still be
+    // classified as a command wait by #readNext. The counter is nested with
+    // #sendRecvWithRetry's own increment, so the earliest start is kept.
+    this.#commandDepth += 1;
+    if (this.#commandStartedAt === 0) {
+      this.#commandStartedAt = Date.now();
+    }
     try {
       return await fn();
     } finally {
+      this.#commandDepth = Math.max(0, this.#commandDepth - 1);
+      if (this.#commandDepth === 0) {
+        this.#commandStartedAt = 0;
+      }
       release();
     }
   }
@@ -1217,6 +1549,13 @@ export class ProvisionerSession {
    * gap without changing the "no retry on a fatal error" behavior at all).
    */
   async #sendFrame(frameType, payload) {
+    this.#diagTx(frameType, payload.length);
+    if (!this.#writer) {
+      const err = new Error("session is not connected");
+      this.#fatalError = err;
+      this.#notifyFatalLinkError(err);
+      throw err;
+    }
     try {
       await withTimeout(this.#writer.write(encodeFrame(frameType, payload)), UNBOUNDED_CALL_TIMEOUT_MS, "writer.write()");
     } catch (err) {
@@ -1225,7 +1564,8 @@ export class ProvisionerSession {
           ? new Error(`write stalled — ${err.message} (writable stream is not draining; the link is likely dead)`)
           : err;
       this.#fatalError = cause;
-      this.#rejectAllWaiters(cause);
+      this.#notifyFatalLinkError(cause);
+      this.#diagError("writer.write() failed", cause);
       throw cause;
     }
   }
@@ -1378,6 +1718,13 @@ export class ProvisionerSession {
    * receive timeout already gets, instead of surfacing a bare "write
    * stalled" with no context on a device that had already been observed
    * resetting mid-command.
+   *
+   * OPTIONAL-FRAME BUDGET OVERRIDE: `budget` lets an optional probe
+   * (`queryDeviceInfo`) shorten the per-attempt and overall deadlines without
+   * bypassing any of the machinery above — `#sendFrame`'s write bound,
+   * `#recvUntilExpected`'s read bound, and the fatal-link/re-enumeration
+   * guards all still apply. Every other caller leaves it `null` and keeps the
+   * session's own `RETRY_ATTEMPT_MS`/`RETRY_TOTAL_MS` defaults.
    */
   async #sendRecvWithRetry(frameType, payload, isExpected = () => true, label = "response", budget = null) {
     this.#accBuf = new Uint8Array(0);
@@ -1386,33 +1733,61 @@ export class ProvisionerSession {
     this.#discardPreview = new Uint8Array(0);
     this.#rebootCount = 0;
     this.#rebootScanCarry = "";
+    this.#bytesThisCommand = 0;
+    this.#framesThisCommand = 0;
     // Per-call overrides for the OPTIONAL device-info probe; every other
     // command uses this session's own instance budget (see the constructor).
     const attemptMs = budget?.attemptMs ?? this.#retryAttemptMs;
     const totalMs = budget?.totalMs ?? this.#retryTotalMs;
-    const overallDeadline = Date.now() + totalMs;
-    while (true) {
-      if (this.#fatalError) {
-        throw this.#fatalError;
-      }
-      try {
-        await this.#sendFrame(frameType, payload);
-        return await this.#recvUntilExpected(attemptMs, isExpected, label);
-      } catch (err) {
-        if (this.#fatalError || Date.now() >= overallDeadline) {
-          throw this.#withRebootContext(err);
+    const overallStart = Date.now();
+    const overallDeadline = overallStart + totalMs;
+    // Command-depth bookkeeping lets the read guard tell "a healthy idle
+    // port" from "a command is actually waiting and the read still has not
+    // settled", and gives the re-enumeration decision its window anchor.
+    this.#commandDepth += 1;
+    if (this.#commandStartedAt === 0) {
+      this.#commandStartedAt = overallStart;
+    }
+    let attempt = 0;
+    try {
+      while (true) {
+        if (this.#fatalError) {
+          throw this.#fatalError;
         }
-        // This attempt timed out but we still have overall budget — loop
-        // and send again. `#accBuf` is deliberately NOT cleared here (see
-        // RETRY-BOUNDARY BYTE RETENTION above): whatever this attempt
-        // accumulated, complete or partial, stays in place for the next
-        // attempt's `#recvFrame` to keep resyncing against.
-        // `#bytesArrivedThisAttempt` IS reset here — unlike `#accBuf`, it is
-        // purely a per-attempt "how many bytes arrived during JUST this
-        // attempt's window" counter (see its own doc comment), independent
-        // of what `#accBuf` currently retains, so the NEXT attempt's
-        // "arrived" figure must start back at zero regardless.
-        this.#bytesArrivedThisAttempt = 0;
+        attempt += 1;
+        this.#diagAttempt(attempt, overallStart, frameType);
+        try {
+          await this.#sendFrame(frameType, payload);
+          return await this.#recvUntilExpected(attemptMs, isExpected, label);
+        } catch (err) {
+          if (this.#fatalError || Date.now() >= overallDeadline) {
+            throw this.#withRebootContext(err);
+          }
+          // Total silence since port.open() across a whole detection window
+          // is not a slow reply — it is the stale-handle/re-enumerated
+          // signature. Stop here instead of retrying into a churning device;
+          // the page closes the port and tells the user to unplug/replug.
+          const suspicion = this.#suspectReenumeration(overallStart);
+          if (suspicion) {
+            throw this.#withRebootContext(suspicion);
+          }
+          // This attempt timed out but we still have overall budget — loop
+          // and send again. `#accBuf` is deliberately NOT cleared here (see
+          // RETRY-BOUNDARY BYTE RETENTION above): whatever this attempt
+          // accumulated, complete or partial, stays in place for the next
+          // attempt's `#recvFrame` to keep resyncing against.
+          // `#bytesArrivedThisAttempt` IS reset here — unlike `#accBuf`, it is
+          // purely a per-attempt "how many bytes arrived during JUST this
+          // attempt's window" counter (see its own doc comment), independent
+          // of what `#accBuf` currently retains, so the NEXT attempt's
+          // "arrived" figure must start back at zero regardless.
+          this.#bytesArrivedThisAttempt = 0;
+        }
+      }
+    } finally {
+      this.#commandDepth = Math.max(0, this.#commandDepth - 1);
+      if (this.#commandDepth === 0) {
+        this.#commandStartedAt = 0;
       }
     }
   }
@@ -1675,6 +2050,8 @@ export class ProvisionerSession {
         const { frameType, payload } = decodeFrame(this.#accBuf.subarray(0, total));
         const result = { frameType, payload: payload.slice() };
         this.#accBuf = this.#accBuf.slice(total);
+        this.#framesSinceConnect += 1;
+        this.#framesThisCommand += 1;
         return result;
       } catch (err) {
         if (err instanceof ProvError && (err.kind === "CrcMismatch" || err.kind === "BadMagic")) {
@@ -1691,11 +2068,48 @@ export class ProvisionerSession {
 
   // ── Background read loop + waiter notification ───────────────────────────
 
+  /**
+   * Read one chunk, racing the browser's `reader.read()` against
+   * `#readStallTimeoutMs`.
+   *
+   * Web Serial gives no abort signal for `read()`: on a handle that went
+   * stale after the device re-enumerated, the promise can stay pending
+   * forever. A timeout is only fatal when a command has actually been waiting
+   * for data for the whole window; a healthy idle line produces the same
+   * pending read, so in that case the SAME underlying read is re-raced rather
+   * than declared dead. (Re-racing attaches one more handler per idle window;
+   * that is bounded and harmless, unlike a hung tab.)
+   */
+  async #readNext() {
+    const readPromise = this.#reader.read();
+    while (true) {
+      try {
+        return await withTimeout(readPromise, this.#readStallTimeoutMs, "reader.read()");
+      } catch (err) {
+        if (!(err instanceof TimeoutError)) {
+          throw err;
+        }
+        const commandHasWaited =
+          this.#commandDepth > 0 &&
+          this.#commandStartedAt !== 0 &&
+          Date.now() - this.#commandStartedAt >= this.#readStallTimeoutMs;
+        if (commandHasWaited) {
+          throw new LinkStalledError(this.#readStallMessage());
+        }
+        this.#diagEvent(
+          "READ",
+          `reader.read() has not returned for ${this.#readStallTimeoutMs} ms while idle — still waiting (an idle serial line is healthy)`
+        );
+      }
+    }
+  }
+
   async #readLoop() {
     try {
       while (true) {
-        const { value, done } = await this.#reader.read();
+        const { value, done } = await this.#readNext();
         if (done) {
+          this.#diagEvent("READ", "reader reported end of stream");
           return;
         }
         if (value && value.length) {
@@ -1705,6 +2119,9 @@ export class ProvisionerSession {
           this.#accBuf = merged;
           this.#cumulativeBytesThisCommand += value.length;
           this.#bytesArrivedThisAttempt += value.length;
+          this.#bytesSinceConnect += value.length;
+          this.#bytesThisCommand += value.length;
+          this.#diagRx(value);
           this.#notifyWaiters();
         }
       }
@@ -1716,9 +2133,162 @@ export class ProvisionerSession {
       // on this session again: record it as `#fatalError` so every current
       // AND future wait fails fast with this real cause (`#recvFrame`,
       // `#sendRecvWithRetry`), not just the waiters that happened to be
-      // pending at this exact instant.
-      this.#fatalError = err instanceof Error ? err : new Error(String(err));
-      this.#rejectAllWaiters(this.#fatalError);
+      // pending at this exact instant, and notify the page so it closes the
+      // port rather than leaving a stale claim behind.
+      const fatal = err instanceof Error ? err : new Error(String(err));
+      this.#fatalError = fatal;
+      this.#diagError("read loop stopped", fatal);
+      this.#notifyFatalLinkError(fatal);
+    }
+  }
+
+  /**
+   * Message for a read that delivered nothing for the whole stall window while
+   * a command was waiting. Uses the same byte/frame evidence as the
+   * re-enumeration path so "nothing at all arrived" and "a boot banner
+   * arrived but the app never answered" are distinguishable in the report.
+   */
+  #readStallMessage() {
+    const elapsed =
+      this.#commandStartedAt !== 0
+        ? Math.max(this.#readStallTimeoutMs, Date.now() - this.#commandStartedAt)
+        : this.#readStallTimeoutMs;
+    const silence = describeLinkSilence({
+      bytesSinceConnect: this.#bytesThisCommand,
+      framesSinceConnect: this.#framesThisCommand,
+      elapsedMs: elapsed,
+    });
+    return (
+      `serial read stalled: ${silence}. This page has stopped waiting and is closing the port. ` +
+      `The USB handle may be dead, or the device may have reset and be sitting in its ROM bootloader. ` +
+      `Unplug the device, wait a few seconds, plug it back in, then click Connect once. ` +
+      `Do not retry automatically — repeated open/close on a churning device can wedge the host's ` +
+      `USB stack (a host reboot may be needed to recover).`
+    );
+  }
+
+  /**
+   * Evaluate (and latch, once) the "zero bytes and zero frames since connect"
+   * decision from `link-health.js`. On a positive verdict this sets
+   * `#fatalError`, notifies the page handler so the port is closed, and
+   * returns the error; `#sendRecvWithRetry` then stops retrying instead of
+   * writing to a handle that is probably stale. Returns `null` when there is
+   * no suspicion.
+   */
+  #suspectReenumeration(commandStartedAt) {
+    if (this.#reenumerationReported) {
+      return this.#fatalError;
+    }
+    const now = Date.now();
+    const suspected = shouldSuspectReenumeration({
+      nowMs: now,
+      connectedAtMs: this.#connectedAt,
+      commandStartedAtMs: commandStartedAt,
+      bytesSinceConnect: this.#bytesSinceConnect,
+      framesSinceConnect: this.#framesSinceConnect,
+      windowMs: this.#reenumerationWindowMs,
+    });
+    if (!suspected) {
+      return null;
+    }
+    this.#reenumerationReported = true;
+    const elapsed = now - commandStartedAt;
+    const silence = describeLinkSilence({
+      bytesSinceConnect: this.#bytesSinceConnect,
+      framesSinceConnect: this.#framesSinceConnect,
+      elapsedMs: elapsed,
+    });
+    const err = new ReenumerationSuspectedError(
+      `re-enumeration suspected: ${silence} since the command started ` +
+        `(${now - this.#connectedAt} ms since connect). The device likely reset and reappeared as a ` +
+        `different USB device; this page has stopped retrying and is closing the port. ` +
+        `Unplug the device, wait a few seconds, plug it back in, then click Connect once. ` +
+        `Do not click Connect repeatedly while it is in this state — repeated open/close on a churning ` +
+        `device can wedge the host's USB stack (a host reboot may be needed to recover).`
+    );
+    this.#fatalError = err;
+    this.#diagError("link", err);
+    this.#notifyFatalLinkError(err);
+    return err;
+  }
+
+  /**
+   * Latch a fatal link error for every waiter and hand it to the page's
+   * optional handler exactly once per error object. The transport's own error
+   * never depends on the handler: a handler that throws/rejects is ignored.
+   */
+  #notifyFatalLinkError(err) {
+    this.#rejectAllWaiters(err);
+    const handler = this.#fatalLinkErrorHandler;
+    if (!handler) {
+      return;
+    }
+    try {
+      Promise.resolve(handler(err)).catch(() => {});
+    } catch {
+      // A UI notification must never replace the transport's own cause.
+    }
+  }
+
+  // ── Opt-in diagnostic hooks (all no-ops without a sink) ─────────────────
+
+  #diag(line) {
+    const sink = this.#diagSink;
+    if (sink === null) {
+      return;
+    }
+    sink(line);
+  }
+
+  #diagEvent(event, detail) {
+    if (this.#diagSink === null) {
+      return;
+    }
+    this.#diag(formatEvent(Date.now(), event, detail));
+  }
+
+  #diagRx(bytes) {
+    if (this.#diagSink === null) {
+      return;
+    }
+    this.#diag(formatRxChunk(Date.now(), bytes));
+  }
+
+  #diagTx(frameType, payloadLength) {
+    if (this.#diagSink === null) {
+      return;
+    }
+    this.#diag(formatTxFrame(Date.now(), { frameType, payloadLength }));
+  }
+
+  #diagAttempt(attempt, commandStartedAt, frameType) {
+    if (this.#diagSink === null) {
+      return;
+    }
+    const now = Date.now();
+    this.#diag(formatAttempt(now, { attempt, elapsedMs: now - commandStartedAt, frameType }));
+  }
+
+  #diagError(context, err) {
+    if (this.#diagSink === null) {
+      return;
+    }
+    this.#diag(formatError(Date.now(), context, err));
+  }
+
+  async #diagLogSignals(phase) {
+    if (this.#diagSink === null || !this.#port) {
+      return;
+    }
+    try {
+      const signals = await withTimeout(
+        this.#port.getSignals(),
+        UNBOUNDED_CALL_TIMEOUT_MS,
+        "getSignals()"
+      );
+      this.#diag(formatSignalSample(Date.now(), phase, signals));
+    } catch (err) {
+      this.#diagEvent("SIGNALS", `${phase}: getSignals() failed — ${err.message || err}`);
     }
   }
 

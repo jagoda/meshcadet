@@ -12,6 +12,8 @@
 
 import assert from "node:assert/strict";
 import {
+  allowsPreSlugLegacy,
+  isLegacyUpdateMeta,
   isValidUpdateMeta,
   resolveUpdateMetaApp,
   updatableBoardSlugs,
@@ -107,6 +109,41 @@ eq(
 eq(resolveUpdateMetaApp(VALID, "heltec-v4"), null, "legacy metadata never resolves for the Heltec V4");
 eq(resolveUpdateMetaApp(VALID, null), null, "no board selection resolves no app asset");
 eq(resolveUpdateMetaApp(VALID, "esp32-generic"), null, "unknown board resolves no app asset");
+
+// ── The legacy shape, and the pre-slug rule it licenses ──────────────────
+//
+// isLegacyUpdateMeta/allowsPreSlugLegacy are what flash.js's runUpgradeFlash
+// feeds to verifyBoardSlug's `allowPreSlugLegacy`: a pre-per-board release's
+// app image carries ESP-IDF's "1" fallback instead of a board slug, so without
+// this the Upgrade path resolves the asset (above) and then always refuses the
+// bytes it just downloaded. Real-artifact finding; see the v0.9.0 block in
+// esp-app-descriptor.test.mjs.
+
+ok(isLegacyUpdateMeta(VALID), "the legacy top-level shape (no builds[]) is recognised as pre-per-board");
+notOk(isLegacyUpdateMeta(BOTH), "a current per-board shape is not legacy");
+notOk(isLegacyUpdateMeta({ ...BOTH, builds: [] }), "a current shape with an empty builds[] is still not legacy");
+notOk(isLegacyUpdateMeta({ ...VALID, builds: { board: "tdeck-plus" } }), "a present-but-non-array builds is not legacy (malformed current shape)");
+notOk(isLegacyUpdateMeta(null), "null (not mirrored / fetch failed) is not legacy");
+notOk(isLegacyUpdateMeta("not an object"), "a non-object is not legacy");
+
+// The full rule: legacy shape AND a board that accepts pre-per-board images.
+// Only the T-Deck Plus does, so the Heltec V4 can never take this path even
+// if a caller asks for it with a legacy meta in hand.
+ok(allowsPreSlugLegacy(VALID, "tdeck-plus"), "legacy meta + T-Deck Plus licenses a pre-slug app image");
+notOk(allowsPreSlugLegacy(VALID, "heltec-v4"), "legacy meta + Heltec V4 does NOT (that board has no pre-per-board image)");
+notOk(allowsPreSlugLegacy(VALID, null), "legacy meta with no board selected does not");
+notOk(allowsPreSlugLegacy(VALID, "esp32-generic"), "legacy meta + unknown board does not");
+notOk(allowsPreSlugLegacy(BOTH, "tdeck-plus"), "a board-qualified meta never licenses a pre-slug image, even for the T-Deck Plus");
+notOk(allowsPreSlugLegacy(BOTH, "heltec-v4"), "a board-qualified meta never licenses a pre-slug image for the Heltec V4");
+notOk(allowsPreSlugLegacy(null, "tdeck-plus"), "no metadata licenses nothing");
+notOk(
+  allowsPreSlugLegacy({ ...VALID, upgrade_safe: false }, "tdeck-plus"),
+  "an unsafe release licenses nothing either (the Upgrade path is never entered)"
+);
+notOk(
+  allowsPreSlugLegacy({ ...VALID, app_asset: "evil.bin" }, "tdeck-plus"),
+  "a meta that fails the Upgrade gate licenses nothing, even with the legacy shape"
+);
 
 // Fail-closed per-board cases.
 eq(

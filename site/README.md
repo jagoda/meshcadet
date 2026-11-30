@@ -214,6 +214,35 @@ all three in sync.
   by `provisioner/session.smoke.test.mjs` (a mocked-Web-Serial orchestration
   test — no Rust counterpart to golden-vector against, unlike `codec.js`),
   run by `pages-check.yml`'s `check` job.
+- `provisioner/diag-log.js` — pure formatter for the page's opt-in
+  diagnostic log (the "Enable diagnostic log" checkbox): ISO-8601-ms
+  timestamps, escaped text + hex for every received chunk, and fixed
+  TX/RETRY/SIGNALS/ERROR line shapes. DOM-free and host-tested
+  (`provisioner/diag-log.test.mjs`). `session.js`'s hooks are no-ops unless
+  the page installs a sink, so the default connect path is unchanged.
+- `provisioner/link-health.js` — pure decisions behind the bounded-link
+  safety guards: `shouldSuspectReenumeration` (zero bytes AND zero frames
+  for the whole detection window, never while merely idle) and
+  `describeLinkSilence` (the "nothing at all arrived" vs "a boot banner
+  arrived but no frame did" wording). Host-tested
+  (`provisioner/link-health.test.mjs`);
+  `provisioner/session.link-health.test.mjs` covers the transport side: a
+  never-settling `read()` rejects within its bound, total silence stops
+  retrying instead of churning the port, failed connects reap what they
+  claimed, and `disconnect()` is idempotent.
+
+  Diagnostic mode for connect-wedge evidence: serve `site/` over
+  `python3 -m http.server 8000`, open
+  `http://localhost:8000/provisioner.html`, and tick <em>Enable diagnostic
+  log</em> before clicking Connect (Web Serial needs a secure context;
+  `http://localhost` qualifies, `file://` does not). Off by default; logs
+  every received chunk as text + hex and every frame sent, and offers manual
+  "Reset into app" / "Release lines only" actions. The switch is a checkbox,
+  not a query parameter, because this secret-bearing page deliberately does
+  no URL handling at all (see `admin-pin-hygiene.test.mjs`). On a detected
+  link failure, diagnostic mode stops retrying but leaves the port open so
+  the two actions can run (click Disconnect when done); normal mode closes
+  the port immediately.
 - `provisioner/contact-uri.js` — two contact-sharing URI formats. Format A,
   the MeshCore companion contact-add URI construction (`meshcore://contact/
   add?name=&public_key=&type=1`, `buildContactUri`), is byte-for-byte

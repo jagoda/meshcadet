@@ -417,6 +417,10 @@ a {
 }
 
 .screenshot-card {
+  /* `min-width: auto` on a grid item means min-content, so a child image
+     could hold the card wider than its track and overlap its neighbours.
+     Zeroing it lets the card track the column width instead. */
+  min-width: 0;
   margin: 0;
   text-align: center;
 }
@@ -465,21 +469,23 @@ a {
 }
 
 /* Heltec gallery: the frames are portrait 240x320, so the columns are
-   narrower than the landscape grid's. `max-width` caps each image at its
-   native width (no upscaling past 240px) while `max-width: 100%` above still
-   lets them shrink on narrow screens. The one landscape Compose frame keeps
-   its 320px ceiling. */
+   narrower than the landscape grid's. Each image is capped at its native
+   width (no upscaling past 240px) but still shrinks to fit its grid track on
+   narrow screens — `min(native, 100%)`, not a bare `native` px value, which
+   would replace the `max-width: 100%` above (these selectors are more
+   specific) and overflow the track. The one landscape Compose frame keeps
+   its 320px ceiling, also clamped to the track. */
 .screenshot-grid-portrait {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   align-items: start;
 }
 
 .screenshot-grid-portrait .screenshot-card img {
-  max-width: 240px;
+  max-width: min(240px, 100%);
 }
 
 .screenshot-grid-portrait .screenshot-card-landscape img {
-  max-width: 320px;
+  max-width: min(320px, 100%);
 }
 
 .gallery-footnote {
@@ -726,6 +732,31 @@ a {
 
 .qr-uri {
   word-break: break-all;
+}
+
+/* Opt-in diagnostic log (checkbox in section 1): scrollable, wraps rather
+   than forcing a horizontal scroll, and bounded so a long run cannot push the
+   rest of the page away. Every RX chunk is shown as text + hex, so pre-wrap
+   plus anywhere-wrapping is deliberate. */
+.diag-log {
+  margin: 12px 0 0;
+  padding: 12px;
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--surface-alt);
+  border-radius: 6px;
+  background: var(--bg-space);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diag-recovery {
+  margin: 0 0 8px;
+  padding-left: 20px;
 }
 
 /* ── Web provisioner writes (M2: contacts/channels/notif-defaults/commit) ── */
