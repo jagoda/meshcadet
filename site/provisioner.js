@@ -51,9 +51,12 @@ import {
 import { formatError, formatEvent } from "./provisioner/diag-log.js";
 import { bytesToHex, LOCK_SCREEN_ENABLE } from "./provisioner/codec.js";
 import { buildContactUri, buildRoomUri, cardToUri } from "./provisioner/contact-uri.js";
+import { buildChannelUri } from "./provisioner/channel-uri.js";
 import {
   validatePubkeyHex,
   validateChannelSecretHex,
+  validateChannelName,
+  validateContactName,
   validateDeviceName,
   validatePin,
   validateRoomPassword,
@@ -126,6 +129,12 @@ const channelSecretRevealButton = document.getElementById("channel-secret-reveal
 const channelSecretCopyButton = document.getElementById("channel-secret-copy-button");
 const channelSecretAck = document.getElementById("channel-secret-ack");
 const channelSecretAckCheckbox = document.getElementById("channel-secret-ack-checkbox");
+const channelShareButton = document.getElementById("channel-share-button");
+const channelShareBlock = document.getElementById("channel-share-block");
+const channelShareCanvas = document.getElementById("channel-share-canvas");
+const channelShareUri = document.getElementById("channel-share-uri");
+const channelShareStatus = document.getElementById("channel-share-status");
+const channelGeneratedNotice = document.getElementById("channel-generated-notice");
 const delChannelForm = document.getElementById("del-channel-form");
 const delChannelSecret = document.getElementById("del-channel-secret");
 const delChannelButton = document.getElementById("del-channel-button");
@@ -142,6 +151,13 @@ const delChannelStatus = document.getElementById("del-channel-status");
 // becomes permanently unremovable. `handleAddChannel` below gates on this
 // flag; see `setChannelSecretConfirmed`.
 let channelSecretConfirmed = false;
+
+// ADR-0019 §D9a: a locally generated secret exists on THIS device only.
+// This notice stays on the status line after a generate until the field is
+// edited — the point is that the operator sees it while they add the channel
+// (and while the share affordance is enabled), not just for a moment.
+const CHANNEL_GENERATED_NOTICE =
+  "New key — no other device has it yet. Share it (below) or copy it before adding.";
 
 const roomsPanel = document.getElementById("rooms-panel");
 const roomsTableBody = document.getElementById("rooms-table-body");
@@ -361,11 +377,28 @@ if (!ProvisionerSession.isSupported() || !ProvisionerSession.isSecureContext()) 
   genChannel256Button.addEventListener("click", () => handleGenerateChannelSecret(32));
   channelSecretRevealButton.addEventListener("click", handleToggleChannelSecretVisibility);
   channelSecretCopyButton.addEventListener("click", handleCopyChannelSecret);
+  channelShareButton.addEventListener("click", handleShareChannel);
   // Any hand-edit (typing or paste) invalidates a prior reveal/copy: the
   // operator may be looking at a DIFFERENT value now than the one they last
   // saved. `.value =` assignments (handleGenerateChannelSecret, form.reset())
   // don't dispatch "input", so this fires only on genuine user edits.
   addChannelSecret.addEventListener("input", () => setChannelSecretConfirmed(false));
+  // Second input listener, kept separate so the invariant above stays a
+  // single pinned line (channel-secret-recoverability.test.mjs): a hand-edit
+  // also retires the "new key" notice (the field no longer holds the key that
+  // notice described) and any share artifact derived from it.
+  addChannelSecret.addEventListener("input", () => {
+    channelGeneratedNotice.hidden = true;
+    clearChannelShare();
+    updateChannelShareAvailability();
+  });
+  // The share URI embeds the Name field, so a name edit invalidates a
+  // rendered share artifact too (sharing a stale name/QR would invite a
+  // device onto a differently-named channel).
+  addChannelName.addEventListener("input", () => {
+    clearChannelShare();
+    updateChannelShareAvailability();
+  });
   addRoomForm.addEventListener("submit", (event) => {
     event.preventDefault();
     handleAddRoom();
@@ -884,10 +917,17 @@ async function handleAddContact() {
     addContactStatus.textContent = pubkeyResult.error;
     return;
   }
+  // Same over-long-name defect as the channel form (ADR-0019 §D9 X-1):
+  // refuse rather than let encodeAddContact silently truncate to 32 bytes.
+  const nameResult = validateContactName(addContactName.value);
+  if (!nameResult.ok) {
+    addContactStatus.textContent = nameResult.error;
+    return;
+  }
   await withButtonDisabled(addContactButton, async () => {
     addContactStatus.textContent = "Adding contact…";
     try {
-      await session.addContact(pubkeyResult.bytes, addContactTelemetry.checked, addContactName.value);
+      await session.addContact(pubkeyResult.bytes, addContactTelemetry.checked, nameResult.name);
       addContactStatus.textContent =
         "Contact added. Note: reboot the device to apply this to the live mesh (allowlist + telemetry gate are loaded at boot).";
       addContactForm.reset();
@@ -919,7 +959,11 @@ async function handleDelContact(pubkey, removeButton) {
 function renderChannels(channels) {
   channelsTableBody.replaceChildren();
   if (channels.length === 0) {
-    setTableMessage(channelsTableBody, 5, "No channels configured. The first channel added becomes the default.");
+    setTableMessage(
+      channelsTableBody,
+      5,
+      "No channels configured. Add the same secret on every device that should share a channel — the first channel added becomes the default."
+    );
     return;
   }
   for (const ch of channels) {
@@ -942,15 +986,34 @@ function renderChannels(channels) {
  * URL, or written to `localStorage`/`sessionStorage`.
  */
 function handleGenerateChannelSecret(bytesLen) {
+  // ADR-0019 §D9a: generating is a per-device divergence trap — this key
+  // exists on THIS device only. Overwriting a non-empty field (a key the
+  // operator may have just pasted from another device) must be an explicit
+  // choice, never a silent one, because the two devices would then hold two
+  // different keys, two different on-air hashes, and see total silence.
+  if (addChannelSecret.value !== "") {
+    const replace = window.confirm(
+      "Replace the secret currently in the field? A new key will not match any other device's channel unless you give them this one."
+    );
+    if (!replace) {
+      addChannelStatus.textContent = "Kept the secret already in the field.";
+      return;
+    }
+  }
   const raw = new Uint8Array(bytesLen);
   crypto.getRandomValues(raw);
   addChannelSecret.value = bytesToHex(raw);
-  addChannelStatus.textContent =
-    "Generated locally — copy this secret somewhere safe now; it's the only way to remove this channel later.";
+  addChannelStatus.textContent = "";
+  channelGeneratedNotice.textContent = CHANNEL_GENERATED_NOTICE;
+  channelGeneratedNotice.hidden = false;
+  // A generated key is always a candidate for sharing, and it clears any
+  // stale artifact from the previous value/name.
+  clearChannelShare();
   // The new value is only "seen" if the field is already revealed
   // (type=text) — otherwise it's sitting behind the password mask and the
   // operator hasn't actually looked at it yet.
   setChannelSecretConfirmed(addChannelSecret.type === "text");
+  updateChannelShareAvailability();
 }
 
 /**
@@ -964,6 +1027,7 @@ function setChannelSecretConfirmed(confirmed) {
     channelSecretAck.hidden = true;
     channelSecretAckCheckbox.checked = false;
   }
+  updateChannelShareAvailability();
 }
 
 /** Reset the reveal toggle, confirmation flag, and acknowledgement gate — shared by handleAddChannel's exit paths and clearFormStatuses (disconnect). */
@@ -972,6 +1036,9 @@ function resetChannelSecretUi() {
   addChannelSecret.type = "password";
   channelSecretRevealButton.textContent = "Show";
   channelSecretRevealButton.setAttribute("aria-pressed", "false");
+  channelGeneratedNotice.hidden = true;
+  clearChannelShare();
+  updateChannelShareAvailability();
 }
 
 /** Toggle `add-channel-secret` between masked (password) and cleartext (text) display. Revealing it counts as the operator having seen it (see `setChannelSecretConfirmed`); hiding it again does not un-confirm — they already looked. */
@@ -1001,10 +1068,98 @@ async function handleCopyChannelSecret() {
   }
 }
 
+/**
+ * Whether the share affordance should be offered right now: a valid channel
+ * secret AND an operator who has actually seen/saved it (`channelSecretConfirmed`
+ * — ADR-0019 §D9b's "enabled only once `validateChannelSecretHex` passes and
+ * `channelSecretConfirmed` is true"). Sharing a secret nobody has looked at
+ * would just be a second way to lose it.
+ */
+function updateChannelShareAvailability() {
+  const secretOk = validateChannelSecretHex(addChannelSecret.value).ok;
+  channelShareButton.disabled = !(secretOk && channelSecretConfirmed);
+}
+
+/**
+ * Drop a rendered share artifact and every trace of the secret it contained.
+ * The QR/URI are a copy of the channel key, so they must not outlive the
+ * field value or name they were built from (see the `addChannelSecret`/
+ * `addChannelName` input listeners and `resetChannelSecretUi`).
+ */
+function clearChannelShare() {
+  channelShareBlock.hidden = true;
+  channelShareUri.textContent = "";
+  channelShareCanvas.hidden = true;
+  // Hiding the canvas does not erase its backing store, and this one held a
+  // scannable copy of the key — clear the pixels too.
+  const ctx = channelShareCanvas.getContext("2d");
+  if (ctx) {
+    ctx.clearRect(0, 0, channelShareCanvas.width, channelShareCanvas.height);
+  }
+  channelShareStatus.textContent = "";
+}
+
+/**
+ * Render the "Share this channel" URI/QR from the CURRENT form values
+ * (ADR-0019 §D9b). The secret can only come from what the operator already
+ * holds — the device never reads a secret back — so this attaches to the
+ * write form, exactly like `add-room` printing its URI, not to a
+ * `list-channels` row. The URI is `meshcadet://channel/add?...` and carries
+ * the secret by design; the warning beside the QR says so.
+ *
+ * The secret is read from the field, encoded into the URI and drawn into the
+ * canvas — never logged, never placed in the page URL/history, never written
+ * to browser storage (same discipline as `handleAddChannel`).
+ */
+async function handleShareChannel() {
+  const secretResult = validateChannelSecretHex(addChannelSecret.value);
+  if (!secretResult.ok) {
+    addChannelStatus.textContent = secretResult.error;
+    return;
+  }
+  if (!channelSecretConfirmed) {
+    addChannelStatus.textContent =
+      "Show or copy the secret before sharing it — you haven't actually seen the value yet.";
+    return;
+  }
+  const nameResult = validateChannelName(addChannelName.value);
+  if (!nameResult.ok) {
+    addChannelStatus.textContent = nameResult.error;
+    return;
+  }
+  // Only the significant bytes: a 128-bit secret is zero-padded to 32 bytes
+  // in the field, and the URI's 32-hex form is what both parsers accept.
+  const secretHex = bytesToHex(secretResult.bytes.subarray(0, secretResult.keyLen));
+  const uri = buildChannelUri(nameResult.name, secretHex);
+  channelShareBlock.hidden = false;
+  channelShareUri.textContent = uri;
+  try {
+    await QRCode.toCanvas(channelShareCanvas, uri, {
+      width: 220,
+      margin: 2,
+      color: { dark: "#0d1117", light: "#ffffff" },
+    });
+    channelShareCanvas.hidden = false;
+    channelShareStatus.textContent =
+      "Share this with the device that should join — it adds the same channel with the same key.";
+  } catch (err) {
+    console.error("MeshCadet provisioner: channel share QR render failed", err);
+    channelShareCanvas.hidden = true;
+    channelShareStatus.textContent = "Couldn't render the QR code — the URI above is still valid.";
+  }
+}
+
 async function handleAddChannel() {
   const secretResult = validateChannelSecretHex(addChannelSecret.value);
   if (!secretResult.ok) {
     addChannelStatus.textContent = secretResult.error;
+    return;
+  }
+  // Refuse an over-long name rather than let encodeAddChannel/the wire
+  // encoder silently truncate it to 32 bytes (ADR-0019 §D9 X-1).
+  const nameResult = validateChannelName(addChannelName.value);
+  if (!nameResult.ok) {
+    addChannelStatus.textContent = nameResult.error;
     return;
   }
   // Require an explicit acknowledgement before submitting a secret the
@@ -1022,7 +1177,7 @@ async function handleAddChannel() {
   await withButtonDisabled(addChannelButton, async () => {
     addChannelStatus.textContent = "Adding channel…";
     try {
-      await session.addChannel(secretResult.bytes, secretResult.keyLen, addChannelPrimary.checked, addChannelName.value);
+      await session.addChannel(secretResult.bytes, secretResult.keyLen, addChannelPrimary.checked, nameResult.name);
       addChannelStatus.textContent = "Channel added. Reboot the device to put it on air.";
       addChannelForm.reset();
       resetChannelSecretUi();

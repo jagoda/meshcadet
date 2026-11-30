@@ -251,8 +251,8 @@
             <h3>Add contact</h3>
             <label class="version-label" for="add-contact-pubkey">Public key (64 hex characters)</label>
             <input id="add-contact-pubkey" class="text-input mono" type="text" placeholder="0123456789abcdef… (64 hex chars)" />
-            <label class="version-label" for="add-contact-name">Name (optional)</label>
-            <input id="add-contact-name" class="text-input" type="text" placeholder="Alice" maxlength="64" />
+            <label class="version-label" for="add-contact-name">Name (optional, at most 32 bytes UTF-8)</label>
+            <input id="add-contact-name" class="text-input" type="text" placeholder="Alice" maxlength="32" />
             <label class="checkbox-label">
               <input id="add-contact-telemetry" type="checkbox" />
               Allow this contact to pull telemetry (GPS location)
@@ -281,32 +281,39 @@
             <label class="version-label" for="add-channel-secret">Secret (32 hex chars = 128-bit, or 64 hex chars = 256-bit)</label>
             <input id="add-channel-secret" class="text-input mono" type="password" autocomplete="off" placeholder="32 or 64 hex characters" />
             <div class="cta-row">
-              <button id="gen-channel-128-button" class="btn btn-ghost" type="button">Generate 128-bit</button>
-              <button id="gen-channel-256-button" class="btn btn-ghost" type="button">Generate 256-bit</button>
+              <button id="gen-channel-128-button" class="btn btn-ghost" type="button">Generate new 128-bit key (this device only)</button>
+              <button id="gen-channel-256-button" class="btn btn-ghost" type="button">Generate new 256-bit key (this device only)</button>
               <button id="channel-secret-reveal-button" class="btn btn-ghost" type="button" aria-pressed="false">Show</button>
               <button id="channel-secret-copy-button" class="btn btn-ghost" type="button">Copy secret</button>
+              <button id="channel-share-button" class="btn btn-ghost" type="button" disabled>Share this channel</button>
             </div>
             <p class="muted">
-              Generated locally with <code>crypto.getRandomValues</code> — the
-              secret is filled into the field above and never leaves this
-              browser. Use <strong>Show</strong> or <strong>Copy secret</strong>
-              above to save it somewhere safe before adding: it is the only
-              way to remove this channel later.
+              Generated locally with <code>crypto.getRandomValues</code> — a new
+              key exists on <strong>this device only</strong> until you share
+              it. Use <strong>Show</strong> or <strong>Copy secret</strong> to
+              save it, then <strong>Share this channel</strong> so every device
+              that should join gets the <em>same</em> key. That same secret is
+              also the only way to remove this channel later.
+            </p>
+            <p id="channel-generated-notice" class="warn-box" role="status" hidden>
+              New key — no other device has it yet. Share it (below) or copy
+              it before adding.
             </p>
             <div id="channel-secret-ack" class="warn-box" hidden>
               <p>
                 <strong>This secret hasn't been shown or copied yet.</strong>
-                The channel list above only shows a 1-byte hash — without your
-                own saved copy of this secret, this channel can never be
-                removed later.
+                The channel list above only shows a 1-byte hash, and the device
+                never reads a secret back — without your own saved copy of this
+                secret, this channel can never be removed <em>or shared</em>
+                later.
               </p>
               <label class="checkbox-label">
                 <input id="channel-secret-ack-checkbox" type="checkbox" />
-                I understand I haven't saved this secret and won't be able to remove this channel later.
+                I understand I haven't saved this secret and won't be able to remove or share this channel later.
               </label>
             </div>
-            <label class="version-label" for="add-channel-name">Name</label>
-            <input id="add-channel-name" class="text-input" type="text" placeholder="family" maxlength="64" />
+            <label class="version-label" for="add-channel-name">Name (optional, at most 32 bytes UTF-8 — longer names are refused, not truncated)</label>
+            <input id="add-channel-name" class="text-input" type="text" placeholder="family" maxlength="32" />
             <label class="checkbox-label">
               <input id="add-channel-primary" type="checkbox" />
               Set as the default channel (the channel compose opens on)
@@ -316,6 +323,23 @@
             </div>
             <p id="add-channel-status" class="muted form-status" role="status"></p>
           </form>
+
+          <div id="channel-share-block" class="inline-form footnote" hidden>
+            <h3>Channel share QR / URI</h3>
+            <div class="warn-box">
+              <p>
+                <strong>This QR/URI is a copy of the channel key</strong> —
+                anyone who photographs it can read and write this channel.
+                Share it only with people who should join, and use the same
+                secret on every device that should share the channel.
+              </p>
+            </div>
+            <div class="qr-wrap">
+              <canvas id="channel-share-canvas" width="220" height="220"></canvas>
+            </div>
+            <p id="channel-share-uri" class="muted footnote mono qr-uri"></p>
+            <p id="channel-share-status" class="muted form-status" role="status"></p>
+          </div>
 
           <form id="del-channel-form" class="inline-form footnote" autocomplete="off">
             <h3>Remove channel</h3>

@@ -1,6 +1,6 @@
 // validation.test.mjs — regression coverage for validation.js's
 // `validatePubkeyHex`/`validateChannelSecretHex`/`validateDeviceName`/
-// `validatePin`.
+// `validateChannelName`/`validateContactName`/`validatePin`.
 //
 // Plain `node`, zero dependencies (no package.json), matching
 // contact-uri.test.mjs's build-step-free posture. Run directly:
@@ -12,6 +12,8 @@ import {
   validatePubkeyHex,
   validateChannelSecretHex,
   validateDeviceName,
+  validateChannelName,
+  validateContactName,
   validatePin,
   validateRoomPassword,
   validateLockPin,
@@ -138,6 +140,67 @@ function eq(actual, expected, label) {
   // 16 "é" characters = 32 bytes exactly: still valid at the boundary.
   const result = validateDeviceName("é".repeat(16));
   ok(result.ok, "16 two-byte UTF-8 characters (32 bytes) is valid at the boundary");
+}
+
+// ── validateChannelName / validateContactName ────────────────────────────
+//
+// The Stage D defect (ADR-0019 §D9 X-1): the browser advertised
+// maxlength="64" (a character cap at twice the real value) while the wire
+// encoder silently truncated to MAX_NAME_LEN = 32 BYTES. These validators
+// refuse instead of truncating, and are byte-counted — exactly like
+// validateDeviceName above.
+
+for (const [label, validate] of [
+  ["channel", validateChannelName],
+  ["contact", validateContactName],
+]) {
+  {
+    const result = validate("Family");
+    ok(result.ok, `${label}: an ordinary name is valid`);
+    eq(result.name, "Family", `${label}: the name is returned unchanged`);
+  }
+
+  {
+    const result = validate("");
+    ok(result.ok, `${label}: an empty name is valid (channels/contacts may be unnamed)`);
+  }
+
+  {
+    const result = validate("a".repeat(32));
+    ok(result.ok, `${label}: exactly 32 ASCII bytes is valid (the boundary)`);
+  }
+
+  {
+    const result = validate("a".repeat(33));
+    ok(!result.ok, `${label}: 33 ASCII bytes is REFUSED (never truncated)`);
+    eq(
+      result.error,
+      `${label} name must be at most 32 bytes (UTF-8); got 33 bytes`,
+      `${label}: the refusal names the byte ceiling and the actual byte count`
+    );
+    ok(!("name" in result), `${label}: a refused name is not returned for the caller to truncate`);
+  }
+
+  {
+    // 16 "é" characters = 32 bytes exactly: valid at the boundary, even
+    // though it is only half the character count.
+    const result = validate("é".repeat(16));
+    ok(result.ok, `${label}: 16 two-byte UTF-8 characters (32 bytes) is valid at the boundary`);
+  }
+
+  {
+    // 17 "é" = 34 bytes, only 17 characters — over the byte ceiling.
+    const result = validate("é".repeat(17));
+    ok(!result.ok, `${label}: 17 two-byte UTF-8 characters (34 bytes) is refused`);
+    ok(/got 34 bytes/.test(result.error), `${label}: refusal reports the byte count, not the character count: ${result.error}`);
+  }
+
+  {
+    // Mixed multi-byte: 15 ASCII + one 3-byte character = 33 bytes.
+    const result = validate("a".repeat(30) + "家");
+    ok(!result.ok, `${label}: a 3-byte UTF-8 character pushes a 30-char name over 32 bytes`);
+    ok(/got 33 bytes/.test(result.error), `${label}: exact byte count in the mixed-width case: ${result.error}`);
+  }
 }
 
 // ── validatePin ──────────────────────────────────────────────────────────
