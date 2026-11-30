@@ -59,6 +59,13 @@ impl ChannelKey {
 pub struct ChannelSet {
     entries: [ChannelKey; MAX_CHANNELS],
     len: u8,
+    /// The default channel's hash — ADR-0019 §D4 step 3's fallback for a
+    /// compose open with no explicit conversation. Derived from
+    /// [`ProvisionedConfig::default_channel`] at projection time, so the
+    /// dispatcher's notion of "the default" and the UI's cannot drift (the
+    /// set itself needs no `primary` flags: nothing on the radio path
+    /// consults them). `None` iff the set is empty.
+    default_hash: Option<u8>,
 }
 
 impl ChannelSet {
@@ -71,6 +78,12 @@ impl ChannelSet {
         let mut set = Self {
             entries: [ChannelKey::EMPTY; MAX_CHANNELS],
             len: 0,
+            // `default_channel()` is primary-else-first-else-None (§D3 layer
+            // 3), so this is the same value the host read-back and compose
+            // chain use — including the legacy-blob repair arm.
+            default_hash: config
+                .default_channel()
+                .map(|ch| channel_hash_var(&ch.secret[..ch.key_len_resolved()])),
         };
         for ch in &config.channels[..count] {
             let key_len = ch.key_len_resolved();
@@ -88,12 +101,15 @@ impl ChannelSet {
     /// which has no `ProvisionedConfig`.
     pub fn from_single(secret: [u8; 32], key_len: usize) -> Self {
         let key_len = normalize_key_len(key_len);
+        let hash = channel_hash_var(&secret[..key_len]);
         let mut set = Self {
             entries: [ChannelKey::EMPTY; MAX_CHANNELS],
             len: 1,
+            // The one compiled-in channel is trivially the default.
+            default_hash: Some(hash),
         };
         set.entries[0] = ChannelKey {
-            hash: channel_hash_var(&secret[..key_len]),
+            hash,
             secret,
             key_len: key_len as u8,
         };
@@ -119,6 +135,14 @@ impl ChannelSet {
     /// wins, making a 1-byte hash collision deterministic (ADR-0019 §F4).
     pub fn secret_for_hash(&self, hash: u8) -> Option<&ChannelKey> {
         self.iter().find(|key| key.hash == hash)
+    }
+
+    /// The default channel's on-air hash (ADR-0019 §D3/§D4): the channel
+    /// compose opens on when there is no explicit conversation, and the
+    /// fallback step of `firmware_core::ui::compose_target`'s chain. `None` iff
+    /// no channel is provisioned.
+    pub fn default_hash(&self) -> Option<u8> {
+        self.default_hash
     }
 
     /// RX fan-out: scan the cached hash bytes and try `decode_grp_txt_var`
@@ -375,6 +399,54 @@ mod tests {
             "lowest config index wins deterministically"
         );
         assert!(set.secret_for_hash(hash.wrapping_add(1)).is_none());
+    }
+
+    // ── Stage C: the default channel (ADR-0019 §D3/§D4) ────────────────
+
+    #[test]
+    fn default_hash_is_the_flagged_entry_even_when_it_is_not_first() {
+        let first = [0x11u8; 32];
+        let flagged = [0x22u8; 32];
+        let set = ChannelSet::from_config(&config(&[
+            channel(first, 32, false, b"first"),
+            channel(flagged, 32, true, b"default"),
+        ]));
+        assert_eq!(
+            set.default_hash(),
+            Some(channel_hash_var(&flagged)),
+            "the default is the flagged entry, not index 0"
+        );
+    }
+
+    #[test]
+    fn default_hash_falls_back_to_the_first_entry_with_no_flag() {
+        // A legacy blob whose flag was lost: `default_channel()`'s `else
+        // first` arm must still name entry 0, so the UI and dispatcher agree.
+        let first = [0x11u8; 32];
+        let mut cfg = config(&[
+            channel(first, 32, true, b"first"),
+            channel([0x22u8; 32], 32, false, b"second"),
+        ]);
+        cfg.channels[..cfg.channel_count as usize]
+            .iter_mut()
+            .for_each(|ch| ch.primary = false);
+        let set = ChannelSet::from_config(&cfg);
+        assert_eq!(set.default_hash(), Some(channel_hash_var(&first)));
+    }
+
+    #[test]
+    fn default_hash_is_none_for_the_empty_set() {
+        let set = ChannelSet::from_config(&ProvisionedConfig::empty());
+        assert!(set.is_empty());
+        assert_eq!(set.default_hash(), None, "zero channels ⇒ zero default");
+    }
+
+    #[test]
+    fn from_single_defaults_to_its_only_entry() {
+        let secret = [0x33u8; 32];
+        let set = ChannelSet::from_single(secret, 16);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.default_hash(), Some(channel_hash_var(&secret[..16])));
     }
 
     // ── Stage B: TX routing ──────────────────────────────────────────────

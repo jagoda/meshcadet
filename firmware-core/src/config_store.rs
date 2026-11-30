@@ -233,7 +233,10 @@ pub struct Channel {
     /// - `16`: `SHA-256(secret[0..16])[0]`
     /// - `32`: `SHA-256(secret)[0]`
     pub key_len: u8,
-    /// If `true`, this channel is the primary (default) outgoing channel.
+    /// If `true`, this channel is the **default**: the channel compose opens
+    /// on. Legacy name kept on the wire and in NVS (ADR-0019 §D3) — it is a
+    /// preference, not a gate: every provisioned channel transmits and
+    /// decrypts, and nothing on the radio path consults this flag.
     pub primary: bool,
     /// UTF-8 channel name, zero-padded to `MAX_NAME_LEN`.
     pub name: [u8; MAX_NAME_LEN],
@@ -339,6 +342,11 @@ pub enum ChannelUpsert {
 /// cannot be appended because the channel list is at [`MAX_CHANNELS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelListFull;
+
+/// Returned by [`ProvisionedConfig::remove_channel`] when no channel with the
+/// given secret exists. No mutation has happened on this error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelNotFound;
 
 /// Outcome of [`ProvisionedConfig::upsert_contact`] / [`ProvisionedConfig::upsert_room`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,38 +472,64 @@ impl ProvisionedConfig {
         }
     }
 
-    /// Return the primary channel, if one is configured.
+    /// Return the channel whose stored `primary` flag is set — the RAW flag
+    /// read (ADR-0019 §D3).
+    ///
+    /// This is deliberately not the semantic "default" the rest of the system
+    /// asks for: a legacy/corrupted blob can carry no flag at all. Callers
+    /// that want *the* default must use [`Self::default_channel`], which
+    /// falls back to the first entry; the flag is only a marker for the
+    /// write paths (`upsert_channel`/`remove_channel`) and the boot log.
     pub fn primary_channel(&self) -> Option<&Channel> {
         let count = self.channel_count as usize;
         self.channels[..count].iter().find(|ch| ch.primary)
     }
 
-    /// Legacy singular resolver: the primary channel's secret + significant
-    /// key length (16 or 32 bytes), else the first provisioned channel's.
+    /// The **default channel**: the `primary`-flagged entry, else the first
+    /// provisioned entry, else `None` (ADR-0019 §D3 layer 3).
     ///
-    /// The radio no longer uses this — ADR-0019 §D1 replaced the on-air
-    /// single-secret choice with `ChannelSet::from_config`, which projects
-    /// *every* provisioned channel. Kept (and host-tested) only until Stage C
-    /// retires it; do not wire a new radio-path caller to it.
+    /// This is the semantic "default" — "the channel compose opens on" — and
+    /// the one source of truth for it: `ChannelSet::default_hash()` derives
+    /// from this function, so the dispatcher's notion of the default and the
+    /// UI's cannot drift. The `else first` arm is the defensive repair for a
+    /// legacy or corrupted blob whose flag was already lost; the live paths
+    /// keep the flag set (`upsert_channel`/`remove_channel` promote, and
+    /// `load_provisioned_config` normalises in memory at boot).
     ///
-    /// `key_len` is clamped to 16 or 32 defensively, so a malformed NVS blob
-    /// can never yield a length a caller could use to panic a slice.
+    /// It has no on-air effect: every provisioned channel sends and receives
+    /// (ADR-0019 §D1/§D2), and this value only decides which channel compose
+    /// opens on. `None` means no channel is provisioned, so GRP_TXT is
+    /// unreachable — never fall back to a placeholder secret (the
+    /// `meshcadet-grptxt-rx-open-on-published-test-channel-secret` defect).
+    pub fn default_channel(&self) -> Option<&Channel> {
+        self.primary_channel().or_else(|| {
+            let count = self.channel_count as usize;
+            self.channels[..count].first()
+        })
+    }
+
+    /// Repair the "exactly one default whenever ≥1 channel exists" invariant
+    /// in memory (ADR-0019 §D3): if the list is non-empty and no entry carries
+    /// `primary`, entry 0 becomes the default. Returns whether anything changed.
     ///
-    /// DEFECT FIX (`meshcadet-grptxt-rx-open-on-published-test-channel-secret`):
-    /// the caller used to substitute a compiled-in placeholder secret
-    /// (`HIL_TEST_CHANNEL_SECRET`, `[0x6d; 32]`) when this returned `None`,
-    /// so a contacts-only device (`channel_count == 0`) still computed a
-    /// real, on-air channel hash and both transmitted and accepted GRP_TXT
-    /// on that hardcoded, published-in-this-repo secret — any outsider could
-    /// compute the same hash and inject attributed channel text into a
-    /// device that never provisioned a channel (ADR-0001 §2: "no public
-    /// channels — none supported at all"). `None` here MUST make GRP_TXT
-    /// TX/RX unreachable, never fall back to a placeholder.
-    pub fn resolve_channel_secret(&self) -> Option<([u8; 32], usize)> {
+    /// Idempotent, and a no-op for a list that already has a default — an
+    /// `upsert(primary=false)` on a non-default channel therefore leaves the
+    /// existing default alone. The caller decides whether to persist; the boot
+    /// path (`firmware::config_store::load_provisioned_config`) deliberately
+    /// does NOT, so a legacy blob is normalised for this boot only and the
+    /// next save persists it
+    /// (one NVS write, at a point an admin edit was already writing).
+    ///
+    /// There is no "no default" operation: unsetting the default is expressed
+    /// by nominating another channel (`add-channel --primary`), which the
+    /// at-most-one demotion + this repair turn into a move.
+    pub fn repair_default_channel(&mut self) -> bool {
         let count = self.channel_count as usize;
-        self.primary_channel()
-            .or_else(|| self.channels[..count].first())
-            .map(|ch| (ch.secret, ch.key_len_resolved()))
+        if count == 0 || self.primary_channel().is_some() {
+            return false;
+        }
+        self.channels[0].primary = true;
+        true
     }
 
     /// Insert or update a channel, keyed on its `secret` (the channel's
@@ -515,10 +549,18 @@ impl ProvisionedConfig {
     ///   genuinely new key would overflow [`MAX_CHANNELS`] (a known-key update
     ///   never fails on capacity, since it consumes no new slot).
     ///
-    /// **Single-primary invariant.** When the inserted/updated channel has
-    /// `primary == true`, every other channel is demoted first, so at most one
-    /// channel is ever primary. (An upsert with `primary == false` refreshes
-    /// the matched entry's flag to non-primary and does not touch the others.)
+    /// **Exactly-one-default invariant** (ADR-0019 §D3 layer 1). When the
+    /// inserted/updated channel has `primary == true`, every other channel is
+    /// demoted first; and after the entry is placed, a non-empty list with no
+    /// default is repaired by promoting entry 0 (see
+    /// [`Self::repair_default_channel`]). So:
+    ///
+    /// - an upsert with `primary == true` moves the default to that channel;
+    /// - an upsert with `primary == false` on a non-default channel leaves the
+    ///   existing default untouched;
+    /// - an upsert with `primary == false` on the *current* default moves the
+    ///   default to the first channel rather than clearing it — there is no
+    ///   "no default" operation (unset it by nominating another channel).
     ///
     /// The caller is responsible for persisting the mutated config to NVS so
     /// the dedup survives reboot.
@@ -542,17 +584,69 @@ impl ProvisionedConfig {
             }
         }
 
-        match existing {
+        let outcome = match existing {
             Some(idx) => {
                 self.channels[idx] = ch;
-                Ok(ChannelUpsert::Updated)
+                ChannelUpsert::Updated
             }
             None => {
                 self.channels[cnt] = ch;
                 self.channel_count += 1;
-                Ok(ChannelUpsert::Added)
+                ChannelUpsert::Added
+            }
+        };
+
+        // Enforce at-least-one-primary. A no-op whenever a default exists, so
+        // this is a repair for the `primary == false`-on-the-default case (and
+        // for a legacy in-memory list), never a behaviour change for a healthy
+        // list (ADR-0019 §D3).
+        self.repair_default_channel();
+
+        Ok(outcome)
+    }
+
+    /// Remove the channel whose `secret` matches, shifting later entries left
+    /// so the list stays dense, and promote deterministically if the removed
+    /// entry was the default (ADR-0019 §D3 layer 2, §D6).
+    ///
+    /// Promotion rule: the entry that took the vacated slot — index
+    /// `min(removed_idx, new_count - 1)` in the compacted list — becomes the
+    /// default. That is the removed entry's successor, or its predecessor when
+    /// the last entry was removed. Removing a non-default channel leaves the
+    /// existing default alone; removing the last channel returns to the
+    /// zero-channel state (`default_channel() == None`).
+    ///
+    /// Returns the removed entry (so the caller can log its hash) or
+    /// `Err(ChannelNotFound)`, in which case the config is untouched — not a
+    /// corrupted count. This is the ONE compaction implementation shared by
+    /// `admin_server`, `provisioning_server` and the staging mirror's own
+    /// `del_channel`; the caller persists the mutated config.
+    pub fn remove_channel(&mut self, secret: &[u8; 32]) -> Result<Channel, ChannelNotFound> {
+        let cnt = self.channel_count as usize;
+        let idx = self.channels[..cnt]
+            .iter()
+            .position(|c| &c.secret == secret)
+            .ok_or(ChannelNotFound)?;
+        let removed = self.channels[idx];
+
+        for j in idx..cnt - 1 {
+            self.channels[j] = self.channels[j + 1];
+        }
+        self.channel_count -= 1;
+
+        if removed.primary {
+            let new_cnt = self.channel_count as usize;
+            if new_cnt > 0 {
+                self.channels[idx.min(new_cnt - 1)].primary = true;
             }
         }
+
+        // Defensive: a legacy list that arrived with no default at all is
+        // repaired here too, so no removal path can leave zero defaults on a
+        // non-empty list (the boot repair normally covers this).
+        self.repair_default_channel();
+
+        Ok(removed)
     }
 
     /// Insert or update a contact, keyed on its full 32-byte `pubkey` (the
@@ -1508,58 +1602,240 @@ mod tests {
         assert_eq!(&extra.out_path[..2], &[0xAA, 0xBB]);
     }
 
-    // ── resolve_channel_secret ───────────────────────────────────────────────
+    // ── default channel: exactly one whenever ≥1 channel exists ─────────────
     //
-    // REGRESSION (`meshcadet-grptxt-rx-open-on-published-test-channel-secret`):
-    // `firmware/src/main.rs` used to fall back to a compiled-in placeholder
-    // secret (`HIL_TEST_CHANNEL_SECRET`, `[0x6d; 32]`) whenever no channel was
-    // provisioned, so a contacts-only device still accepted (and could send)
-    // GRP_TXT under that published, guessable secret. `resolve_channel_secret`
-    // is the fix: it returns `None` for a zero-channel config, and the caller
-    // MUST treat `None` as "GRP_TXT disabled", never substitute a placeholder.
+    // ADR-0019 §D3 layer 3 / §D6: `default_channel()` is the semantic default
+    // (primary, else first, else None) and the single source of truth the
+    // dispatcher's `ChannelSet::default_hash()` derives from. The historical
+    // defect this pins: a one-channel config could be left with ZERO defaults
+    // by `upsert(primary=false)`, and both delete paths dropped the flag with
+    // the removed row.
 
     #[test]
-    fn resolve_channel_secret_is_none_for_a_zero_channel_config() {
+    fn default_channel_is_none_for_an_empty_config() {
         let cfg = ProvisionedConfig::empty();
         assert_eq!(cfg.channel_count, 0);
-        assert_eq!(
-            cfg.resolve_channel_secret(),
-            None,
-            "a device with no provisioned channel must resolve no channel secret at all — \
-             GRP_TXT TX/RX must be unreachable, not fall back to a placeholder"
+        assert!(cfg.default_channel().is_none());
+        assert!(
+            cfg.primary_channel().is_none(),
+            "the raw flag read is also None"
         );
     }
 
     #[test]
-    fn resolve_channel_secret_returns_the_sole_provisioned_channel() {
-        let mut cfg = ProvisionedConfig::empty();
-        cfg.upsert_channel(channel(0x22, false, b"family")).unwrap();
-        assert_eq!(cfg.resolve_channel_secret(), Some(([0x22u8; 32], 32)),);
-    }
-
-    #[test]
-    fn resolve_channel_secret_prefers_the_primary_channel() {
+    fn default_channel_is_the_flagged_entry_even_when_it_is_not_first() {
         let mut cfg = ProvisionedConfig::empty();
         cfg.upsert_channel(channel(0x11, false, b"first")).unwrap();
-        cfg.upsert_channel(channel(0x22, true, b"primary")).unwrap();
+        cfg.upsert_channel(channel(0x22, true, b"default")).unwrap();
         assert_eq!(
-            cfg.resolve_channel_secret(),
-            Some(([0x22u8; 32], 32)),
-            "the primary-flagged channel must win over insertion order"
+            cfg.default_channel().map(|ch| ch.secret[0]),
+            Some(0x22),
+            "the default-flagged channel must win over insertion order"
         );
     }
 
     #[test]
-    fn resolve_channel_secret_clamps_128_bit_key_len() {
+    fn default_channel_falls_back_to_the_first_entry_for_a_legacy_unflagged_list() {
+        // Simulate a legacy/corrupted blob already in memory: entries exist,
+        // no flag is set. `default_channel()` must still name a channel (the
+        // defensive `else first` arm) rather than reporting none.
         let mut cfg = ProvisionedConfig::empty();
-        let mut ch = channel(0x33, false, b"short-key");
-        ch.key_len = 16;
-        cfg.upsert_channel(ch).unwrap();
+        cfg.upsert_channel(channel(0x11, true, b"first")).unwrap();
+        cfg.upsert_channel(channel(0x22, false, b"second")).unwrap();
+        for ch in cfg.channels[..cfg.channel_count as usize].iter_mut() {
+            ch.primary = false;
+        }
+        assert!(cfg.primary_channel().is_none(), "raw flag read sees none");
         assert_eq!(
-            cfg.resolve_channel_secret(),
-            Some(([0x33u8; 32], 16)),
-            "a 128-bit channel must resolve key_len=16, not the full 32-byte buffer"
+            cfg.default_channel().map(|ch| ch.secret[0]),
+            Some(0x11),
+            "a list with no flag falls back to entry 0, never to None"
         );
+    }
+
+    // ── promotion on upsert (ADR-0019 §D3 layer 1) ──────────────────────────
+
+    #[test]
+    fn upsert_channel_promotes_entry_zero_when_the_list_had_no_default() {
+        let mut cfg = ProvisionedConfig::empty();
+        // `primary: false` on the FIRST entry: at-most-one is satisfied (zero)
+        // but at-least-one is not — upsert must repair it in place.
+        cfg.upsert_channel(channel(0x10, false, b"family")).unwrap();
+        assert_eq!(cfg.channel_count, 1);
+        assert!(
+            cfg.channels[0].primary,
+            "the sole channel must become the default — the invariant forbids \
+             a non-empty list with zero defaults"
+        );
+        assert_eq!(cfg.channels[0].secret[0], 0x10, "the promotion is in place");
+    }
+
+    #[test]
+    fn upsert_channel_non_default_leaves_the_existing_default_alone() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+        // Re-upsert the non-default one (a rename) — the default must not move.
+        cfg.upsert_channel(channel(0x20, false, b"scouts-renamed"))
+            .unwrap();
+        assert!(cfg.channels[0].primary, "entry 0 stays the default");
+        assert!(!cfg.channels[1].primary);
+        assert_eq!(cfg.default_channel().map(|ch| ch.secret[0]), Some(0x10));
+    }
+
+    #[test]
+    fn upsert_channel_with_primary_moves_the_default_to_the_target() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+        cfg.upsert_channel(channel(0x20, true, b"scouts")).unwrap();
+        assert!(!cfg.channels[0].primary, "the old default is demoted");
+        assert!(
+            cfg.channels[1].primary,
+            "the nominated channel is the default"
+        );
+        assert_eq!(
+            cfg.channels[..2].iter().filter(|c| c.primary).count(),
+            1,
+            "exactly one default"
+        );
+    }
+
+    #[test]
+    fn upsert_channel_demoting_the_only_channel_keeps_entry_zero_as_default() {
+        // §D3 spells this out: there is no "no default" operation. Upserting
+        // the current default with `primary=false` and nominating nothing moves
+        // the default to the first channel rather than clearing it.
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+        cfg.upsert_channel(channel(0x10, false, b"family")).unwrap();
+        assert_eq!(
+            cfg.channels[..2].iter().filter(|c| c.primary).count(),
+            1,
+            "one default must survive the demotion"
+        );
+        assert!(cfg.channels[0].primary, "it lands on entry 0");
+        assert!(!cfg.channels[1].primary);
+    }
+
+    // ── promotion on removal (ADR-0019 §D3 layer 2 / §D6) ───────────────────
+
+    #[test]
+    fn remove_channel_default_promotes_its_successor() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+        cfg.upsert_channel(channel(0x30, false, b"mesh")).unwrap();
+
+        let removed = cfg.remove_channel(&[0x10u8; 32]).unwrap();
+        assert_eq!(removed.secret[0], 0x10);
+        assert_eq!(cfg.channel_count, 2);
+        assert_eq!(cfg.channels[0].secret[0], 0x20, "successor shifted down");
+        assert_eq!(cfg.channels[1].secret[0], 0x30);
+        assert!(
+            cfg.channels[0].primary,
+            "the entry that took the vacated slot becomes the default"
+        );
+        assert_eq!(
+            cfg.channels[..2].iter().filter(|c| c.primary).count(),
+            1,
+            "exactly one default remains — never a dangling one"
+        );
+    }
+
+    #[test]
+    fn remove_channel_last_entry_promotes_its_predecessor() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, false, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, true, b"scouts")).unwrap();
+
+        cfg.remove_channel(&[0x20u8; 32]).unwrap();
+        assert_eq!(cfg.channel_count, 1);
+        assert!(
+            cfg.channels[0].primary,
+            "removing the last entry promotes its predecessor"
+        );
+        assert_eq!(cfg.default_channel().map(|ch| ch.secret[0]), Some(0x10));
+    }
+
+    #[test]
+    fn remove_channel_non_default_leaves_the_default_alone() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+        cfg.remove_channel(&[0x20u8; 32]).unwrap();
+        assert_eq!(cfg.channel_count, 1);
+        assert!(cfg.channels[0].primary, "entry 0 is still the default");
+        assert_eq!(cfg.default_channel().map(|ch| ch.secret[0]), Some(0x10));
+    }
+
+    #[test]
+    fn remove_channel_unknown_secret_is_an_error_and_preserves_the_list() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+
+        assert_eq!(
+            cfg.remove_channel(&[0xEEu8; 32]).unwrap_err(),
+            ChannelNotFound,
+            "an unknown secret is a no-op error, not a corrupted count"
+        );
+        assert_eq!(cfg.channel_count, 2, "count must not move on error");
+        assert!(cfg.channels[0].primary, "default untouched");
+        assert_eq!(cfg.channels[1].secret[0], 0x20, "entries untouched");
+    }
+
+    #[test]
+    fn remove_channel_last_channel_returns_to_the_zero_state() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.remove_channel(&[0x10u8; 32]).unwrap();
+        assert_eq!(cfg.channel_count, 0);
+        assert!(cfg.default_channel().is_none());
+        assert!(cfg.primary_channel().is_none());
+    }
+
+    // ── boot repair (ADR-0019 §D3 layer 3, called by load_provisioned_config) ─
+
+    #[test]
+    fn repair_default_channel_promotes_entry_zero_and_is_idempotent() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x10, true, b"family")).unwrap();
+        cfg.upsert_channel(channel(0x20, false, b"scouts")).unwrap();
+        // Simulate a legacy blob: no flag survived.
+        for ch in cfg.channels[..2].iter_mut() {
+            ch.primary = false;
+        }
+
+        assert!(
+            cfg.repair_default_channel(),
+            "a non-empty list with no default must be repaired"
+        );
+        assert!(cfg.channels[0].primary, "entry 0 becomes the default");
+        assert!(!cfg.channels[1].primary);
+        assert!(
+            !cfg.repair_default_channel(),
+            "a second call is a no-op — repair is idempotent"
+        );
+
+        // An already-healthy list is never touched, wherever its default is.
+        let mut healthy = ProvisionedConfig::empty();
+        healthy
+            .upsert_channel(channel(0x10, false, b"family"))
+            .unwrap();
+        healthy
+            .upsert_channel(channel(0x20, true, b"scouts"))
+            .unwrap();
+        assert!(!healthy.repair_default_channel());
+        assert!(healthy.channels[1].primary, "the existing choice is kept");
+    }
+
+    #[test]
+    fn repair_default_channel_is_a_no_op_on_an_empty_list() {
+        let mut cfg = ProvisionedConfig::empty();
+        assert!(!cfg.repair_default_channel());
+        assert_eq!(cfg.channel_count, 0);
     }
 
     /// DEFECT GUARD:

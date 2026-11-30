@@ -419,4 +419,6 @@ encoding names containing special characters).
 - The CRC algorithm is **not authenticated** — eavesdroppers on the USB bus can
   inject frames.  Accepted risk under the physical-possession security model.
 - The **primary-channel flag** is enforced to be unique: `ADD_CHANNEL` with
-  `primary=true` clears the flag on any existing primary channel.
+  `primary=true` clears the flag on any existing primary channel. The flag is
+  a **default**, not a gate: it names the channel compose opens on, and every
+  provisioned channel transmits and decrypts (ADR-0019 §D3).

@@ -276,7 +276,23 @@ impl MockDevice {
             FRAME_DEL_CHANNEL => match decode_del_channel(payload) {
                 Ok(d) => match self.channels.iter().position(|ch| ch.secret == d.secret) {
                     Some(idx) => {
+                        let removed_was_default = self.channels[idx].primary;
                         self.channels.remove(idx);
+                        // Mirror `config_store::remove_channel`'s promotion
+                        // rule (ADR-0019 §D3 layer 2 / §D6): the entry that
+                        // took the vacated slot becomes the default — the
+                        // successor, or the predecessor when the last entry
+                        // was removed. A non-empty list must never be left
+                        // with zero defaults.
+                        if removed_was_default && !self.channels.is_empty() {
+                            let promote_idx = idx.min(self.channels.len() - 1);
+                            self.channels[promote_idx].primary = true;
+                        }
+                        if !self.channels.iter().any(|c| c.primary) {
+                            if let Some(first) = self.channels.first_mut() {
+                                first.primary = true;
+                            }
+                        }
                         ok_frame()
                     }
                     None => error_frame(4, "channel not found"),
@@ -838,6 +854,53 @@ fn test_list_channels_multiple_matches_status() {
     );
     assert_eq!(
         &channels[1].name[..channels[1].name_len as usize],
+        b"scouts"
+    );
+}
+
+/// ADR-0019 §D3 layer 2 / §D6: deleting the default channel and reading the
+/// list back leaves **exactly one** `primary=true`, and it is the successor —
+/// the entry that took the removed default's vacated slot, not a dangling flag
+/// and not the last entry by accident. This is the end-to-end (wire-shape)
+/// companion to `firmware-core`'s `remove_channel` unit tests.
+#[test]
+fn test_del_channel_default_promotes_successor_on_readback() {
+    let mut session = make_session_v2([0x55_u8; 32]);
+
+    let default_secret = [0x6D_u8; 32]; // entry 0, the default
+    let successor_secret = [0xA5_u8; 32]; // entry 1
+    let last_secret = [0x33_u8; 32]; // entry 2
+    session
+        .add_channel(&default_secret, 32, /*primary=*/ true, b"family")
+        .expect("add default channel");
+    session
+        .add_channel(&successor_secret, 32, /*primary=*/ false, b"scouts")
+        .expect("add successor channel");
+    session
+        .add_channel(&last_secret, 32, /*primary=*/ false, b"mesh")
+        .expect("add last channel");
+
+    session
+        .del_channel(&default_secret)
+        .expect("delete the default channel");
+
+    let channels = session.list_channels().expect("list_channels");
+    assert_eq!(channels.len(), 2, "the removal compacted the list");
+
+    assert_eq!(
+        channels.iter().filter(|ch| ch.primary).count(),
+        1,
+        "exactly one channel must remain the default after deleting the default"
+    );
+    assert_eq!(
+        channels[0].channel_hash,
+        channel_hash_var(&successor_secret),
+        "the successor took the vacated slot"
+    );
+    assert!(channels[0].primary, "the successor is the promoted default");
+    assert!(!channels[1].primary, "the trailing entry is not promoted");
+    assert_eq!(
+        &channels[0].name[..channels[0].name_len as usize],
         b"scouts"
     );
 }

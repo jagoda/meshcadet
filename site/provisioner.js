@@ -923,7 +923,7 @@ async function handleDelContact(pubkey, removeButton) {
 function renderChannels(channels) {
   channelsTableBody.replaceChildren();
   if (channels.length === 0) {
-    setTableMessage(channelsTableBody, 5, "No channels configured.");
+    setTableMessage(channelsTableBody, 5, "No channels configured. The first channel added becomes the default.");
     return;
   }
   for (const ch of channels) {
@@ -1027,7 +1027,7 @@ async function handleAddChannel() {
     addChannelStatus.textContent = "Adding channel…";
     try {
       await session.addChannel(secretResult.bytes, secretResult.keyLen, addChannelPrimary.checked, addChannelName.value);
-      addChannelStatus.textContent = "Channel added.";
+      addChannelStatus.textContent = "Channel added. Reboot the device to put it on air.";
       addChannelForm.reset();
       resetChannelSecretUi();
       await refreshLists();

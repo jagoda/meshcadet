@@ -28,6 +28,7 @@
 
 use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
 pub use esp_idf_svc::sys::EspError;
+use protocol::channel_hash_var;
 
 pub use firmware_core::config_store::*;
 
@@ -100,7 +101,26 @@ pub fn load_provisioned_config(
     // recoverable state (the host can re-provision), unlike a boot loop from
     // a panic on an unvalidated length field.
     match deserialize_config_checked(bytes) {
-        Ok(cfg) => Ok(Some(cfg)),
+        Ok(mut cfg) => {
+            // ADR-0019 §D3 layer 3: repair-on-boot for a legacy/corrupted blob
+            // whose `primary` flag was already lost — a non-empty channel list
+            // with no default is normalised IN MEMORY to "entry 0 is the
+            // default", logged once at info. Deliberately NO NVS write here: a
+            // boot-time save would flash-wear on every boot and could race the
+            // admin thread's first write. The next admin edit persists the
+            // repaired flag (the save is total over the config, so the flag
+            // goes with it).
+            if cfg.repair_default_channel() {
+                let ch = &cfg.channels[0];
+                log::info!(
+                    "config_store: {} channel(s) with no default — repaired in memory: \
+                     entry 0 (0x{:02x}) is the default; the next save persists it",
+                    cfg.channel_count,
+                    channel_hash_var(&ch.secret[..ch.key_len_resolved()]),
+                );
+            }
+            Ok(Some(cfg))
+        }
         Err(reason) => {
             log::warn!(
                 "config_store: stored config REJECTED — {reason} ({} bytes) — \

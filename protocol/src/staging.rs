@@ -10,11 +10,16 @@
 //!    reaches `MAX_STAGING_CONTACTS`.
 //! 2. **DEL_CONTACT shift-down** — deleting a contact at index `i` left-shifts
 //!    `contacts[i+1..]` so the list remains dense.
-//! 3. **ADD_CHANNEL primary exclusivity** — when a new primary channel is added,
-//!    all existing channels have their `primary` flag cleared first.
+//! 3. **ADD_CHANNEL / UPSERT_CHANNEL default exclusivity** — when a channel
+//!    with `primary` is added, all existing channels have their `primary` flag
+//!    cleared first; if a non-empty list ends up with no `primary` at all, the
+//!    first entry is promoted (exactly one default whenever ≥1 channel).
 //! 4. **Channel list capacity** — `ADD_CHANNEL` is rejected when `channel_count`
 //!    reaches `MAX_STAGING_CHANNELS`.
-//! 5. **DEL_CHANNEL shift-down** — same shift-down as contacts.
+//! 5. **DEL_CHANNEL shift-down and promotion** — same shift-down as contacts,
+//!    plus deterministic promotion of the entry that took a removed default's
+//!    slot (successor, else predecessor) so a removal never leaves a dangling
+//!    default (ADR-0019 §D3 layer 2 / §D6).
 //!
 //! These functions are the **testable core** extracted from `process_frame`
 //! (which cannot be tested host-side because it takes an
@@ -122,7 +127,8 @@ pub enum StagingError {
 /// # Invariants
 /// - `contact_count <= MAX_STAGING_CONTACTS`
 /// - `channel_count <= MAX_STAGING_CHANNELS`
-/// - At most one channel has `primary == true` at any point.
+/// - Exactly one channel has `primary == true` whenever `channel_count > 0`,
+///   and none when it is 0 (ADR-0019 §D3's strengthened invariant).
 /// - After a delete at index `i`, entries `[i+1..]` are shifted left by one;
 ///   the list remains dense (no gaps).
 pub struct ProvisioningStaging {
@@ -204,9 +210,11 @@ impl ProvisioningStaging {
 
     /// Append a channel to the staging list.
     ///
-    /// **Primary-exclusivity invariant**: if `channel.primary` is `true`, all
+    /// **Default-exclusivity invariant**: if `channel.primary` is `true`, all
     /// existing channels in the list have their `primary` flag cleared before
-    /// the new channel is appended.  This guarantees at most one primary channel.
+    /// the new channel is appended, and a list that would otherwise be left
+    /// with no default promotes its first entry — exactly one default whenever
+    /// the list is non-empty (ADR-0019 §D3).
     ///
     /// Returns `Err(ChannelListFull)` if `channel_count == MAX_STAGING_CHANNELS`.
     pub fn add_channel(&mut self, channel: StagingChannel) -> Result<(), StagingError> {
@@ -222,6 +230,7 @@ impl ProvisioningStaging {
         }
         self.channels[self.channel_count] = channel;
         self.channel_count += 1;
+        self.repair_default_channel();
         Ok(())
     }
 
@@ -242,9 +251,12 @@ impl ProvisioningStaging {
     ///   new key would overflow [`MAX_STAGING_CHANNELS`] (an in-place update
     ///   never fails on capacity).
     ///
-    /// **Single-primary invariant.** When the inserted/updated channel has
-    /// `primary == true`, every other channel is demoted first, so at most one
-    /// channel is ever primary.
+    /// **Exactly-one-default invariant** (ADR-0019 §D3 layer 1). When the
+    /// inserted/updated channel has `primary == true`, every other channel is
+    /// demoted first; after placing the entry, a non-empty list with no default
+    /// promotes its first entry. So an upsert with `primary == false` on a
+    /// non-default channel leaves the existing default alone, while demoting
+    /// the current default moves it to entry 0 rather than clearing it.
     pub fn upsert_channel(
         &mut self,
         channel: StagingChannel,
@@ -266,33 +278,74 @@ impl ProvisioningStaging {
             }
         }
 
-        match existing {
+        let outcome = match existing {
             Some(idx) => {
                 self.channels[idx] = channel;
-                Ok(ChannelUpsert::Updated)
+                ChannelUpsert::Updated
             }
             None => {
                 self.channels[self.channel_count] = channel;
                 self.channel_count += 1;
-                Ok(ChannelUpsert::Added)
+                ChannelUpsert::Added
             }
-        }
+        };
+
+        // Enforce at-least-one-primary (repair, never a behaviour change for a
+        // list that already has a default — ADR-0019 §D3).
+        self.repair_default_channel();
+
+        Ok(outcome)
     }
 
     /// Remove the channel whose `secret` matches `secret`, shifting later
-    /// entries left so the list stays dense.
+    /// entries left so the list stays dense and promoting deterministically if
+    /// the removed entry was the default (ADR-0019 §D3 layer 2 / §D6).
     ///
-    /// Returns `Err(ChannelNotFound)` if no matching channel exists.
+    /// The entry that took the vacated slot — index `min(removed_idx,
+    /// new_count - 1)` in the compacted list — becomes the default: the removed
+    /// entry's successor, or its predecessor when the last entry was removed.
+    /// Removing a non-default channel leaves the existing default alone;
+    /// removing the last channel leaves the list empty with no default.
+    ///
+    /// Returns `Err(ChannelNotFound)` if no matching channel exists (the list
+    /// is untouched on that error).
     pub fn del_channel(&mut self, secret: &[u8; 32]) -> Result<(), StagingError> {
         let idx = self.channels[..self.channel_count]
             .iter()
             .position(|ch| &ch.secret == secret)
             .ok_or(StagingError::ChannelNotFound)?;
+        let removed_was_default = self.channels[idx].primary;
+
         for j in idx..self.channel_count - 1 {
             self.channels[j] = self.channels[j + 1];
         }
         self.channel_count -= 1;
+
+        if removed_was_default && self.channel_count > 0 {
+            self.channels[idx.min(self.channel_count - 1)].primary = true;
+        }
+
+        // Defensive: a legacy list with no default at all is repaired on any
+        // removal too, so no path can leave zero defaults on a non-empty list.
+        self.repair_default_channel();
+
         Ok(())
+    }
+
+    /// Repair the "exactly one default whenever ≥1 channel exists" invariant
+    /// in memory: if the list is non-empty and no entry carries `primary`,
+    /// entry 0 becomes the default. Idempotent, and a no-op for a healthy list.
+    /// Mirrors `firmware_core::config_store::ProvisionedConfig::repair_default_channel`.
+    fn repair_default_channel(&mut self) -> bool {
+        if self.channel_count == 0
+            || self.channels[..self.channel_count]
+                .iter()
+                .any(|c| c.primary)
+        {
+            return false;
+        }
+        self.channels[0].primary = true;
+        true
     }
 }
 
@@ -561,6 +614,92 @@ mod tests {
         assert_eq!(s.channels()[1].secret[0], 0x30);
     }
 
+    /// ADR-0019 §D3 layer 2 / §D6: removing the default promotes the entry
+    /// that took its vacated slot — never leaves the list with zero defaults.
+    #[test]
+    fn del_channel_default_promotes_the_entry_that_took_its_slot() {
+        let mut s = ProvisioningStaging::new();
+        s.add_channel(channel(0x10, true)).unwrap();
+        s.add_channel(channel(0x20, false)).unwrap();
+        s.add_channel(channel(0x30, false)).unwrap();
+
+        let mut sec_10 = [0u8; 32];
+        sec_10[0] = 0x10;
+        s.del_channel(&sec_10).unwrap();
+
+        assert_eq!(s.channel_count(), 2);
+        assert_eq!(s.channels()[0].secret[0], 0x20, "successor shifted down");
+        assert!(
+            s.channels()[0].primary,
+            "the successor of the removed default becomes the default"
+        );
+        assert_eq!(
+            s.channels().iter().filter(|c| c.primary).count(),
+            1,
+            "exactly one default remains — no dangling default"
+        );
+    }
+
+    /// Removing the LAST entry promotes its predecessor (there is no successor
+    /// to take the vacated slot).
+    #[test]
+    fn del_channel_last_entry_promotes_its_predecessor() {
+        let mut s = ProvisioningStaging::new();
+        s.add_channel(channel(0x10, false)).unwrap();
+        s.add_channel(channel(0x20, true)).unwrap();
+
+        let mut sec_20 = [0u8; 32];
+        sec_20[0] = 0x20;
+        s.del_channel(&sec_20).unwrap();
+
+        assert_eq!(s.channel_count(), 1);
+        assert!(
+            s.channels()[0].primary,
+            "the predecessor of the removed last default is promoted"
+        );
+        assert_eq!(s.channels()[0].secret[0], 0x10);
+    }
+
+    #[test]
+    fn del_channel_non_default_leaves_the_default_alone() {
+        let mut s = ProvisioningStaging::new();
+        s.add_channel(channel(0x10, true)).unwrap();
+        s.add_channel(channel(0x20, false)).unwrap();
+
+        let mut sec_20 = [0u8; 32];
+        sec_20[0] = 0x20;
+        s.del_channel(&sec_20).unwrap();
+
+        assert_eq!(s.channel_count(), 1);
+        assert!(s.channels()[0].primary, "the existing default is untouched");
+        assert_eq!(s.channels()[0].secret[0], 0x10);
+    }
+
+    #[test]
+    fn del_channel_unknown_secret_is_an_error_and_preserves_the_default() {
+        let mut s = ProvisioningStaging::new();
+        s.add_channel(channel(0x10, true)).unwrap();
+        s.add_channel(channel(0x20, false)).unwrap();
+
+        let mut unknown = [0u8; 32];
+        unknown[0] = 0xEE;
+        assert_eq!(s.del_channel(&unknown), Err(StagingError::ChannelNotFound));
+        assert_eq!(s.channel_count(), 2, "count must not move on error");
+        assert!(s.channels()[0].primary, "default untouched");
+        assert_eq!(s.channels()[1].secret[0], 0x20, "entries untouched");
+    }
+
+    #[test]
+    fn del_channel_last_channel_leaves_the_zero_state() {
+        let mut s = ProvisioningStaging::new();
+        s.add_channel(channel(0x10, true)).unwrap();
+        let mut sec_10 = [0u8; 32];
+        sec_10[0] = 0x10;
+        s.del_channel(&sec_10).unwrap();
+        assert_eq!(s.channel_count(), 0);
+        assert!(s.channels().is_empty());
+    }
+
     #[test]
     fn del_channel_not_found_returns_error() {
         let mut s = ProvisioningStaging::new();
@@ -731,6 +870,74 @@ mod tests {
         );
         assert_eq!(s.channel_count(), MAX_STAGING_CHANNELS);
         assert!(s.channels()[0].primary, "in-place update applied");
+    }
+
+    #[test]
+    fn upsert_channel_promotes_entry_zero_when_the_list_had_no_default() {
+        // §D3 layer 1: empty list + `primary=false` → entry 0 becomes default.
+        let mut s = ProvisioningStaging::new();
+        assert_eq!(
+            s.upsert_channel(named_channel(0x10, false, b'a')),
+            Ok(ChannelUpsert::Added)
+        );
+        assert_eq!(s.channel_count(), 1);
+        assert!(
+            s.channels()[0].primary,
+            "the sole channel must become the default"
+        );
+    }
+
+    #[test]
+    fn upsert_channel_non_default_leaves_the_existing_default_alone() {
+        let mut s = ProvisioningStaging::new();
+        s.upsert_channel(named_channel(0x10, true, b'a')).unwrap();
+        s.upsert_channel(named_channel(0x20, false, b'b')).unwrap();
+
+        // Rename the non-default entry — the default must not move.
+        s.upsert_channel(named_channel(0x20, false, b'c')).unwrap();
+
+        assert!(s.channels()[0].primary, "entry 0 stays the default");
+        assert!(!s.channels()[1].primary);
+        assert_eq!(s.channels()[1].name[0], b'c');
+    }
+
+    /// A genuinely new key WITH `primary=true` moves the default, and a new
+    /// non-primary key never disturbs an existing default even when it was the
+    /// first entry added.
+    #[test]
+    fn upsert_channel_with_primary_moves_the_default_to_the_target() {
+        let mut s = ProvisioningStaging::new();
+        s.upsert_channel(named_channel(0x10, true, b'a')).unwrap();
+        s.upsert_channel(named_channel(0x20, true, b'b')).unwrap();
+
+        assert!(!s.channels()[0].primary, "the old default is demoted");
+        assert!(
+            s.channels()[1].primary,
+            "the nominated channel is the default"
+        );
+        assert_eq!(
+            s.channels().iter().filter(|c| c.primary).count(),
+            1,
+            "exactly one default"
+        );
+    }
+
+    /// There is no "no default" operation: demoting the current default with
+    /// nothing nominated moves the default to entry 0 rather than clearing it.
+    #[test]
+    fn upsert_channel_demoting_the_default_moves_it_to_entry_zero() {
+        let mut s = ProvisioningStaging::new();
+        s.upsert_channel(named_channel(0x10, true, b'a')).unwrap();
+        s.upsert_channel(named_channel(0x20, false, b'b')).unwrap();
+        s.upsert_channel(named_channel(0x10, false, b'a')).unwrap();
+
+        assert_eq!(
+            s.channels().iter().filter(|c| c.primary).count(),
+            1,
+            "one default must survive the demotion"
+        );
+        assert!(s.channels()[0].primary, "it lands on entry 0");
+        assert!(!s.channels()[1].primary);
     }
 
     // ── Combined round-trip ───────────────────────────────────────────────────

@@ -272,7 +272,7 @@
           <p>Lists the device's in-progress (pre-commit) staging set. The channel hash shown is computed by the firmware, not this page.</p>
           <table class="data-table">
             <thead>
-              <tr><th>Idx</th><th>Hash</th><th>Bits</th><th>Primary</th><th>Name</th></tr>
+              <tr><th>Idx</th><th>Hash</th><th>Bits</th><th>Default</th><th>Name</th></tr>
             </thead>
             <tbody id="channels-table-body">
               <tr><td colspan="5" class="muted">No channels read yet.</td></tr>
@@ -312,7 +312,7 @@
             <input id="add-channel-name" class="text-input" type="text" placeholder="family" maxlength="64" />
             <label class="checkbox-label">
               <input id="add-channel-primary" type="checkbox" />
-              Set as the primary (default outgoing) channel
+              Set as the default channel (the channel compose opens on)
             </label>
             <div class="cta-row">
               <button id="add-channel-button" class="btn btn-primary" type="submit">Add channel</button>
