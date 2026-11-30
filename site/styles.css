@@ -1,9 +1,11 @@
 /* styles.css — MeshCadet landing page.
  *
- * Color tokens are lifted 1:1 from firmware/src/ui/theme.slint's `Theme`
- * global ("Mission Control" dark-space + cyan radio-signal palette) so the
- * web presence and the on-device UI read as the same product. If theme.slint
- * ever changes its palette, update the custom properties below to match.
+ * Color tokens used here are lifted from firmware/src/ui/theme.slint's
+ * `Theme` global ("Mission Control" dark-space + cyan radio-signal palette)
+ * so the web presence and the on-device UI read as the same product. If
+ * theme.slint ever changes its palette, update the custom properties below to
+ * match. (--text-muted is the one deliberate exception: the device's #606870
+ * fails WCAG AA on these surfaces — see the token's own note.)
  */
 
 :root {
@@ -15,8 +17,12 @@
   --brand-signal-bright: #33c4ff;
   --text-primary: #e8ecf0;
   --text-secondary: #a0a8b0;
-  --text-muted: #606870;
-  --nebula-violet: #7c5cff;
+  /* One deliberate departure from theme.slint's #606870: that value measured
+     3.34:1 on --bg-space and 2.57:1 on --surface-raised, failing WCAG AA for
+     the caveats .muted and the footer carry. #8b949e clears AA on every
+     surface it is used on (6.15 on --bg-space, 5.46 on --surface, 4.73 on
+     --surface-raised) and still reads de-emphasised. */
+  --text-muted: #8b949e;
   --star-gold: #ffd66b;
   --danger: #ff5c6a;
   --danger-bright: #ff7a85;
@@ -31,6 +37,20 @@
 
 html {
   scroll-behavior: smooth;
+}
+
+/* The topbar is sticky, so without this an in-page jump parks the target's
+   first line underneath it: 56px bar + 16px of air. The nav's two-row
+   breakpoint below raises it when the bar gets taller. */
+[id] {
+  scroll-margin-top: 72px;
+}
+
+/* Smooth anchor scrolling is decorative; respect users who ask for less. */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
 }
 
 body {
@@ -89,16 +109,33 @@ a {
 .topnav {
   display: flex;
   gap: 24px;
+  /* Guard against a wide font/locale pushing the row past the bar: the nav
+     shrinks (and scrolls only if it must) instead of widening the page. */
+  min-width: 0;
+  overflow-x: auto;
 }
 
 .topnav a {
   color: var(--text-secondary);
   text-decoration: none;
   font-size: 14px;
+  /* A link is one nav item: letting "Flash firmware" break across two lines
+     is what makes the fixed 56px bar look cramped on narrow viewports. */
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .topnav a:hover {
   color: var(--brand-signal-bright);
+}
+
+/* The nav doubles as a horizontal scroll container on phones, whose overflow
+   clips an outset UA focus ring; draw a keyboard focus ring inside the link
+   so it stays fully visible. */
+.topnav a:focus-visible {
+  outline: 2px solid var(--brand-signal-bright);
+  outline-offset: -2px;
+  border-radius: 2px;
 }
 
 /* Marks the nav item for the page you're already on — same item set/order
@@ -290,8 +327,16 @@ a {
   margin: 0 0 32px;
 }
 
+/* Colour only: callouts that need a different size (.note-box, and
+   .path-option-body .muted, both 13px) set it themselves, so they no longer
+   have to fight this rule with !important. */
 .muted {
   color: var(--text-muted);
+}
+
+/* Muted prose is 14px; spans, table cells and other elements take their size
+   from context instead of from the colour utility. */
+p.muted {
   font-size: 14px;
 }
 
@@ -308,9 +353,14 @@ a {
   padding: 24px;
 }
 
+/* The motif art has mixed intrinsic sizes (rocket 20x24, comet 28x14,
+   planet 40x40); capping both dimensions keeps each icon's aspect ratio
+   instead of stretching it into a 32x32 square. */
 .card img {
-  width: 32px;
-  height: 32px;
+  max-width: 32px;
+  max-height: 32px;
+  width: auto;
+  height: auto;
   image-rendering: pixelated;
   margin-bottom: 12px;
 }
@@ -405,15 +455,38 @@ a {
 }
 
 .browser-note {
-  margin-top: 4px !important;
+  /* The .steps list above already supplies the 24px gap; this tightens the
+     note against it, with no competing margin rule to out-rank. */
+  margin-top: 4px;
 }
 
 /* ── Screenshots gallery ────────────────────────────────────────────── */
 
+/* Five 320x240 frames. Three 320px frames plus two 28px gaps fit the 1052px
+   wrap exactly (3+2), while a fourth column would shrink them to ~242px and
+   leave the fifth alone on its own row (4+1). The 244px minimum is therefore
+   just over a quarter of that wrap: three tracks fit, four cannot. */
 .screenshot-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(244px, 100%), 1fr));
   gap: 28px;
+}
+
+/* Under 837px three 244px tracks no longer fit; relax the minimum so the row
+   keeps three frames (they shrink) instead of dropping to two, which would
+   leave a 2+2+1 orphan. */
+@media (max-width: 836px) {
+  .screenshot-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  }
+}
+
+/* Under 675px even three 190px tracks are gone; go straight to one column
+   rather than two, which would orphan the fifth frame again. */
+@media (max-width: 674px) {
+  .screenshot-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .screenshot-card {
@@ -468,18 +541,26 @@ a {
   margin: 0 0 24px;
 }
 
-/* Heltec gallery: the frames are portrait 240x320, so the columns are
-   narrower than the landscape grid's. Each image is capped at its native
-   width (no upscaling past 240px) but still shrinks to fit its grid track on
-   narrow screens — `min(native, 100%)`, not a bare `native` px value, which
-   would replace the `max-width: 100%` above (these selectors are more
-   specific) and overflow the track. The one landscape Compose frame keeps
-   its 320px ceiling, also clamped to the track. */
+/* Heltec gallery: seven portrait 240x320 frames plus one 320x240 landscape
+   frame. Tracks stay 310-320px wide so the landscape frame always has room
+   for its native 320px width, while the portrait frames keep their 240px cap
+   and centre inside the wider track. (A 240px track grid would pack four
+   portrait columns into the 1052px wrap, but it would squeeze the landscape
+   frame to 240px; giving that one card a two-column span instead leaves
+   holes in the four-column rows.) At 1052px this yields 3+3+2; at 768px two
+   columns give four even rows; on phones it is a single column. */
 .screenshot-grid-portrait {
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 320px));
+  justify-content: center;
   align-items: start;
 }
 
+/* Each image is capped at its native width (no upscaling past 240px) but
+   still shrinks to fit its grid track on narrow screens —
+   `min(native, 100%)`, not a bare `native` px value, which would replace the
+   `max-width: 100%` above (these selectors are more specific) and overflow
+   the track. The one landscape Compose frame keeps its 320px ceiling, also
+   clamped to the track. */
 .screenshot-grid-portrait .screenshot-card img {
   max-width: min(240px, 100%);
 }
@@ -522,7 +603,11 @@ a {
   color: var(--text-primary);
 }
 
-.flash-panel p {
+/* Panel paragraph defaults. :where() keeps this at single-class specificity
+   so the utility classes defined later (.note-box, .version-status,
+   .footnote, .form-status) can override colour, size and margins in normal
+   cascade order — no !important needed. */
+.flash-panel :where(p) {
   color: var(--text-secondary);
   font-size: 14px;
   margin: 0 0 8px;
@@ -570,11 +655,11 @@ a {
 }
 
 .version-status {
-  margin-top: 8px !important;
+  margin-top: 8px;
 }
 
 .footnote {
-  margin-top: 24px !important;
+  margin-top: 24px;
   padding-top: 16px;
   border-top: 1px solid var(--surface-alt);
 }
@@ -639,8 +724,8 @@ a {
   border-left: 3px solid var(--brand-signal);
   border-radius: 6px;
   background: var(--surface-raised);
-  font-size: 13px !important;
-  color: var(--text-secondary) !important;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 /* ── Shared flash status bar + expandable console (ADR-0011) ──────────── */
@@ -802,7 +887,7 @@ a {
 }
 
 .form-status {
-  margin-top: 8px !important;
+  margin-top: 8px;
   min-height: 1.4em;
 }
 
@@ -829,7 +914,9 @@ a {
 }
 
 .data-table td {
-  color: var(--text-primary);
+  /* No colour here: cells inherit --text-primary from the body, and leaving
+     it unset lets an empty-state cell's .muted class take effect instead of
+     losing to this more specific selector. */
   word-break: break-word;
 }
 
@@ -857,8 +944,11 @@ a {
   margin: 0 0 12px;
 }
 
+/* The three legal links fit one line at phone widths, but not at 320px; wrap
+   onto a second row rather than overflowing the footer. */
 .footer-links {
   display: flex;
+  flex-wrap: wrap;
   gap: 20px;
 }
 
@@ -873,6 +963,30 @@ a {
 
 /* ── Responsive ─────────────────────────────────────────────────────── */
 
+/* Below this width the wordmark and the seven links no longer share a line
+   (they need roughly 775px together). Give the nav its own row and let the
+   bar's height grow instead of squeezing link labels into two lines inside
+   the fixed 56px strip. */
+@media (max-width: 900px) {
+  .topbar-inner {
+    height: auto;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding-block: 8px;
+  }
+
+  .topnav {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+  }
+
+  /* The bar is up to two rows tall here, so anchors need more clearance. */
+  [id] {
+    scroll-margin-top: 100px;
+  }
+}
+
 @media (max-width: 640px) {
   .hero h1 {
     font-size: 32px;
@@ -884,6 +998,39 @@ a {
   }
 
   .topnav {
+    /* Even on its own row the seven links are wider than a phone. Scroll the
+       row horizontally and hide the scrollbar to keep the bar chrome clean;
+       keyboard focus still scrolls each link into view. */
     gap: 14px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .topnav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .flash-panel {
+    /* 32px a side leaves only ~263px of content at 375px; drop to the 16px
+       step so forms and tables get the room back. */
+    padding: 20px 16px;
+  }
+}
+
+/* The five- and six-column tables have a min-content width of roughly
+   330-420px (font dependent). Below ~500px viewports there is no wrapper
+   element to scroll (markup is out of scope), so the table itself becomes
+   the scroll container: a block-level table scrolls, while its anonymous
+   inner table keeps the grid layout. Chrome and Firefox still expose that as
+   a table; Safari does not, which is why the display switch only happens at
+   widths where the alternative is a table overflowing the page. A wrapper
+   <div> would be the fully correct fix (semantics and full-width stretch
+   preserved); this is the CSS-only fallback. */
+@media (max-width: 500px) {
+  .data-table {
+    display: block;
+    overflow-x: auto;
   }
 }
