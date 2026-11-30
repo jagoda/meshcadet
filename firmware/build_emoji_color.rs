@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Build-time color-emoji raster asset generator for the emoji picker's
-//! grid cells (`ui/screens/compose.rs`'s `EmojiPickerGrid`) — see
-//! `meshcadet-emoji-picker-color-cells` mission.
+//! grid cells (the shared `ui/emoji_picker.slint` `EmojiPickerGrid`, mounted
+//! by both compose screens) — see `meshcadet-emoji-picker-color-cells`
+//! mission.
 //!
 //! # Why the picker specifically, and why not `gen_emoji_font.c`
 //!
