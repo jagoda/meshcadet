@@ -163,6 +163,36 @@ jobs:
         # file's own header.
         run: node --test site/provisioner/session.link-health.test.mjs
 
+      - name: ready-marker.js mirrors firmware-core's exact HOST_RX_ARMED_MARKER and bounded fallback
+        # The marker is a firmware-defined, client-facing contract: the page
+        # must wait for the literal `serial: host RX armed` substring before
+        # its first frame, with a <=4 s fallback for older firmware that still
+        # sends. The test also reads firmware-core/src/serial_rx.rs so client
+        # and firmware cannot drift. See the test file's own header.
+        run: node --test site/provisioner/ready-marker.test.mjs
+
+      - name: command-pacing.js selects per-command budgets, mutating backoff and streaming liveness
+        # Read-only queries keep the fast 500 ms/10 s budget; flash-bound
+        # commands get the longer attempt/total pair and a 500 ms -> 4 s capped
+        # retry backoff; EXPORT_HISTORY is single-shot with a reaction window
+        # and total deadline, never a retry. See the test file's own header.
+        run: node --test site/provisioner/command-pacing.test.mjs
+
+      - name: stray-frame.js classifies expected, stray and unrecognized replies
+        # The bounded stray-discard rule shared by the between-command frame
+        # hygiene drain and in-wait tolerance: recognized-but-unexpected is a
+        # stale reply to discard (up to MAX_STRAY_FRAMES), an unrecognized type
+        # is protocol corruption and fails. See the test file's own header.
+        run: node --test site/provisioner/stray-frame.test.mjs
+
+      - name: session.js busy-device behaviour (readiness wait, flash budgets, one-shot export, frame hygiene)
+        # Fake-port coverage for the reliability fixes against a busy device:
+        # marker wait + fallback, no duplicate flash-bound send inside the
+        # longer attempt, 500 ms mutating backoff, export sent exactly once and
+        # never restarted, and a pre-buffered stray reply discarded before the
+        # next command. See the test file's own header.
+        run: node --test site/provisioner/session.busy-device.test.mjs
+
       - name: contact-uri.js matches host/src/main.rs's url_encode + URI construction
         # Checked against the SAME fixtures as host/src/main.rs's own
         # #[cfg(test)] module — see the test file's own header.
