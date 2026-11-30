@@ -270,8 +270,10 @@ done
 # ESP-IDF tools install under firmware/.embuild for this project (same dir
 # ci.yml caches as `firmware/.embuild`); fall back to the global `~/.espressif`
 # location (embuild's other, non-project-scoped cache dir, also cached by
-# ci.yml) if the project-local one isn't where the venv landed.
-IDF_PYTHON="$(find .embuild "$HOME/.espressif" -maxdepth 4 -type d -name 'idf*_env' -print -quit 2>/dev/null)/bin/python"
+# ci.yml) if the project-local one isn't where the venv landed. `find -L`:
+# `.embuild` can be a symlink (worktree isolation, shared cache, container
+# mount) and find's default -P never descends into one.
+IDF_PYTHON="$(find -L .embuild "$HOME/.espressif" -maxdepth 4 -type d -name 'idf*_env' -print -quit 2>/dev/null)/bin/python"
 if [[ ! -x "$IDF_PYTHON" ]]; then
   echo "build.sh: could not locate the ESP-IDF python env (esptool) under firmware/.embuild or ~/.espressif" >&2
   echo "  — did the cargo build above actually invoke esp-idf-sys's ESP-IDF bootstrap?" >&2

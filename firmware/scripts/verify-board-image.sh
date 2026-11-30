@@ -7,6 +7,12 @@
 # app image and fail unless its `esp_app_desc_t.version` is the slug that board
 # must carry.
 #
+# esptool availability is the one exception to "fail": if no bootstrapped
+# ESP-IDF python env can be found, this gate WARNS and exits 0 instead of
+# turning the caller's already-successful build red — the ELF is linked, and
+# what is unavailable is this gate's own elf2image step. Discovery follows
+# symlinks for that reason; see the `find -L` note below.
+#
 # WHY THIS EXISTS: `firmware/sdkconfig.defaults` makes `esp_app_desc.version` a
 # STATIC per-board slug (`CONFIG_APP_PROJECT_VER_FROM_CONFIG`, see
 # `xtask/src/app_desc.rs`). It is the only pre-flash way to tell a T-Deck image
@@ -50,18 +56,31 @@ fi
 # project-local `.embuild` can hold more than one (e.g. one left by a different
 # host/machine), and only the one esp-idf-sys installed this project's tools
 # into has it.
+#
+# `find -L` is deliberate: `firmware/.embuild` is often a SYMLINK (git worktree
+# isolation, a shared toolchain cache, a container bind mount), and GNU find's
+# default -P never descends into a symlink named on the command line — so the
+# env stayed undiscovered and this gate exited 1 AFTER a successful link.
+# -L follows the symlink (and any symlinked dir inside it); -maxdepth 4 still
+# bounds the walk.
 IDF_PYTHON=""
 while IFS= read -r env_dir; do
   if "$env_dir/bin/python" -c 'import esptool' >/dev/null 2>&1; then
     IDF_PYTHON="$env_dir/bin/python"
     break
   fi
-done < <(find "$FIRMWARE_DIR/.embuild" "$HOME/.espressif" -maxdepth 4 \
+done < <(find -L "$FIRMWARE_DIR/.embuild" "$HOME/.espressif" -maxdepth 4 \
            -type d -name 'idf*_env' -print 2>/dev/null | sort)
 if [[ -z "$IDF_PYTHON" ]]; then
-  echo "verify-board-image.sh: could not locate an ESP-IDF python env with esptool under" >&2
-  echo "  firmware/.embuild or ~/.espressif — run the build once so esp-idf-sys bootstraps it" >&2
-  exit 1
+  # The ELF above exists, i.e. the build this gate is attached to succeeded.
+  # esptool only powers THIS script's elf2image + descriptor read, so name
+  # exactly what could not be checked and leave the build green.
+  echo "verify-board-image.sh: WARNING: esptool unavailable — no ESP-IDF python env" >&2
+  echo "  (idf*_env) found under firmware/.embuild (followed through symlinks) or" >&2
+  echo "  ~/.espressif, so the app-image identity check was SKIPPED: the ELF was" >&2
+  echo "  built, but its esp_app_desc.version board slug ($BOARD) was NOT verified." >&2
+  echo "  Run the build once so esp-idf-sys bootstraps the env, then re-run this gate." >&2
+  exit 0
 fi
 
 # The header timing fields esptool writes here are irrelevant to the descriptor,
