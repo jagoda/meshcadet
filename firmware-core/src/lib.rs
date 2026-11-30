@@ -31,6 +31,7 @@
 //! | This crate       | Firmware hardware/Slint half (stays in `firmware/src/`)        |
 //! |-------------------|----------------------------------------------------------------|
 //! | [`advert`]        | `admin_server.rs`'s `FRAME_QUERY_ADVERT` handler (NVS read/write of the last-issued timestamp, the serial write); `advert_ts_store.rs` (the NVS store itself) |
+//! | [`admin_set`]     | `admin_server.rs`'s persisting `SET_*` arms (the `EspNvs` writes themselves) |
 //! | [`config_store`]  | `config_store::{is_provisioned, load_provisioned_config, save_provisioned_config, clear_provisioned_flag}` (`EspNvs` read/write) |
 //! | [`device_info`]   | `provisioning_server.rs`'s and `admin_server.rs`'s `FRAME_QUERY_DEVICE_INFO` arms (the serial write) |
 //! | [`dispatcher`]    | *(none — this module is already 100% pure)*                    |
@@ -40,6 +41,7 @@
 //! | [`room_session`]  | `firmware/src/main.rs`'s room-contact RX/TX dispatch + a small dedicated NVS store for learned session state (radio TX enqueue, RX routing, flash I/O) |
 //! | [`rx_frame`]      | `firmware/src/main.rs::on_receive`'s call site (radio RX buffer ownership, payload dispatch to the per-type handlers) |
 //! | [`room_admin`]    | `admin_server.rs`'s `FRAME_ADD_ROOM`/`FRAME_DEL_ROOM`/`FRAME_QUERY_ROOMS` arms and `provisioning_server.rs`'s equivalent staging arms (NVS persist, the serial write) |
+//! | [`history_admin`] | `admin_server.rs`'s `FRAME_EXPORT_HISTORY` arm (the streamed `RSP_HISTORY_ENTRY`/`DONE`/`RSP_ERROR` serial writes, the flash store behind them) |
 //! | [`prov_diag`]     | `provisioning_server.rs`'s `run()` raw-RX hex-dump diagnostic (the USB-serial read loop itself), and `admin_server.rs`'s rate-limited undecodable-RX warning (`serial_rx` consumes the same redaction policy) |
 //! | [`serial_rx`]     | `firmware/src/main.rs`'s step-1.5 USB-Serial-JTAG pre-driver RX drain + readiness marker, and `admin_server.rs`'s undecodable-RX rate-limit window (the VFS/driver reads and `log::*` calls themselves) |
 //! | [`region_scope`]  | `firmware/src/main.rs`'s boot-time scope derivation + every outbound flood frame builder (radio TX enqueue); `firmware/src/region_store.rs` (the NVS store itself) |
@@ -78,6 +80,7 @@
 //! moving more of `firmware`'s pure logic out from behind the detached
 //! workspace boundary.
 
+pub mod admin_set;
 pub mod advert;
 pub mod battery;
 pub mod battery_heltec;
@@ -94,6 +97,7 @@ pub mod gps;
 /// `heltec-probe` hardware-identify build: output formatting + verdicts.
 #[cfg(feature = "heltec-probe")]
 pub mod heltec_probe;
+pub mod history_admin;
 pub mod inbound_dm;
 pub mod inbound_replay;
 /// Board interrupt-budget ledger (boot-order `esp_intr_alloc` inventory +
