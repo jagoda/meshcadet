@@ -49,6 +49,7 @@ import {
   decodeRspChannel,
   decodeRspRoom,
   decodeRspRegion,
+  decodeRspDeviceInfo,
   decodeRspHistoryEntry,
   decodeRspAdvert,
   encodeAddContact,
@@ -71,6 +72,7 @@ import {
   FRAME_QUERY_ADVERT,
   FRAME_QUERY_ROOMS,
   FRAME_QUERY_REGION,
+  FRAME_QUERY_DEVICE_INFO,
   FRAME_ADD_CONTACT,
   FRAME_DEL_CONTACT,
   FRAME_ADD_CHANNEL,
@@ -101,6 +103,7 @@ import {
   FRAME_RSP_ADVERT,
   FRAME_RSP_LOCK,
   FRAME_RSP_REGION,
+  FRAME_RSP_DEVICE_INFO,
   MAX_RSP_HISTORY_ENTRY_PAYLOAD,
   MAX_ADVERT_CARD_LEN,
 } from "./codec.js";
@@ -113,6 +116,15 @@ const BAUD_RATE = 115200;
 const RETRY_ATTEMPT_MS = 500;
 const RETRY_TOTAL_MS = 10_000;
 const FRAME_TIMEOUT_MS = 5_000;
+
+// `queryDeviceInfo()`'s own budget, deliberately far below the session's
+// `RETRY_TOTAL_MS`: firmware that predates `FRAME_QUERY_DEVICE_INFO` answers
+// SILENCE once provisioned (`admin_server`'s unknown-frame arm emits no reply),
+// so waiting the full 10 s to learn "no answer" would make every
+// `queryAndRender()` against an older device look hung. Mirrors
+// `DEVICE_INFO_ATTEMPT_MS`/`DEVICE_INFO_TOTAL_MS` (`host/src/session.rs`).
+export const DEVICE_INFO_ATTEMPT_MS = 400;
+export const DEVICE_INFO_TOTAL_MS = 1_500;
 
 /**
  * Upper bound on any legitimate provisioning frame payload — used only by
@@ -161,6 +173,11 @@ const ALL_RSP_FRAME_TYPES = new Set([
   FRAME_RSP_ADVERT,
   FRAME_RSP_LOCK,
   FRAME_RSP_REGION,
+  // The optional device-info reply is bounded by a SHORT probe budget
+  // (`queryDeviceInfo`), so a device slow enough to miss that budget can
+  // still answer just after it — that late reply must be tolerated as a
+  // stray rather than hard-failing the next command.
+  FRAME_RSP_DEVICE_INFO,
 ]);
 
 /**
@@ -923,6 +940,42 @@ export class ProvisionerSession {
   }
 
   /**
+   * Query the device's compile-time board identity: the same static slug the
+   * image carries in `esp_app_desc.version` (so `heltec-v4` vs `tdeck-plus`
+   * can be reported accurately by the provisioner), a device-info protocol
+   * version, and capability flags. Sends `FRAME_QUERY_DEVICE_INFO` (empty
+   * payload) and expects a single `FRAME_RSP_DEVICE_INFO`. Mirrors
+   * `Session::query_device_info` (`host/src/session.rs`).
+   *
+   * OPTIONAL FRAME, SHORT BUDGET: firmware that predates it answers silence on
+   * a provisioned device (and `RSP_ERROR` on the unprovisioned server), so
+   * this call is bounded by `DEVICE_INFO_ATTEMPT_MS`/`DEVICE_INFO_TOTAL_MS` —
+   * never the session's full `RETRY_TOTAL_MS`. Callers treat a rejection as
+   * "board unknown (firmware predates device-info)", not as a failed status
+   * read — see `provisioner.js`'s `renderBoard`.
+   */
+  async queryDeviceInfo() {
+    return this.#exclusive(async () => {
+      const { frameType, payload } = await this.#sendRecvWithRetry(
+        FRAME_QUERY_DEVICE_INFO,
+        new Uint8Array(0),
+        (ft) => ft === FRAME_RSP_DEVICE_INFO,
+        "QUERY_DEVICE_INFO's RSP_DEVICE_INFO",
+        { attemptMs: DEVICE_INFO_ATTEMPT_MS, totalMs: DEVICE_INFO_TOTAL_MS }
+      );
+      if (frameType === FRAME_RSP_DEVICE_INFO) {
+        return decodeRspDeviceInfo(payload);
+      }
+      if (frameType === FRAME_RSP_ERROR) {
+        throw deviceErrorFrom(payload);
+      }
+      throw new Error(
+        `unexpected response 0x${hex2(frameType)} to QUERY_DEVICE_INFO (expected RSP_DEVICE_INFO 0x${hex2(FRAME_RSP_DEVICE_INFO)})`
+      );
+    });
+  }
+
+  /**
    * Set the device's MeshCore region name. `name` is validated by
    * `encodeSetRegion` (31-byte ceiling, upstream character rules, no `$`
    * private regions) — validate it upstream with `validateRegionName` to
@@ -1326,21 +1379,25 @@ export class ProvisionerSession {
    * stalled" with no context on a device that had already been observed
    * resetting mid-command.
    */
-  async #sendRecvWithRetry(frameType, payload, isExpected = () => true, label = "response") {
+  async #sendRecvWithRetry(frameType, payload, isExpected = () => true, label = "response", budget = null) {
     this.#accBuf = new Uint8Array(0);
     this.#cumulativeBytesThisCommand = 0;
     this.#bytesArrivedThisAttempt = 0;
     this.#discardPreview = new Uint8Array(0);
     this.#rebootCount = 0;
     this.#rebootScanCarry = "";
-    const overallDeadline = Date.now() + this.#retryTotalMs;
+    // Per-call overrides for the OPTIONAL device-info probe; every other
+    // command uses this session's own instance budget (see the constructor).
+    const attemptMs = budget?.attemptMs ?? this.#retryAttemptMs;
+    const totalMs = budget?.totalMs ?? this.#retryTotalMs;
+    const overallDeadline = Date.now() + totalMs;
     while (true) {
       if (this.#fatalError) {
         throw this.#fatalError;
       }
       try {
         await this.#sendFrame(frameType, payload);
-        return await this.#recvUntilExpected(this.#retryAttemptMs, isExpected, label);
+        return await this.#recvUntilExpected(attemptMs, isExpected, label);
       } catch (err) {
         if (this.#fatalError || Date.now() >= overallDeadline) {
           throw this.#withRebootContext(err);

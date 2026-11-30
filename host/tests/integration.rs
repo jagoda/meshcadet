@@ -16,6 +16,7 @@
 //! - Full provisioning session end-to-end  ✓ `test_full_provisioning_session`
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use protocol::channel_hash_var;
 use protocol::history::{
@@ -26,21 +27,24 @@ use protocol::provisioning::{
     decode_add_channel, decode_add_contact, decode_add_room, decode_del_channel,
     decode_del_contact, decode_del_room, decode_frame, decode_set_device_name,
     decode_set_lock_config, decode_set_lock_pin, decode_set_notif_defaults, decode_set_pin,
-    encode_frame, encode_rsp_channel, encode_rsp_contact, encode_rsp_error, encode_rsp_identity,
-    encode_rsp_lock, encode_rsp_region, encode_rsp_room, encode_rsp_status, RspLockPayload,
-    RspStatusPayload, FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
-    FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM,
-    FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS, FRAME_QUERY_CONTACTS,
-    FRAME_QUERY_LOCK, FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS, FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL,
-    FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE, FRAME_RSP_ERROR,
+    encode_frame, encode_rsp_channel, encode_rsp_contact, encode_rsp_device_info, encode_rsp_error,
+    encode_rsp_identity, encode_rsp_lock, encode_rsp_region, encode_rsp_room, encode_rsp_status,
+    RspDeviceInfoPayload, RspLockPayload, RspStatusPayload, DEVICE_INFO_FLAG_HAS_DISPLAY,
+    DEVICE_INFO_PROTOCOL_VERSION, FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM,
+    FRAME_CLEAR_HISTORY, FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT,
+    FRAME_DEL_ROOM, FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS,
+    FRAME_QUERY_CONTACTS, FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_ROOMS,
+    FRAME_QUERY_STATUS, FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE,
+    FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE, FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR,
     FRAME_RSP_HISTORY_DONE, FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK,
     FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_ROOM, FRAME_RSP_ROOMS_DONE, FRAME_RSP_STATUS,
     FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS,
-    FRAME_SET_PIN,
+    FRAME_SET_PIN, RSP_DEVICE_INFO_PAYLOAD_LEN,
 };
 
 // Pull in the host crate's public types.
 use host::session::{Session, MAX_STRAY_REPLY_FRAMES};
+use host::status_format::format_board;
 use host::transport::Transport;
 
 // ── MockDevice ────────────────────────────────────────────────────────────────
@@ -123,6 +127,11 @@ struct MockDevice {
     /// The lock PIN currently stored, if any — distinct from `last_pin`
     /// (the admin PIN). `None` mirrors `RspLockPayload::pin_set == false`.
     lock_pin: Option<[u8; protocol::provisioning::LOCK_PIN_LEN]>,
+    /// The board slug this mock reports in `FRAME_QUERY_DEVICE_INFO`, or
+    /// `None` to answer with SILENCE — the exact behaviour of firmware that
+    /// predates the frame once provisioned (`admin_server`'s unknown-frame
+    /// arm emits no reply at all).
+    board: Option<&'static str>,
 }
 
 impl MockDevice {
@@ -144,6 +153,7 @@ impl MockDevice {
             lock_flags: 0,
             lock_timeout_s: protocol::provisioning::LOCK_TIMEOUT_DEFAULT_S,
             lock_pin: None,
+            board: Some("tdeck-plus"),
         }
     }
 
@@ -408,6 +418,27 @@ impl MockDevice {
                 fbuf[..n].to_vec()
             }
 
+            // Device-info: answer with this build's board slug, or — for a
+            // `board: None` mock — stay silent exactly like firmware from
+            // before this frame existed.
+            FRAME_QUERY_DEVICE_INFO => match self.board {
+                Some(board) => {
+                    let info = RspDeviceInfoPayload::new(
+                        board.as_bytes(),
+                        DEVICE_INFO_PROTOCOL_VERSION,
+                        DEVICE_INFO_FLAG_HAS_DISPLAY,
+                    )
+                    .expect("mock board slug must fit the fixed-width field");
+                    let mut pbuf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+                    let plen = encode_rsp_device_info(&info, &mut pbuf)
+                        .expect("mock device-info payload must encode");
+                    let mut fbuf = [0u8; 32];
+                    let n = encode_frame(FRAME_RSP_DEVICE_INFO, &pbuf[..plen], &mut fbuf);
+                    fbuf[..n].to_vec()
+                }
+                None => Vec::new(),
+            },
+
             FRAME_SET_DEVICE_NAME => match decode_set_device_name(payload) {
                 Ok(n) => {
                     self.device_name = n.name[..n.name_len as usize].to_vec();
@@ -527,6 +558,16 @@ impl Transport for MockTransport {
 }
 
 // ── Helper ────────────────────────────────────────────────────────────────────
+
+/// Create a `Session` backed by a `MockDevice` that does NOT answer
+/// `FRAME_QUERY_DEVICE_INFO` — i.e. firmware predating the frame. Everything
+/// else (including the `QUERY_STATUS` pair) answers normally.
+fn make_session_silent_device_info(pubkey: [u8; 32]) -> Session<MockTransport> {
+    let mut device = MockDevice::new(pubkey);
+    device.board = None;
+    let transport = MockTransport::new(device);
+    Session::with_timeout(transport, 1)
+}
 
 /// Create a `Session` backed by a `MockDevice` with the given public key.
 /// The session timeout is 1 second (immediate in tests since the mock is synchronous).
@@ -2896,6 +2937,90 @@ fn test_cli_pin_help_documents_pin_sources() {
             "{subcmd} --help must warn that --pin is recorded in shell history:\n{stdout}"
         );
     }
+}
+
+// ── Device-info (board slug) ──────────────────────────────────────────────────
+
+/// The optional device-info query returns the board slug the image carries in
+/// `esp_app_desc.version`, its protocol version and the capability flags.
+#[test]
+fn test_device_info_reports_the_board_slug() {
+    let mut device = MockDevice::new([0xBB; 32]);
+    device.board = Some("heltec-v4");
+    let transport = MockTransport::new(device);
+    let mut session = Session::with_timeout(transport, 1);
+
+    let info = session
+        .query_device_info()
+        .expect("a device that answers device-info must decode");
+    assert_eq!(info.board_slug(), "heltec-v4");
+    // The exact line `meshcadet status` prints for this device.
+    assert_eq!(format_board(&Ok(info)), "heltec-v4");
+    assert_eq!(info.board_len as usize, "heltec-v4".len());
+    assert_eq!(info.protocol_version, DEVICE_INFO_PROTOCOL_VERSION);
+    assert_eq!(info.flags, DEVICE_INFO_FLAG_HAS_DISPLAY);
+    // Fixed-width payload, zero-padded past the slug.
+    assert!(
+        info.board[info.board_len as usize..]
+            .iter()
+            .all(|&b| b == 0),
+        "the board field must be zero-padded, got {:?}",
+        info.board
+    );
+}
+
+/// A provisioned device whose firmware predates the device-info frame answers
+/// SILENCE (`admin_server`'s unknown-frame arm). The probe must give up on its
+/// own short budget — well under the session's 10 s retry deadline — and the
+/// ordinary status handshake must keep working around it.
+#[test]
+fn test_device_info_silence_bounded_far_below_the_retry_budget() {
+    use host::session::{DEVICE_INFO_ATTEMPT_MS, DEVICE_INFO_TOTAL_MS};
+
+    let mut session = make_session_silent_device_info([0xCC; 32]);
+
+    // `status` starts with the status/identity pair; that must succeed against
+    // pre-device-info firmware.
+    let status = session
+        .query_status()
+        .expect("QUERY_STATUS must still work on a device that predates device-info");
+    assert!(!status.provisioned, "the mock starts unprovisioned");
+
+    let started = Instant::now();
+    let result = session.query_device_info();
+    let elapsed = started.elapsed();
+
+    assert!(
+        result.is_err(),
+        "a device that stays silent must not report a board"
+    );
+    // The whole `status` readout still succeeds — the board line is the
+    // documented degraded value, not a failure.
+    assert_eq!(
+        format_board(&result),
+        "(unknown — firmware predates device-info)"
+    );
+    // The probe really went through at least one full attempt timeout (not an
+    // instant bail-out), and settled far below the session's 10 s retry budget.
+    assert!(
+        elapsed >= Duration::from_millis(DEVICE_INFO_ATTEMPT_MS),
+        "expected a real attempt timeout, took only {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "device-info silence must not consume the retry budget (took {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(DEVICE_INFO_TOTAL_MS + 2_000),
+        "probe must honour its own {DEVICE_INFO_TOTAL_MS} ms budget (took {elapsed:?})"
+    );
+
+    // The session is still usable after the optional probe gives up, so a
+    // `status` invocation completes: status, then the unknown board line.
+    let again = session
+        .query_status()
+        .expect("the session must survive the optional probe");
+    assert_eq!(again.pubkey, [0xCC; 32]);
 }
 
 // Note: an end-to-end CLI-binary test of `--secret-file`/`--pin-file`

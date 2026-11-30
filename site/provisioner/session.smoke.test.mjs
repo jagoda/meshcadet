@@ -34,6 +34,7 @@ import {
   FRAME_QUERY_ADVERT,
   FRAME_QUERY_ROOMS,
   FRAME_QUERY_REGION,
+  FRAME_QUERY_DEVICE_INFO,
   FRAME_ADD_CONTACT,
   FRAME_ADD_ROOM,
   FRAME_DEL_ROOM,
@@ -58,6 +59,12 @@ import {
   FRAME_RSP_ADVERT,
   FRAME_RSP_LOCK,
   FRAME_RSP_REGION,
+  FRAME_RSP_DEVICE_INFO,
+  RSP_DEVICE_INFO_PAYLOAD_LEN,
+  MAX_BOARD_SLUG_LEN,
+  DEVICE_INFO_PROTOCOL_VERSION,
+  DEVICE_INFO_FLAG_HAS_DISPLAY,
+  DEVICE_INFO_FLAG_BUZZER,
   MAX_RSP_HISTORY_ENTRY_PAYLOAD,
   HISTORY_MSG_TYPE_DM,
   HISTORY_MSG_TYPE_GRP_TXT,
@@ -1201,6 +1208,99 @@ async function regionQuerySetClearRoundTrip() {
   await session.disconnect();
 }
 
+// ── Device-info: the board slug the connection summary shows ──────────────
+
+/**
+ * Build an `RSP_DEVICE_INFO` payload by hand from the documented wire layout
+ * (`board_len(1) | board(16, zero-padded) | protocol_version(1) | flags(1)`)
+ * — deliberately NOT via a shared JS encoder (there is none: this payload is
+ * device→host only), so this test independently pins both the layout and the
+ * page-side decode (`decodeRspDeviceInfo`, via `queryDeviceInfo()`), rather
+ * than asserting the codec agrees with itself.
+ */
+function buildDeviceInfoPayload(board, protocolVersion, flags) {
+  const slug = new TextEncoder().encode(board);
+  assert.ok(slug.length <= MAX_BOARD_SLUG_LEN, `test slug ${board} must fit the fixed field`);
+  const buf = new Uint8Array(RSP_DEVICE_INFO_PAYLOAD_LEN);
+  buf[0] = slug.length;
+  buf.set(slug, 1);
+  buf[1 + MAX_BOARD_SLUG_LEN] = protocolVersion;
+  buf[RSP_DEVICE_INFO_PAYLOAD_LEN - 1] = flags;
+  return buf;
+}
+
+async function deviceInfoReportsTheBoardSlug() {
+  const written = [];
+  const { port, push } = makeFakePort((chunk) => {
+    written.push(chunk);
+    const sent = decodeFrame(chunk);
+    if (sent.frameType === FRAME_QUERY_DEVICE_INFO) {
+      // Heltec V4 + TFT kit: display + kit buzzer (firmware-core's flags).
+      const payload = buildDeviceInfoPayload(
+        "heltec-v4",
+        DEVICE_INFO_PROTOCOL_VERSION,
+        DEVICE_INFO_FLAG_HAS_DISPLAY | DEVICE_INFO_FLAG_BUZZER
+      );
+      setTimeout(() => push(encodeFrame(FRAME_RSP_DEVICE_INFO, payload)), 5);
+    }
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession();
+  await session.connect();
+
+  const info = await session.queryDeviceInfo();
+  // The exact string the page's "Board" row displays.
+  assert.equal(info.board, "heltec-v4");
+  assert.equal(info.board_len, "heltec-v4".length);
+  assert.equal(info.protocol_version, DEVICE_INFO_PROTOCOL_VERSION);
+  assert.equal(info.flags, DEVICE_INFO_FLAG_HAS_DISPLAY | DEVICE_INFO_FLAG_BUZZER);
+
+  // Exactly one empty-payload QUERY_DEVICE_INFO went out; no retry was needed.
+  assert.equal(written.length, 1);
+  const sent = decodeFrame(written[0]);
+  assert.equal(sent.frameType, FRAME_QUERY_DEVICE_INFO);
+  assert.equal(sent.payload.length, 0);
+
+  await session.disconnect();
+}
+
+async function deviceInfoSilenceFallsBackWithinTheShortBudget() {
+  // Provisioned firmware that PREDATES the device-info frame answers silence
+  // (`admin_server`'s unknown-frame arm emits no reply at all), while the
+  // ordinary status handshake still works. The page must show "unknown"
+  // quickly, not stall for the session's full 10 s retry budget.
+  const statusFrameLocal = encodeFrame(FRAME_RSP_STATUS, buildStatusPayload());
+  const identityFrameLocal = encodeFrame(FRAME_RSP_IDENTITY, buildIdentityPayload());
+  const { port, push } = makeFakePort((chunk) => {
+    const sent = decodeFrame(chunk);
+    if (sent.frameType === FRAME_QUERY_STATUS) {
+      setTimeout(() => push(concat(statusFrameLocal, identityFrameLocal)), 5);
+    }
+    // FRAME_QUERY_DEVICE_INFO: deliberately no reply.
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession();
+  await session.connect();
+
+  const { status } = await session.queryStatus();
+  assert.equal(status.provisioned, true);
+
+  const started = Date.now();
+  await assert.rejects(session.queryDeviceInfo(), /timeout waiting for response frame/i);
+  const elapsed = Date.now() - started;
+  assert.ok(
+    elapsed < 5_000,
+    `device-info silence must resolve on its own short budget, not the 10 s retry budget (took ${elapsed} ms)`
+  );
+
+  // The session is still usable after the optional probe gives up.
+  assert.equal(session.isConnected, true);
+
+  await session.disconnect();
+}
+
 // ── Scenario 13: exportHistory streams RSP_HISTORY_ENTRY*N -> RSP_HISTORY_DONE ─
 
 /** Wire layout: index(1) | sender_hash(1) | msg_type(1) | timestamp(4 LE) | text_len(1) | is_ours(1) | text(text_len). */
@@ -1767,6 +1867,11 @@ const scenarios = [
   ["setLockPin sends FRAME_SET_LOCK_PIN with the encoded lock-PIN payload", setLockPinSendsCorrectFrame],
   ["setLockConfig sends FRAME_SET_LOCK_CONFIG with lock_flags + lock_timeout_s", setLockConfigSendsCorrectFrame],
   ["queryRegion/setRegion/clearRegion round-trip (including the clear path)", regionQuerySetClearRoundTrip],
+  ["queryDeviceInfo sends FRAME_QUERY_DEVICE_INFO and decodes the board slug", deviceInfoReportsTheBoardSlug],
+  [
+    "device-info silence (firmware predating the frame) resolves within the short probe budget",
+    deviceInfoSilenceFallsBackWithinTheShortBudget,
+  ],
   ["exportHistory streams RSP_HISTORY_ENTRY*N -> RSP_HISTORY_DONE (oldest-first)", exportHistoryStreamsToDone],
   ["exportHistory tolerates a bounded stray reply before the stream", exportHistoryToleratesStrayFrame],
   ["exportHistory surfaces a device RSP_ERROR as DeviceError", exportHistoryDeviceError],

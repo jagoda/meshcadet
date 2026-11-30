@@ -403,6 +403,24 @@ impl BoardId {
             Self::HeltecV4 => HELTEC_V4_VARIANTS,
         }
     }
+
+    /// The static board slug this board's firmware image carries in
+    /// `esp_app_desc.version`, and reports in `FRAME_RSP_DEVICE_INFO`
+    /// (`firmware_core::device_info`).
+    ///
+    /// ONE SOURCE OF TRUTH for both answers: the descriptor value itself comes
+    /// from the board's sdkconfig overlay (`xtask::board_slug`), and
+    /// `xtask`'s `board_id_slugs_match_the_board_build_matrix` test ties that
+    /// matrix to THIS function — so the image the web flasher inspects and the
+    /// board the provisioner queries cannot name the same board differently.
+    /// A board added here without a matrix entry (or the reverse) fails that
+    /// test.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::TDeckPlus => "tdeck-plus",
+            Self::HeltecV4 => "heltec-v4",
+        }
+    }
 }
 
 impl MemoryVariant {

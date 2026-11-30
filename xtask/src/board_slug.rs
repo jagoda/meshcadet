@@ -33,6 +33,10 @@
 //!   board's slug in `esp_app_desc.version`;
 //! - an overlay is present in `firmware/` but not claimed by [`BOARD_BUILDS`]
 //!   (a new board build cannot be added without its slug being guarded);
+//! - a matrix entry's `slug` is not the board model's own slug
+//!   ([`firmware_core::board::BoardId::slug`] — the string the firmware reports
+//!   in `FRAME_RSP_DEVICE_INFO`), which would let the bootloader-visible
+//!   descriptor and the provisioner name the same board differently;
 //! - an overlay does not set `CONFIG_APP_PROJECT_VER` *itself*, even if it
 //!   would end up with the right value through inheritance. Inheriting the
 //!   base value is the bug this guard exists to prevent, so it is a
@@ -48,6 +52,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use firmware_core::board::BoardId;
 use regex::Regex;
 
 /// Base sdkconfig defaults, relative to the repo root. Every board build
@@ -83,6 +88,12 @@ pub struct BoardBuild {
     pub overlay: Option<&'static str>,
     /// Required `esp_app_desc.version` — this board's slug.
     pub slug: &'static str,
+    /// The board model this build compiles for. Its
+    /// [`BoardId::slug`](firmware_core::board::BoardId::slug) is the single
+    /// source of truth for `slug`, checked by [`check`] — the firmware reports
+    /// that same string in `FRAME_RSP_DEVICE_INFO`, so the descriptor the web
+    /// flasher reads and the board the provisioner queries cannot disagree.
+    pub board_id: BoardId,
 }
 
 /// Every board build whose image identity must be checkable. Adding a board
@@ -94,18 +105,21 @@ pub const BOARD_BUILDS: &[BoardBuild] = &[
         cargo_feature: None,
         overlay: None,
         slug: "tdeck-plus",
+        board_id: BoardId::TDeckPlus,
     },
     BoardBuild {
         name: "heltec-v4",
         cargo_feature: Some("board-heltec-v4"),
         overlay: Some("sdkconfig.heltec-v4.defaults"),
         slug: "heltec-v4",
+        board_id: BoardId::HeltecV4,
     },
     BoardBuild {
         name: "heltec-probe",
         cargo_feature: Some("heltec-probe"),
         overlay: Some("sdkconfig.heltec-probe.defaults"),
         slug: "heltec-v4",
+        board_id: BoardId::HeltecV4,
     },
 ];
 
@@ -290,6 +304,26 @@ pub fn expected_slug(repo_root: &Path, build: &BoardBuild) -> Result<String, Str
     })
 }
 
+/// The violation for a matrix entry whose `slug` is not its board model's own
+/// slug, or `None` when they agree.
+///
+/// `firmware_core::device_info` reports [`BoardId::slug`](firmware_core::board::BoardId::slug)
+/// in `FRAME_RSP_DEVICE_INFO`, while this module guards the descriptor's
+/// `esp_app_desc.version`: the same board answering two different names is
+/// precisely the mislabelled-image class this module exists to stop, so the two
+/// are checked to be one string, not two that agree by coincidence today.
+fn slug_model_mismatch(build: &BoardBuild) -> Option<String> {
+    let model_slug = build.board_id.slug();
+    (build.slug != model_slug).then(|| {
+        format!(
+            "board build {:?} declares slug {:?}, but its board model ({:?}) reports \
+             {model_slug:?} in FRAME_RSP_DEVICE_INFO — the descriptor slug and the device-info \
+             slug must be one string",
+            build.name, build.slug, build.board_id
+        )
+    })
+}
+
 /// Run the whole guard over `repo_root`, returning one string per violation.
 pub fn check(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
@@ -301,6 +335,17 @@ pub fn check(repo_root: &Path) -> Vec<String> {
             return violations;
         }
     };
+
+    // A matrix entry's slug must be the board model's own slug: the firmware
+    // reports that string in `FRAME_RSP_DEVICE_INFO` (firmware_core::device_info)
+    // while this matrix guards the descriptor's `esp_app_desc.version`. Two
+    // answers to "which board is this" must not be able to drift apart, and a
+    // typo in either place fails here rather than on a user's bench.
+    for build in BOARD_BUILDS {
+        if let Some(violation) = slug_model_mismatch(build) {
+            violations.push(violation);
+        }
+    }
 
     // A matrix entry must name a real cargo feature, so a renamed feature
     // cannot silently turn a board build into a default-feature build (which
@@ -662,5 +707,61 @@ board-heltec-v4 = []
     fn unknown_board_name_is_none() {
         assert!(build_named("no-such-board").is_none());
         assert_eq!(build_named("heltec-v4").map(|b| b.slug), Some("heltec-v4"));
+    }
+
+    /// The descriptor slug and the device-info slug are the SAME string, by
+    /// construction: each matrix entry's slug is its board model's own
+    /// `BoardId::slug`, and the two lists cover exactly the same set of boards.
+    ///
+    /// `firmware_core::device_info` reports that model slug in
+    /// `FRAME_RSP_DEVICE_INFO`, so this is what makes "the board the flasher's
+    /// descriptor names" and "the board the provisioner queries" one answer
+    /// instead of two constants that merely happen to agree today.
+    #[test]
+    fn board_id_slugs_match_the_board_build_matrix() {
+        use firmware_core::board::ALL_BOARD_IDS;
+        use std::collections::BTreeSet;
+
+        for build in BOARD_BUILDS {
+            assert_eq!(
+                build.slug,
+                build.board_id.slug(),
+                "board build {:?} must carry its board model's slug",
+                build.name
+            );
+        }
+
+        let model_slugs: BTreeSet<&str> = ALL_BOARD_IDS.iter().map(|id| id.slug()).collect();
+        let build_slugs: BTreeSet<&str> = BOARD_BUILDS.iter().map(|b| b.slug).collect();
+        assert_eq!(
+            model_slugs, build_slugs,
+            "every board model's slug must be a slug some BOARD_BUILDS entry builds for, and \
+             vice versa"
+        );
+    }
+
+    /// The tie above is enforced by the real gate too, not just by this test.
+    /// A matrix entry whose slug drifts from its board model is a violation.
+    #[test]
+    fn matrix_slug_disagreeing_with_its_board_model_is_a_violation() {
+        let typo = BoardBuild {
+            name: "heltec-v4",
+            cargo_feature: Some("board-heltec-v4"),
+            overlay: Some("sdkconfig.heltec-v4.defaults"),
+            slug: "heltec-v5",
+            board_id: BoardId::HeltecV4,
+        };
+        let violation = slug_model_mismatch(&typo).expect("a drifted slug must be reported");
+        assert!(violation.contains("heltec-v5"), "got: {violation}");
+        assert!(violation.contains("heltec-v4"), "got: {violation}");
+        assert!(
+            violation.contains("FRAME_RSP_DEVICE_INFO"),
+            "got: {violation}"
+        );
+
+        // The real matrix must be clean, so the check is not vacuous.
+        for build in BOARD_BUILDS {
+            assert_eq!(slug_model_mismatch(build), None, "{build:?}");
+        }
     }
 }
