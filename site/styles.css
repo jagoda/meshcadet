@@ -728,6 +728,31 @@ a {
   word-break: break-all;
 }
 
+/* Opt-in diagnostic log (checkbox in section 1): scrollable, wraps rather
+   than forcing a horizontal scroll, and bounded so a long run cannot push the
+   rest of the page away. Every RX chunk is shown as text + hex, so pre-wrap
+   plus anywhere-wrapping is deliberate. */
+.diag-log {
+  margin: 12px 0 0;
+  padding: 12px;
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--surface-alt);
+  border-radius: 6px;
+  background: var(--bg-space);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diag-recovery {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
 /* ── Web provisioner writes (M2: contacts/channels/notif-defaults/commit) ── */
 
 .inline-form h3 {
