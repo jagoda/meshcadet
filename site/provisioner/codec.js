@@ -30,6 +30,23 @@ export const MAX_NAME_LEN = 32;
 export const REGION_NAME_MAX = 31;
 export const MAX_PIN_LEN = 16;
 export const MAX_ERR_MSG_LEN = 64;
+/**
+ * Fixed width of the board-slug field in an `RspDeviceInfo` payload (bytes),
+ * mirroring `MAX_BOARD_SLUG_LEN`. Zero-padded, so a device-info frame is the
+ * same length whatever the board — a future longer slug is a decode-side
+ * concern, not a wire change.
+ */
+export const MAX_BOARD_SLUG_LEN = 16;
+/** Total encoded length of an `RspDeviceInfo` payload: `board_len(1) | board(16) | protocol_version(1) | flags(1)`. */
+export const RSP_DEVICE_INFO_PAYLOAD_LEN = 1 + MAX_BOARD_SLUG_LEN + 1 + 1;
+/** Device-info payload semantics a current device reports (`DEVICE_INFO_PROTOCOL_VERSION`). */
+export const DEVICE_INFO_PROTOCOL_VERSION = 1;
+/** `flags` bit: the build drives a display panel. */
+export const DEVICE_INFO_FLAG_HAS_DISPLAY = 0x01;
+/** `flags` bit: text entry is a fitted physical keyboard. */
+export const DEVICE_INFO_FLAG_PHYSICAL_KEYBOARD = 0x02;
+/** `flags` bit: the expansion kit's buzzer is fitted. */
+export const DEVICE_INFO_FLAG_BUZZER = 0x04;
 // From protocol::history — shared by FRAME_RSP_HISTORY_ENTRY's payload.
 export const MAX_HISTORY_TEXT_LEN = 64;
 export const MAX_RSP_HISTORY_ENTRY_PAYLOAD = 73;
@@ -70,6 +87,16 @@ export const FRAME_QUERY_LOCK = 0x06;
  * `FRAME_QUERY_LOCK`.
  */
 export const FRAME_QUERY_REGION = 0x07;
+/**
+ * Query the device's compile-time board identity. Payload: empty. Both
+ * firmware servers reply `FRAME_RSP_DEVICE_INFO`.
+ *
+ * OPTIONAL frame: firmware that predates it answers silence once provisioned
+ * (`admin_server`'s unknown-frame arm emits no reply), so callers must probe
+ * with a short budget and degrade to "unknown" rather than treating silence
+ * as a failed session — see `session.js`'s `queryDeviceInfo()`.
+ */
+export const FRAME_QUERY_DEVICE_INFO = 0x08;
 
 export const FRAME_ADD_CONTACT = 0x10;
 export const FRAME_DEL_CONTACT = 0x11;
@@ -167,6 +194,17 @@ export const FRAME_RSP_LOCK = 0x8d;
  */
 export const FRAME_RSP_REGION = 0x8e;
 
+/**
+ * Response: answer to `FRAME_QUERY_DEVICE_INFO`. Payload: `board_len(1) |
+ * board(16) | protocol_version(1) | flags(1)` — always
+ * `RSP_DEVICE_INFO_PAYLOAD_LEN` (19) bytes, with `board` zero-padded past
+ * `board_len`. The board slug is the SAME string the image carries in
+ * `esp_app_desc.version` (the web flasher's per-board identity). Unknown
+ * `flags` bits and unknown `protocol_version` values are returned verbatim,
+ * never rejected.
+ */
+export const FRAME_RSP_DEVICE_INFO = 0x8f;
+
 // ── Screen-lock constants (mirrors provisioning.rs's "Screen-lock
 //    constants") ────────────────────────────────────────────────────────────
 
@@ -246,6 +284,10 @@ export function hexToBytes(hexStr) {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
+// Strict twin used where a lossy replacement character would be a protocol
+// error rather than a display choice (the device-info board slug — see
+// `decodeRspDeviceInfo`, which mirrors Rust's `BoardSlugInvalid` rejection).
+const strictTextDecoder = new TextDecoder("utf-8", { fatal: true });
 
 function encodeUtf8(str) {
   return textEncoder.encode(str ?? "");
@@ -582,6 +624,36 @@ export function decodeRspRegion(payload) {
   return {
     name: decodeUtf8(nameBytes),
     name_len: nameLen,
+  };
+}
+
+/** Decode an `RspDeviceInfo` payload. Wire layout: `board_len(1) |
+ * board(16) | protocol_version(1) | flags(1)`.
+ *
+ * Requires the full fixed-width payload (trailing bytes are tolerated, like
+ * every other decoder here). Rejects a `board_len` past `MAX_BOARD_SLUG_LEN`
+ * and non-UTF-8 slug bytes, mirroring Rust's `ProvError::BoardSlugInvalid`.
+ * `protocol_version`/`flags` are returned verbatim — an unknown version or
+ * unknown flag bits are a caller-side interpretation question, never a decode
+ * failure. */
+export function decodeRspDeviceInfo(payload) {
+  requireLen(payload, RSP_DEVICE_INFO_PAYLOAD_LEN);
+  const boardLen = payload[0];
+  if (boardLen > MAX_BOARD_SLUG_LEN) {
+    throw new ProvError("BoardSlugInvalid");
+  }
+  const boardBytes = payload.subarray(1, 1 + boardLen);
+  let board;
+  try {
+    board = strictTextDecoder.decode(boardBytes);
+  } catch {
+    throw new ProvError("BoardSlugInvalid");
+  }
+  return {
+    board,
+    board_len: boardLen,
+    protocol_version: payload[1 + MAX_BOARD_SLUG_LEN],
+    flags: payload[RSP_DEVICE_INFO_PAYLOAD_LEN - 1],
   };
 }
 

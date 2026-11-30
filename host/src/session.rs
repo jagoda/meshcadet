@@ -16,6 +16,7 @@ use protocol::provisioning::{
     decode_frame,
     decode_rsp_channel,
     decode_rsp_contact,
+    decode_rsp_device_info,
     decode_rsp_error,
     decode_rsp_identity,
     decode_rsp_lock,
@@ -40,6 +41,7 @@ use protocol::provisioning::{
     ProvError,
     RspChannelPayload,
     RspContactPayload,
+    RspDeviceInfoPayload,
     RspLockPayload,
     RspRegionPayload,
     RspRoomPayload,
@@ -57,6 +59,7 @@ use protocol::provisioning::{
     FRAME_QUERY_ADVERT,
     FRAME_QUERY_CHANNELS,
     FRAME_QUERY_CONTACTS,
+    FRAME_QUERY_DEVICE_INFO,
     FRAME_QUERY_LOCK,
     FRAME_QUERY_REGION,
     FRAME_QUERY_ROOMS,
@@ -66,6 +69,7 @@ use protocol::provisioning::{
     FRAME_RSP_CHANNELS_DONE,
     FRAME_RSP_CONTACT,
     FRAME_RSP_CONTACTS_DONE,
+    FRAME_RSP_DEVICE_INFO,
     FRAME_RSP_ERROR,
     FRAME_RSP_HISTORY_DONE,
     FRAME_RSP_HISTORY_ENTRY,
@@ -131,6 +135,23 @@ const MAX_VALID_FRAME_PAYLOAD_LEN: usize = if MAX_RSP_HISTORY_ENTRY_PAYLOAD > MA
 /// Genuinely INVALID frames (bad magic/CRC) are unaffected: `recv_frame`'s
 /// existing 1-byte-resync path handles those, as before.
 pub const MAX_STRAY_REPLY_FRAMES: u32 = 8;
+
+/// Per-attempt receive timeout for the OPTIONAL `FRAME_QUERY_DEVICE_INFO`
+/// probe, in milliseconds. Deliberately shorter than the session's 500 ms
+/// default: this probe's failure mode is silence from a firmware that predates
+/// the frame, which no number of retries can turn into a reply.
+pub const DEVICE_INFO_ATTEMPT_MS: u64 = 400;
+
+/// Overall budget for that probe, in milliseconds.
+///
+/// Firmware that predates `FRAME_QUERY_DEVICE_INFO` answers **silence** once
+/// provisioned (`admin_server`'s unknown-frame arm sends no reply at all), so
+/// the only honest outcome is "unknown" — and it has to arrive fast. Spending
+/// the session's full 10 s retry budget on a frame that will never be answered
+/// would make `meshcadet status` look hung against every older device; 1.5 s
+/// is a bounded nuisance that is still comfortably above any real answer time
+/// (the reply is 19 bytes built from a compile-time constant).
+pub const DEVICE_INFO_TOTAL_MS: u64 = 1_500;
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
@@ -345,8 +366,34 @@ impl<T: Transport> Session<T> {
         payload: &[u8],
         expected: &[u8],
     ) -> anyhow::Result<(u8, Vec<u8>)> {
-        let deadline = Instant::now() + Duration::from_millis(self.retry_total_ms);
-        let attempt_timeout = Duration::from_millis(self.retry_attempt_ms);
+        self.send_recv_with_retry_bounded(
+            frame_type,
+            payload,
+            expected,
+            self.retry_attempt_ms,
+            self.retry_total_ms,
+        )
+    }
+
+    /// [`Session::send_recv_with_retry`] with an explicit per-attempt and
+    /// overall budget instead of this session's instance defaults.
+    ///
+    /// Exists for the OPTIONAL device-info probe ([`Session::query_device_info`]),
+    /// whose failure mode is silence from firmware that predates the frame —
+    /// waiting the session's full 10 s budget to learn "no answer" would make
+    /// every `status` against an older device look hung. Every other command
+    /// keeps the session-wide budget so a genuinely dropped frame still
+    /// self-heals. See [`DEVICE_INFO_ATTEMPT_MS`]/[`DEVICE_INFO_TOTAL_MS`].
+    fn send_recv_with_retry_bounded(
+        &mut self,
+        frame_type: u8,
+        payload: &[u8],
+        expected: &[u8],
+        attempt_ms: u64,
+        total_ms: u64,
+    ) -> anyhow::Result<(u8, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        let attempt_timeout = Duration::from_millis(attempt_ms);
         let saved_timeout = self.frame_timeout;
         self.frame_timeout = attempt_timeout;
 
@@ -797,6 +844,47 @@ impl<T: Transport> Session<T> {
                 "unexpected response 0x{:02X} to QUERY_LOCK (expected RSP_LOCK 0x{:02X})",
                 ft,
                 FRAME_RSP_LOCK,
+            ),
+        }
+    }
+
+    /// Query the device's compile-time board identity.
+    ///
+    /// Sends `FRAME_QUERY_DEVICE_INFO` (empty payload) and expects a single
+    /// `FRAME_RSP_DEVICE_INFO` back: the board slug the image itself carries in
+    /// `esp_app_desc.version`, a device-info protocol version, and capability
+    /// flags. `board_len == 0` means the device reported no slug.
+    ///
+    /// OPTIONAL FRAME, SHORT BUDGET: firmware that predates the frame answers
+    /// **silence** once provisioned (`admin_server`'s unknown-frame arm emits no
+    /// reply) — and `RSP_ERROR(unknown frame type)` on the unprovisioned
+    /// server — so this call uses its own bounded budget
+    /// ([`DEVICE_INFO_ATTEMPT_MS`]/[`DEVICE_INFO_TOTAL_MS`]) instead of the
+    /// session's ~10 s retry deadline. Callers must treat an `Err` as "board
+    /// unknown (firmware predates device-info)", never as a failed session —
+    /// see `host/src/main.rs`'s `format_board`.
+    pub fn query_device_info(&mut self) -> anyhow::Result<RspDeviceInfoPayload> {
+        let (ft, payload) = self.send_recv_with_retry_bounded(
+            FRAME_QUERY_DEVICE_INFO,
+            &[],
+            &[FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR],
+            DEVICE_INFO_ATTEMPT_MS,
+            DEVICE_INFO_TOTAL_MS,
+        )?;
+        match ft {
+            FRAME_RSP_DEVICE_INFO => decode_rsp_device_info(&payload)
+                .map_err(|e| anyhow::anyhow!("decode RSP_DEVICE_INFO payload: {:?}", e)),
+            FRAME_RSP_ERROR => {
+                let e = decode_rsp_error(&payload)
+                    .map_err(|de| anyhow::anyhow!("decode RSP_ERROR payload: {:?}", de))?;
+                let msg =
+                    std::str::from_utf8(&e.msg[..e.msg_len as usize]).unwrap_or("<invalid utf-8>");
+                anyhow::bail!("device error {}: {}", e.error_code, msg)
+            }
+            _ => anyhow::bail!(
+                "unexpected response 0x{:02X} to QUERY_DEVICE_INFO (expected RSP_DEVICE_INFO 0x{:02X})",
+                ft,
+                FRAME_RSP_DEVICE_INFO,
             ),
         }
     }

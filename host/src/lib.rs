@@ -6,4 +6,5 @@
 
 pub mod history_format;
 pub mod session;
+pub mod status_format;
 pub mod transport;

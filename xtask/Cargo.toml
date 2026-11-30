@@ -22,6 +22,10 @@ path = "src/bin/gen_prov_golden_vectors.rs"
 [dependencies]
 regex = "1"
 protocol.workspace = true
+# The board model's own slug (`firmware_core::board::BoardId::slug`) — the
+# single source of truth this module's sdkconfig guard is tied to, so the
+# descriptor slug and the `FRAME_RSP_DEVICE_INFO` slug cannot disagree.
+firmware-core = { path = "../firmware-core" }
 # Hex encode/decode for golden-vector JSON fields (pubkeys, secrets, frame bytes).
 hex = "0.4"
 # Wire-vector fixture serialisation (upstream conformance generator, issue #214).

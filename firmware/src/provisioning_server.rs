@@ -35,11 +35,13 @@ use esp_idf_svc::nvs::{EspNvsPartition, NvsDefault};
 use protocol::provisioning::{
     FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_COMMIT_PROVISIONING,
     FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM, FRAME_QUERY_CHANNELS,
-    FRAME_QUERY_CONTACTS, FRAME_QUERY_REGION, FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
+    FRAME_QUERY_CONTACTS, FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_REGION, FRAME_QUERY_ROOMS,
+    FRAME_QUERY_STATUS,
     FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE,
-    FRAME_RSP_ERROR, FRAME_RSP_IDENTITY, FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_STATUS,
+    FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_IDENTITY, FRAME_RSP_OK, FRAME_RSP_REGION,
+    FRAME_RSP_STATUS,
     FRAME_SET_DEVICE_NAME, FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN, FRAME_SET_REGION,
-    FRAME_OVERHEAD, MAX_REGION_NAME_LEN, PROV_MAGIC,
+    FRAME_OVERHEAD, MAX_REGION_NAME_LEN, PROV_MAGIC, RSP_DEVICE_INFO_PAYLOAD_LEN,
     decode_frame, encode_frame,
     decode_add_contact, decode_del_contact,
     decode_add_channel, decode_del_channel,
@@ -51,6 +53,7 @@ use protocol::provisioning::{
 };
 use protocol::channel_hash_var;
 
+use firmware_core::device_info;
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
 
@@ -78,6 +81,11 @@ mod err {
     /// status command surfaces the fail-closed state instead of a plausible
     /// looking region (ADR-0015 D4). Mirrors `admin_server`'s code.
     pub const REGION_INVALID: u8    = 0x08;
+    /// An internal invariant failed while building a reply the host asked for
+    /// (e.g. the compile-time board slug does not fit the device-info field).
+    /// A build defect, not a bad request — reported so the host degrades
+    /// cleanly instead of seeing a silent timeout.
+    pub const INTERNAL: u8          = 0x09;
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -600,6 +608,34 @@ fn process_frame(
                         err::REGION_INVALID,
                         b"stored region name is invalid; set-region --clear or set-region --name <name>",
                     );
+                }
+            }
+        }
+
+        // ── QUERY_DEVICE_INFO ────────────────────────────────────────────────
+        // ADR-0002: a dedicated query/response pair, not another field on the
+        // frozen `RspStatusPayload`. The slug comes from the SAME compile-time
+        // board model the image's `esp_app_desc.version` slug is guarded
+        // against (`firmware_core::board::BoardId::slug`, tied to
+        // `xtask::board_slug::BOARD_BUILDS` by a host test), so the descriptor
+        // the flasher reads and this answer cannot disagree. Handled here as
+        // well as in `admin_server` because a device is queryable both before
+        // and after provisioning, and the answer must not change across that
+        // boundary.
+        FRAME_QUERY_DEVICE_INFO => {
+            let board = crate::board_pins::BOARD;
+            let mut pbuf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+            match device_info::encode_response(board, &mut pbuf) {
+                Ok(plen) => {
+                    log::info!(
+                        "prov_server: QUERY_DEVICE_INFO — board={}",
+                        board.board_id().slug()
+                    );
+                    send_frame(out, FRAME_RSP_DEVICE_INFO, &pbuf[..plen])?;
+                }
+                Err(e) => {
+                    log::error!("prov_server: QUERY_DEVICE_INFO encode failed: {:?}", e);
+                    return send_error(out, err::INTERNAL, b"device-info encode failed");
                 }
             }
         }

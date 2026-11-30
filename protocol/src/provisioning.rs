@@ -69,6 +69,39 @@ pub const MAX_ROOM_PATH_LEN: usize = MAX_PATH_SIZE;
 /// never drift on this number.
 pub const MAX_REGION_NAME_LEN: usize = crate::region::REGION_NAME_MAX;
 
+/// Fixed width of the board-slug field in an [`RspDeviceInfoPayload`] (bytes).
+///
+/// The field is zero-padded to this width so the frame size never depends on
+/// the slug's length: a future slug longer than this is a decode-side concern
+/// (a protocol-version bump), not a wire-layout change. The current slugs —
+/// `tdeck-plus` (10 bytes) and `heltec-v4` (9 bytes) — leave room to spare.
+pub const MAX_BOARD_SLUG_LEN: usize = 16;
+
+/// Total encoded length of an [`RspDeviceInfoPayload`]: `board_len(1) |
+/// board(16) | protocol_version(1) | flags(1)`.
+pub const RSP_DEVICE_INFO_PAYLOAD_LEN: usize = 1 + MAX_BOARD_SLUG_LEN + 1 + 1;
+
+/// The device-info protocol version a current device reports in
+/// [`RspDeviceInfoPayload::protocol_version`].
+///
+/// Version 1 is the initial contract: fixed-width board slug + protocol
+/// version + capability flags. It is the version of THIS payload's semantics,
+/// not of the provisioning frame format itself (ADR-0002's framing and every
+/// pre-existing frame are unchanged by the device-info pair).
+pub const DEVICE_INFO_PROTOCOL_VERSION: u8 = 1;
+
+/// [`RspDeviceInfoPayload::flags`] bit: this build drives a display panel
+/// (`BoardVariant::panel_profile().is_some()`).
+pub const DEVICE_INFO_FLAG_HAS_DISPLAY: u8 = 0x01;
+
+/// [`RspDeviceInfoPayload::flags`] bit: text entry is a fitted physical
+/// keyboard rather than the on-screen one (`BoardVariant::text_entry()`).
+pub const DEVICE_INFO_FLAG_PHYSICAL_KEYBOARD: u8 = 0x02;
+
+/// [`RspDeviceInfoPayload::flags`] bit: the expansion kit's buzzer is fitted
+/// (`BoardVariant::buzzer_fitted()`).
+pub const DEVICE_INFO_FLAG_BUZZER: u8 = 0x04;
+
 // ── Screen-lock constants (docs/adr/0013-screen-lock-policy-layer.md, D1/D2/D6) ─
 //
 // These are the wire-level pieces of the screen-lock policy layer: frame
@@ -163,6 +196,24 @@ pub const FRAME_QUERY_LOCK: u8 = 0x06;
 /// [`FRAME_QUERY_LOCK`]'s shape and keeps the region contract independently
 /// versionable.
 pub const FRAME_QUERY_REGION: u8 = 0x07;
+
+/// Query the device's compile-time board identity. Payload: empty. Both
+/// firmware servers reply [`FRAME_RSP_DEVICE_INFO`] — the unprovisioned
+/// `provisioning_server` and the provisioned `admin_server` alike.
+///
+/// Deliberately a dedicated query/response pair rather than a new field on
+/// the frozen [`RspStatusPayload`] (ADR-0002 §3), mirroring
+/// [`FRAME_QUERY_LOCK`]/[`FRAME_QUERY_REGION`]. Two consequences follow from
+/// that choice and are part of this frame's contract:
+///
+/// - The reply is OPTIONAL. Firmware that predates this frame answers silence
+///   once provisioned (`admin_server`'s unknown-frame arm emits no reply), so
+///   a host must probe with a short budget and degrade to "unknown" rather
+///   than treating silence as a failed session.
+/// - The board slug is the SAME string the image carries in
+///   `esp_app_desc.version` (the web flasher's per-board identity), so a
+///   provisioner can report the board the user actually flashed.
+pub const FRAME_QUERY_DEVICE_INFO: u8 = 0x08;
 
 /// Add a contact entry.
 pub const FRAME_ADD_CONTACT: u8 = 0x10;
@@ -304,6 +355,14 @@ pub const FRAME_RSP_LOCK: u8 = 0x8D;
 /// [`crate::region::region_key`].
 pub const FRAME_RSP_REGION: u8 = 0x8E;
 
+/// Response: answer to [`FRAME_QUERY_DEVICE_INFO`]. Payload:
+/// [`RspDeviceInfoPayload`] — the static board slug the image itself carries
+/// in `esp_app_desc.version`, a device-info protocol version, and capability
+/// flags. Always the full [`RSP_DEVICE_INFO_PAYLOAD_LEN`] bytes, whatever the
+/// slug's length. (0x8E is `RSP_REGION`; 0x8F is the next free response
+/// code.)
+pub const FRAME_RSP_DEVICE_INFO: u8 = 0x8F;
+
 // ── Error type ────────────────────────────────────────────────────────────────
 
 /// Errors from provisioning frame encode/decode operations.
@@ -334,6 +393,11 @@ pub enum ProvError {
     /// deliberately rejects it rather than provisioning a name that can
     /// never derive a key).
     RegionNameInvalid,
+    /// A board slug is longer than [`MAX_BOARD_SLUG_LEN`] or is not valid
+    /// UTF-8. The slug is the same string the image carries in
+    /// `esp_app_desc.version`, so an unrepresentable one is a build defect,
+    /// not a runtime condition the device should paper over.
+    BoardSlugInvalid,
     /// An `ADD_CHANNEL` payload's `key_len` byte is neither 16 nor 32 — the
     /// only two channel-secret widths this protocol supports. Rejected at
     /// decode rather than trusted downstream: every consumer indexes the
@@ -503,6 +567,64 @@ pub struct RspRegionPayload {
     pub name: [u8; MAX_REGION_NAME_LEN],
     /// Actual byte length of `name` (0 ⇒ no region configured).
     pub name_len: u8,
+}
+
+/// Payload for `FRAME_RSP_DEVICE_INFO` (response to `FRAME_QUERY_DEVICE_INFO`).
+///
+/// Wire layout: `board_len(1) | board(16) | protocol_version(1) | flags(1)`
+/// — always [`RSP_DEVICE_INFO_PAYLOAD_LEN`] (19) bytes, fixed-width for any
+/// slug length. `board` is zero-padded past `board_len`.
+///
+/// The board slug is **the same string** as the image's
+/// `esp_app_desc.version` (see `xtask::board_slug` and
+/// `xtask::app_desc`): one source of truth, so "which board is this" cannot
+/// be answered two different ways by the flasher and the provisioner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RspDeviceInfoPayload {
+    /// UTF-8 board slug (`tdeck-plus`, `heltec-v4`, …), zero-padded to
+    /// [`MAX_BOARD_SLUG_LEN`].
+    pub board: [u8; MAX_BOARD_SLUG_LEN],
+    /// Actual byte length of `board` (0 ⇒ the device reported no slug).
+    pub board_len: u8,
+    /// Device-info payload semantics the device speaks — see
+    /// [`DEVICE_INFO_PROTOCOL_VERSION`].
+    pub protocol_version: u8,
+    /// Bitfield of `DEVICE_INFO_FLAG_*` capability bits. Unknown bits are
+    /// ignored by decoders (never rejected), so a future flag is a compatible
+    /// addition.
+    pub flags: u8,
+}
+
+impl RspDeviceInfoPayload {
+    /// Build a payload from a slug, zero-padding the fixed-width field.
+    ///
+    /// Fails closed on a slug longer than [`MAX_BOARD_SLUG_LEN`] or not valid
+    /// UTF-8, rather than truncating it to something that names the wrong
+    /// board.
+    pub fn new(board: &[u8], protocol_version: u8, flags: u8) -> Result<Self, ProvError> {
+        if board.len() > MAX_BOARD_SLUG_LEN {
+            return Err(ProvError::BoardSlugInvalid);
+        }
+        if core::str::from_utf8(board).is_err() {
+            return Err(ProvError::BoardSlugInvalid);
+        }
+        let mut padded = [0u8; MAX_BOARD_SLUG_LEN];
+        padded[..board.len()].copy_from_slice(board);
+        Ok(Self {
+            board: padded,
+            board_len: board.len() as u8,
+            protocol_version,
+            flags,
+        })
+    }
+
+    /// The reported board slug as a string slice (empty when none was
+    /// reported). [`RspDeviceInfoPayload::new`]/`decode_rsp_device_info`
+    /// already guaranteed the significant bytes are UTF-8.
+    pub fn board_slug(&self) -> &str {
+        let len = core::cmp::min(self.board_len as usize, MAX_BOARD_SLUG_LEN);
+        core::str::from_utf8(&self.board[..len]).unwrap_or("")
+    }
 }
 
 /// Payload for `FRAME_RSP_STATUS` (response to `FRAME_QUERY_STATUS`).
@@ -978,6 +1100,26 @@ pub fn encode_rsp_region(name: &[u8], out: &mut [u8]) -> Result<usize, ProvError
     Ok(1 + name.len())
 }
 
+/// Encode a `RspDeviceInfo` payload.  Returns bytes written (always
+/// [`RSP_DEVICE_INFO_PAYLOAD_LEN`]).
+///
+/// Wire layout: `board_len(1) | board(16) | protocol_version(1) | flags(1)`.
+/// The board field is copied verbatim and zero-padded to its fixed width, so
+/// every device-info frame has the same length regardless of board.
+pub fn encode_rsp_device_info(
+    payload: &RspDeviceInfoPayload,
+    out: &mut [u8],
+) -> Result<usize, ProvError> {
+    if payload.board_len as usize > MAX_BOARD_SLUG_LEN {
+        return Err(ProvError::BoardSlugInvalid);
+    }
+    out[0] = payload.board_len;
+    out[1..1 + MAX_BOARD_SLUG_LEN].copy_from_slice(&payload.board);
+    out[1 + MAX_BOARD_SLUG_LEN] = payload.protocol_version;
+    out[2 + MAX_BOARD_SLUG_LEN] = payload.flags;
+    Ok(RSP_DEVICE_INFO_PAYLOAD_LEN)
+}
+
 /// Encode an `RspStatus` payload.  Returns bytes written (always 59).
 ///
 /// Wire layout: `provisioned(1) | pubkey(32) | contact_count(1) | channel_count(1) |
@@ -1382,6 +1524,35 @@ pub fn decode_rsp_region(payload: &[u8]) -> Result<RspRegionPayload, ProvError> 
     Ok(RspRegionPayload {
         name,
         name_len: name_len as u8,
+    })
+}
+
+/// Decode an `RspDeviceInfo` payload.
+///
+/// Requires the full fixed-width [`RSP_DEVICE_INFO_PAYLOAD_LEN`] (trailing
+/// bytes are tolerated, as everywhere else in this module). Rejects a
+/// `board_len` past [`MAX_BOARD_SLUG_LEN`] and non-UTF-8 slug bytes with
+/// [`ProvError::BoardSlugInvalid`]. `protocol_version`/`flags` are returned
+/// verbatim: an unknown version or unknown flag bits are a caller-side
+/// interpretation question, never a decode failure.
+pub fn decode_rsp_device_info(payload: &[u8]) -> Result<RspDeviceInfoPayload, ProvError> {
+    if payload.len() < RSP_DEVICE_INFO_PAYLOAD_LEN {
+        return Err(ProvError::TruncatedPayload);
+    }
+    let board_len = payload[0] as usize;
+    if board_len > MAX_BOARD_SLUG_LEN {
+        return Err(ProvError::BoardSlugInvalid);
+    }
+    let mut board = [0u8; MAX_BOARD_SLUG_LEN];
+    board.copy_from_slice(&payload[1..1 + MAX_BOARD_SLUG_LEN]);
+    if core::str::from_utf8(&board[..board_len]).is_err() {
+        return Err(ProvError::BoardSlugInvalid);
+    }
+    Ok(RspDeviceInfoPayload {
+        board,
+        board_len: board_len as u8,
+        protocol_version: payload[1 + MAX_BOARD_SLUG_LEN],
+        flags: payload[2 + MAX_BOARD_SLUG_LEN],
     })
 }
 
@@ -2545,6 +2716,192 @@ mod tests {
         // 0x30 and 0x60 are retired and must not be reused (ADR-0002 §3).
         assert_ne!(FRAME_SET_REGION, 0x30);
         assert_ne!(FRAME_SET_REGION, 0x60);
+    }
+
+    // ── Device-info frames (board slug) ──────────────────────────────────────
+
+    #[test]
+    fn device_info_frame_ids_are_new_and_distinct() {
+        assert_eq!(FRAME_QUERY_DEVICE_INFO, 0x08);
+        assert_eq!(FRAME_RSP_DEVICE_INFO, 0x8F);
+        // The command range 0x01..=0x07 is taken and 0x8E is RSP_REGION, so
+        // 0x08/0x8F are the next free codes in each direction.
+        assert_eq!(FRAME_QUERY_REGION, 0x07);
+        assert_eq!(FRAME_RSP_REGION, 0x8E);
+        for claimed in [
+            FRAME_QUERY_STATUS,
+            FRAME_QUERY_CONTACTS,
+            FRAME_QUERY_CHANNELS,
+            FRAME_QUERY_ADVERT,
+            FRAME_QUERY_ROOMS,
+            FRAME_QUERY_LOCK,
+            FRAME_QUERY_REGION,
+            FRAME_ADD_CONTACT,
+            FRAME_DEL_CONTACT,
+            FRAME_ADD_CHANNEL,
+            FRAME_DEL_CHANNEL,
+            FRAME_ADD_ROOM,
+            FRAME_DEL_ROOM,
+            FRAME_SET_NOTIF_DEFAULTS,
+            FRAME_SET_PIN,
+            FRAME_SET_DEVICE_NAME,
+            FRAME_SET_LOCK_PIN,
+            FRAME_SET_LOCK_CONFIG,
+            FRAME_SET_REGION,
+            FRAME_COMMIT_PROVISIONING,
+            FRAME_EXPORT_HISTORY,
+            FRAME_CLEAR_HISTORY,
+            FRAME_RSP_OK,
+            FRAME_RSP_ERROR,
+            FRAME_RSP_STATUS,
+            FRAME_RSP_IDENTITY,
+            FRAME_RSP_HISTORY_ENTRY,
+            FRAME_RSP_HISTORY_DONE,
+            FRAME_RSP_CONTACT,
+            FRAME_RSP_CONTACTS_DONE,
+            FRAME_RSP_CHANNEL,
+            FRAME_RSP_CHANNELS_DONE,
+            FRAME_RSP_ADVERT,
+            FRAME_RSP_ROOM,
+            FRAME_RSP_ROOMS_DONE,
+            FRAME_RSP_LOCK,
+            FRAME_RSP_REGION,
+        ] {
+            assert_ne!(claimed, FRAME_QUERY_DEVICE_INFO);
+            assert_ne!(claimed, FRAME_RSP_DEVICE_INFO);
+        }
+        // Retired opcodes stay unclaimed (ADR-0002 §3).
+        assert_ne!(FRAME_QUERY_DEVICE_INFO, 0x30);
+        assert_ne!(FRAME_QUERY_DEVICE_INFO, 0x60);
+    }
+
+    #[test]
+    fn rsp_device_info_roundtrips_and_zero_pads() {
+        let payload = RspDeviceInfoPayload::new(
+            b"heltec-v4",
+            DEVICE_INFO_PROTOCOL_VERSION,
+            DEVICE_INFO_FLAG_HAS_DISPLAY | DEVICE_INFO_FLAG_BUZZER,
+        )
+        .expect("9-byte slug fits the fixed field");
+
+        let mut buf = [0xFFu8; 32];
+        let plen = encode_rsp_device_info(&payload, &mut buf).unwrap();
+        assert_eq!(plen, RSP_DEVICE_INFO_PAYLOAD_LEN);
+        assert_eq!(plen, 19, "board_len(1) + board(16) + version(1) + flags(1)");
+
+        // Wire layout: board_len(1) | board(16, zero-padded) | version(1) | flags(1).
+        assert_eq!(buf[0], 9);
+        assert_eq!(&buf[1..10], b"heltec-v4");
+        assert!(
+            buf[10..17].iter().all(|&b| b == 0),
+            "the board field must be zero-padded past board_len, got {:?}",
+            &buf[10..17]
+        );
+        assert_eq!(buf[17], DEVICE_INFO_PROTOCOL_VERSION);
+        assert_eq!(
+            buf[18],
+            DEVICE_INFO_FLAG_HAS_DISPLAY | DEVICE_INFO_FLAG_BUZZER
+        );
+
+        let decoded = decode_rsp_device_info(&buf[..plen]).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.board_slug(), "heltec-v4");
+        assert_eq!(decoded.board_len as usize, "heltec-v4".len());
+    }
+
+    #[test]
+    fn rsp_device_info_frame_roundtrip() {
+        let payload =
+            RspDeviceInfoPayload::new(b"tdeck-plus", DEVICE_INFO_PROTOCOL_VERSION, 0).unwrap();
+        let mut pbuf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+        let plen = encode_rsp_device_info(&payload, &mut pbuf).unwrap();
+        let mut fbuf = [0u8; 64];
+        let flen = encode_frame(FRAME_RSP_DEVICE_INFO, &pbuf[..plen], &mut fbuf);
+
+        let (ft, body) = decode_frame(&fbuf[..flen]).unwrap();
+        assert_eq!(ft, FRAME_RSP_DEVICE_INFO);
+        let decoded = decode_rsp_device_info(body).unwrap();
+        assert_eq!(decoded.board_slug(), "tdeck-plus");
+        assert_eq!(decoded.protocol_version, DEVICE_INFO_PROTOCOL_VERSION);
+        assert_eq!(decoded.flags, 0);
+    }
+
+    #[test]
+    fn rsp_device_info_encodes_a_full_width_slug() {
+        let slug = [b'a'; MAX_BOARD_SLUG_LEN];
+        let payload = RspDeviceInfoPayload::new(&slug, 1, 0).unwrap();
+        let mut buf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+        let plen = encode_rsp_device_info(&payload, &mut buf).unwrap();
+        assert_eq!(buf[0] as usize, MAX_BOARD_SLUG_LEN);
+        assert_eq!(&buf[1..1 + MAX_BOARD_SLUG_LEN], &slug[..]);
+        assert_eq!(decode_rsp_device_info(&buf[..plen]).unwrap(), payload);
+    }
+
+    #[test]
+    fn rsp_device_info_keeps_unknown_version_and_flags() {
+        // Unknown flags are preserved, never rejected: a future capability bit
+        // must be a compatible addition on an older host.
+        let payload = RspDeviceInfoPayload::new(b"heltec-v4", 0x7F, 0xFC).unwrap();
+        let mut buf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+        let plen = encode_rsp_device_info(&payload, &mut buf).unwrap();
+        let decoded = decode_rsp_device_info(&buf[..plen]).unwrap();
+        assert_eq!(decoded.protocol_version, 0x7F);
+        assert_eq!(decoded.flags, 0xFC);
+        assert_eq!(decoded.board_slug(), "heltec-v4");
+    }
+
+    #[test]
+    fn rsp_device_info_rejects_overlength_and_malformed_slugs() {
+        assert_eq!(
+            RspDeviceInfoPayload::new(&[b'a'; MAX_BOARD_SLUG_LEN + 1], 1, 0),
+            Err(ProvError::BoardSlugInvalid),
+            "a slug longer than the fixed field must fail closed, not truncate"
+        );
+        assert_eq!(
+            RspDeviceInfoPayload::new(&[0xFF, 0xFE], 1, 0),
+            Err(ProvError::BoardSlugInvalid)
+        );
+
+        // decode: truncated, overlong board_len, non-UTF-8 bytes.
+        assert_eq!(
+            decode_rsp_device_info(&[0u8; RSP_DEVICE_INFO_PAYLOAD_LEN - 1]),
+            Err(ProvError::TruncatedPayload)
+        );
+        let mut overlong = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+        overlong[0] = (MAX_BOARD_SLUG_LEN + 1) as u8;
+        assert_eq!(
+            decode_rsp_device_info(&overlong),
+            Err(ProvError::BoardSlugInvalid)
+        );
+        let mut malformed = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN];
+        malformed[0] = 2;
+        malformed[1] = 0xFF;
+        malformed[2] = 0xFE;
+        assert_eq!(
+            decode_rsp_device_info(&malformed),
+            Err(ProvError::BoardSlugInvalid)
+        );
+
+        // The encoder trusts an already-built payload only as far as its
+        // board_len; an out-of-range one is refused rather than overrunning.
+        let mut bad = RspDeviceInfoPayload::new(b"x", 1, 0).unwrap();
+        bad.board_len = (MAX_BOARD_SLUG_LEN + 1) as u8;
+        assert_eq!(
+            encode_rsp_device_info(&bad, &mut [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN]),
+            Err(ProvError::BoardSlugInvalid)
+        );
+    }
+
+    #[test]
+    fn rsp_device_info_tolerates_trailing_bytes_and_empty_slug() {
+        // Extra trailing bytes are tolerated (same convention as every other
+        // decode in this module), so a future longer payload stays readable.
+        let payload = RspDeviceInfoPayload::new(b"", 1, 0).unwrap();
+        let mut buf = [0u8; RSP_DEVICE_INFO_PAYLOAD_LEN + 4];
+        let plen = encode_rsp_device_info(&payload, &mut buf).unwrap();
+        let decoded = decode_rsp_device_info(&buf[..plen + 4]).unwrap();
+        assert_eq!(decoded.board_len, 0);
+        assert_eq!(decoded.board_slug(), "");
     }
 
     // ── CRC-16 sanity ────────────────────────────────────────────────────────

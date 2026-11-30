@@ -126,6 +126,25 @@ jobs:
         # WHATWG Streams globals. See the test file's own header for details.
         run: node site/provisioner/session.smoke.test.mjs
 
+      - name: diag-log.js formatting (timestamps, escaped text, hex, signals)
+        # Pure formatter for the opt-in diagnostic log — a user copies it
+        # back verbatim, so its exact shape is pinned here. See the test
+        # file's own header.
+        run: node --test site/provisioner/diag-log.test.mjs
+
+      - name: link-health.js decisions (re-enumeration / silence wording)
+        # Pure decision functions for the bounded-hang and re-enumeration
+        # guards: zero bytes + zero frames across the window, but never while
+        # a healthy session is merely idle. See the test file's own header.
+        run: node --test site/provisioner/link-health.test.mjs
+
+      - name: session.js bounded reads, re-enumeration detection and close discipline
+        # Fake-port coverage for the safety guards: a never-settling read()
+        # rejects within its bound, total silence stops retrying, failed
+        # connects reap the port, and disconnect() is idempotent. See the test
+        # file's own header.
+        run: node --test site/provisioner/session.link-health.test.mjs
+
       - name: contact-uri.js matches host/src/main.rs's url_encode + URI construction
         # Checked against the SAME fixtures as host/src/main.rs's own
         # #[cfg(test)] module — see the test file's own header.
