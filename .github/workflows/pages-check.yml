@@ -150,6 +150,16 @@ jobs:
         # #[cfg(test)] module — see the test file's own header.
         run: node site/provisioner/contact-uri.test.mjs
 
+      - name: channel-uri.js build/parse round-trip matches host/src/main.rs's channel share URI
+        # ADR-0019 §D9b: the channel share URI is a new format
+        # (meshcadet://channel/add?name=&secret=), so it needs its own
+        # guard. Reuses contact-uri.js's url_encode fixtures for the name
+        # side and pins the same golden strings as host/src/main.rs's
+        # channel_uri_golden_string / channel_uri_round_trips tests; also
+        # covers uppercase-hex rejection and both secret widths. See the
+        # test file's own header.
+        run: node site/provisioner/channel-uri.test.mjs
+
       - name: validation.js's hex/byte-length checks match host/src/main.rs's CLI parsers
         # site/provisioner/validation.js is the M2 write-form counterpart to
         # host/src/main.rs's `parse_32bytes_hex`/`parse_channel_secret_hex`/

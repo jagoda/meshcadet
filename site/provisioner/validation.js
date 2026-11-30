@@ -1,6 +1,6 @@
 // validation.js — input validation for the provisioner page's write forms
-// (add-contact / del-contact pubkey, add-channel / del-channel secret,
-// identity --set-name device name).
+// (add-contact / del-contact pubkey + name, add-channel / del-channel secret
+// + name, identity --set-name device name).
 //
 // DOM-free (like contact-uri.js) so it's testable under plain `node` via
 // validation.test.mjs — no `document`/`navigator` top-level side effects.
@@ -97,6 +97,54 @@ export function validateDeviceName(input) {
   const byteLen = new TextEncoder().encode(name).length;
   if (byteLen > MAX_NAME_LEN) {
     return { ok: false, error: `device name must be at most ${MAX_NAME_LEN} bytes (UTF-8); got ${byteLen} bytes` };
+  }
+  return { ok: true, name };
+}
+
+/**
+ * Validate a channel display name.
+ *
+ * `encodeAddChannel` clamps to `MAX_NAME_LEN` (32) bytes with
+ * `.subarray(0, MAX_NAME_LEN)` and the wire encoder does the same
+ * (`protocol::encode_add_channel`), so an over-long name used to be accepted
+ * by the form and silently cut on the wire — the browser input even
+ * advertised `maxlength="64"`, a CHARACTER cap at twice the real BYTE limit.
+ * Refuse instead of truncate, mirroring `validateDeviceName` above and
+ * `Cmd::Identity`'s own `MAX_NAME_LEN` check (`host/src/main.rs`): the wire
+ * encoder's clamp stays in place as defence in depth, but it is never what
+ * decides whether the name the operator sees is the name the device gets.
+ *
+ * A byte length, not a character count, so multi-byte UTF-8 names have a
+ * lower character ceiling. Empty is valid (channels may be unnamed; the
+ * device falls back to its own rendering).
+ *
+ * Returns `{ ok: true, name }` or `{ ok: false, error }`.
+ */
+export function validateChannelName(input) {
+  return validateName(input, "channel");
+}
+
+/**
+ * Validate a contact display name.
+ *
+ * Same defect, same fix as `validateChannelName`: `encodeAddContact`
+ * (and `protocol::encode_add_contact`) silently clamps to 32 bytes while
+ * the contact-name input advertised `maxlength="64"`. Refused, never
+ * truncated, with the byte count in the error.
+ *
+ * Returns `{ ok: true, name }` or `{ ok: false, error }`.
+ */
+export function validateContactName(input) {
+  return validateName(input, "contact");
+}
+
+// Shared body of validateChannelName/validateContactName — identical rule,
+// different field name in the error copy.
+function validateName(input, label) {
+  const name = input ?? "";
+  const byteLen = new TextEncoder().encode(name).length;
+  if (byteLen > MAX_NAME_LEN) {
+    return { ok: false, error: `${label} name must be at most ${MAX_NAME_LEN} bytes (UTF-8); got ${byteLen} bytes` };
   }
   return { ok: true, name };
 }

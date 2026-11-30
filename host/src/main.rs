@@ -211,6 +211,17 @@ enum Cmd {
         /// Every provisioned channel sends and receives.
         #[arg(long, action = ArgAction::SetTrue)]
         primary: bool,
+
+        /// Print a `meshcadet://channel/add?name=...&secret=...` share URI
+        /// after a successful add, for the device(s) that should join this
+        /// channel. Opt-in: the URI embeds the channel secret, exactly like
+        /// `--secret` on argv, so it is printed only here and never by
+        /// `list-channels`. It is deliberately NOT a MeshCore
+        /// `meshcore://contact/add` URI — a channel secret has no slot in
+        /// that upstream format (ADR-0019 §D9b); a MeshCore companion must
+        /// ignore the unknown `meshcadet://` scheme rather than mis-parse it.
+        #[arg(long = "share-uri", action = ArgAction::SetTrue)]
+        share_uri: bool,
     },
 
     /// Remove a channel from the device.
@@ -903,6 +914,7 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
             secret_stdin,
             name,
             primary,
+            share_uri,
         } => {
             let secret = resolve_channel_secret(
                 secret.as_deref(),
@@ -911,16 +923,35 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
                 secret_stdin,
             )?;
             let (sec, key_len) = parse_channel_secret_hex(&secret)?;
-            let name_bytes = name.as_deref().unwrap_or("").as_bytes().to_vec();
+            // Refuse an over-long name rather than let the wire encoder
+            // silently truncate it (ADR-0019 §D9 X-1). This runs BEFORE the
+            // write, so a refused invocation has no side effects.
+            let name_bytes = channel_name_bytes(name.as_deref())?;
             session.add_channel(&sec, key_len, primary, &name_bytes)?;
             println!(
                 "channel added: hash=0x{:02X} ({}bit, primary={}{})",
                 protocol::channel_hash_var(&sec[..key_len as usize]),
                 key_len as u32 * 8,
                 primary,
-                name.map(|n| format!(", name=\"{}\"", n))
+                name.as_deref()
+                    .map(|n| format!(", name=\"{}\"", n))
                     .unwrap_or_default()
             );
+            if share_uri {
+                // Canonical lowercase hex of the SIGNIFICANT bytes: 32 hex
+                // chars (128-bit) or 64 (256-bit), which is exactly the
+                // format `parse_channel_uri`/`validateChannelSecretHex`
+                // accept. The secret is the artifact, so this is an opt-in
+                // stdout surface like `add-room`'s URI, never a list column.
+                let secret_hex = hex::encode(&sec[..key_len as usize]);
+                let uri = build_channel_uri(name.as_deref().unwrap_or(""), &secret_hex);
+                println!("\nMeshCadet channel share URI:\n{}\n", uri);
+                println!(
+                    "This URI contains the channel secret — anyone who has it can read and write \
+                     this channel. It is a meshcadet:// URI, not a MeshCore contact/add URI; give \
+                     it only to the device(s) that should join."
+                );
+            }
         }
 
         Cmd::DelChannel {
@@ -1287,6 +1318,34 @@ fn parse_channel_secret_hex(s: &str) -> anyhow::Result<([u8; 32], u8)> {
     }
 }
 
+/// Validate `add-channel`'s display name against the wire format's byte
+/// budget, refusing rather than truncating.
+///
+/// `protocol::encode_add_channel` clamps to `MAX_NAME_LEN` (32) bytes
+/// (`protocol/src/provisioning.rs:846`), and `encodeAddChannel`
+/// (`site/provisioner/codec.js`) does the same — so before this check a
+/// 40-byte name was accepted by the CLI, sent, and silently stored as its
+/// first 32 bytes. That clamp stays in place as defence in depth; it is
+/// never what decides whether the name the operator typed is the name the
+/// device gets. Mirrors `Cmd::Identity`'s `set_name` check (this repo's one
+/// pre-existing place that refuses instead of truncating), and the browser's
+/// `validateChannelName` (`site/provisioner/validation.js`) uses the same
+/// byte rule and the same error wording.
+///
+/// A byte length, not a character count, so a multi-byte UTF-8 name has a
+/// lower character ceiling. `None`/empty is valid (channels may be unnamed).
+fn channel_name_bytes(name: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let bytes = name.unwrap_or("").as_bytes();
+    if bytes.len() > protocol::provisioning::MAX_NAME_LEN {
+        anyhow::bail!(
+            "channel name must be at most {} bytes (UTF-8); got {} bytes",
+            protocol::provisioning::MAX_NAME_LEN,
+            bytes.len()
+        );
+    }
+    Ok(bytes.to_vec())
+}
+
 /// Floor-raiser for [`parse_channel_secret_hex`]: flags obviously
 /// low-entropy secret bytes with a stderr warning.
 ///
@@ -1636,6 +1695,99 @@ fn build_room_add_uri(name: &str, pubkey_hex: &str) -> String {
     )
 }
 
+/// Build the MeshCadet channel share URI from a display name and a
+/// hex-encoded secret.
+///
+/// `meshcadet://channel/add?name=<pct-encoded>&secret=<32-or-64-lowercase-hex>`
+///
+/// Mirrors [`build_room_add_uri`]'s shape: same argument order (name first),
+/// the same [`url_encode`] for the name, and the same plain concatenation.
+/// Three deliberate differences from the MeshCore URI, all ADR-0019 §D9b:
+///
+/// - **Scheme.** `meshcadet://`, not `meshcore://` — a MeshCore companion must
+///   ignore the unknown scheme rather than parse a MeshCadet channel invite as
+///   one of its own `contact/add` URIs (which is why [`parse_contact_uri`]
+///   stays untouched).
+/// - **A `secret` parameter exists.** A channel secret is the membership token
+///   itself (128/256 bits, unspeakable); unlike a room guest password it has
+///   no out-of-band channel that is not the same artifact.
+/// - **No `bits` and no `primary`/`default`.** The hex length already encodes
+///   128 vs 256 bit, and the default channel is each device's local policy —
+///   a share URI must not silently re-point the recipient's default.
+///
+/// The secret is lowercased here so the printed URI is the format both
+/// consumers require (`parse_channel_uri` below and `validateChannelSecretHex`
+/// in the browser); it is still the same key, just canonicalized.
+fn build_channel_uri(name: &str, secret_hex: &str) -> String {
+    format!(
+        "meshcadet://channel/add?name={}&secret={}",
+        url_encode(name),
+        secret_hex.to_ascii_lowercase(),
+    )
+}
+
+/// A decoded `meshcadet://channel/add` URI — the round-trip counterpart to
+/// [`build_channel_uri`].
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedChannelUri {
+    name: String,
+    secret_hex: String,
+}
+
+/// Parse a `meshcadet://channel/add?name=...&secret=...` URI.
+///
+/// Query parameters may appear in any order; an unrecognized parameter is
+/// silently ignored rather than erroring (the same tolerance policy
+/// [`parse_contact_uri`] applies). Unlike a room URI this parser REFUSES,
+/// never normalizes: the secret must be lowercase hex of exactly 32 or 64
+/// characters. Uppercase is rejected because the format is stated as
+/// lowercase — accepting both would make one channel shareable in two
+/// byte-different strings.
+///
+/// Not wired to a user-facing host command in this ADR; the browser side
+/// (`site/provisioner/channel-uri.js`) has the matching parser, and both are
+/// covered by round-trip tests.
+#[allow(dead_code)]
+fn parse_channel_uri(uri: &str) -> anyhow::Result<ParsedChannelUri> {
+    let rest = uri
+        .strip_prefix("meshcadet://channel/add?")
+        .ok_or_else(|| anyhow::anyhow!("not a meshcadet://channel/add URI: {uri}"))?;
+
+    let mut name = None;
+    let mut secret_hex = None;
+    for pair in rest.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("malformed query parameter: {pair}"))?;
+        match key {
+            "name" => name = Some(url_decode(value)?),
+            "secret" => secret_hex = Some(value.to_string()),
+            _ => {} // unrecognized parameter — ignored, not an error
+        }
+    }
+    let name = name.ok_or_else(|| anyhow::anyhow!("missing name parameter"))?;
+    let secret_hex = secret_hex.ok_or_else(|| anyhow::anyhow!("missing secret parameter"))?;
+    if !secret_hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        anyhow::bail!(
+            "secret must be lowercase hex characters only (0-9, a-f); got {secret_hex:?}"
+        );
+    }
+    if secret_hex.len() != 32 && secret_hex.len() != 64 {
+        anyhow::bail!(
+            "secret must be 32 hex characters (128-bit) or 64 hex characters (256-bit); got {}",
+            secret_hex.len()
+        );
+    }
+    Ok(ParsedChannelUri { name, secret_hex })
+}
+
 /// Percent-encode a string for use as a URI query-component value (RFC 3986).
 ///
 /// Leaves the "unreserved" set (`A-Z a-z 0-9 - _ . ~`) intact and percent-encodes
@@ -1853,9 +2005,10 @@ fn format_battery_held_raw_mv(s: &protocol::provisioning::RspStatusPayload) -> S
 mod tests {
     use super::url_encode;
     use super::{
-        build_contact_add_uri, build_room_add_uri, format_battery, format_battery_held_raw_mv,
-        format_battery_level, format_battery_raw_mv, format_gps_clock, format_gps_coords,
-        format_gps_fix, generate_channel_secret_hex, parse_channel_secret_hex, parse_contact_uri,
+        build_channel_uri, build_contact_add_uri, build_room_add_uri, channel_name_bytes,
+        format_battery, format_battery_held_raw_mv, format_battery_level, format_battery_raw_mv,
+        format_gps_clock, format_gps_coords, format_gps_fix, generate_channel_secret_hex,
+        parse_channel_secret_hex, parse_channel_uri, parse_contact_uri,
         password_truncation_warning, resolve_admin_pin, resolve_channel_secret,
         resolve_guest_password, validate_lock_pin, validate_lock_timeout,
         weak_secret_pattern_warning, Cli, Cmd, SecretBits,
@@ -2236,6 +2389,194 @@ mod tests {
     #[test]
     fn parse_contact_uri_rejects_missing_required_param() {
         assert!(parse_contact_uri("meshcore://contact/add?name=x&type=1").is_err());
+    }
+
+    // ── Channel URI (ADR-0019 §D9b) ───────────────────────────────────────────
+
+    /// Golden-string test pinning the channel URI's exact byte output:
+    /// `meshcadet://` scheme (not `meshcore://`), name first, lowercase
+    /// secret, no `bits`/`primary` parameter. Must match
+    /// channel-uri.test.mjs's `channel_uri_golden_string` fixture exactly.
+    #[test]
+    fn channel_uri_golden_string() {
+        let uri = build_channel_uri("Family", &"ab".repeat(32));
+        assert_eq!(
+            uri,
+            "meshcadet://channel/add?name=Family&secret=abababababababababababababababababababababababababababababababab"
+        );
+        assert!(uri.starts_with("meshcadet://channel/add?"));
+        assert!(
+            !uri.starts_with("meshcore://"),
+            "must not be a MeshCore URI"
+        );
+    }
+
+    #[test]
+    fn channel_uri_round_trips_through_the_host_cli_parser() {
+        let secret_hex = "cd".repeat(16); // 128-bit
+        let uri = build_channel_uri("Mom & Dad's Channel", &secret_hex);
+        assert_eq!(
+            uri,
+            "meshcadet://channel/add?name=Mom%20%26%20Dad%27s%20Channel&secret=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        );
+        let parsed = parse_channel_uri(&uri).expect("channel URI must parse");
+        assert_eq!(parsed.name, "Mom & Dad's Channel");
+        assert_eq!(parsed.secret_hex, secret_hex);
+    }
+
+    #[test]
+    fn channel_uri_round_trips_multibyte_utf8_name() {
+        for name in ["Café", "家族", "Scouts 🏕"] {
+            let uri = build_channel_uri(name, &"0f".repeat(32));
+            let parsed = parse_channel_uri(&uri).expect("multibyte channel URI must parse");
+            assert_eq!(parsed.name, name);
+            assert_eq!(parsed.secret_hex, "0f".repeat(32));
+        }
+    }
+
+    /// An empty name is legal (channels may be unnamed) and round-trips as
+    /// `name=` with an empty value.
+    #[test]
+    fn channel_uri_round_trips_empty_name() {
+        let uri = build_channel_uri("", &"11".repeat(16));
+        assert_eq!(
+            uri,
+            "meshcadet://channel/add?name=&secret=11111111111111111111111111111111"
+        );
+        assert_eq!(parse_channel_uri(&uri).unwrap().name, "");
+    }
+
+    /// The builder canonicalizes an uppercase secret to lowercase; the
+    /// parser then accepts its own output.
+    #[test]
+    fn channel_uri_builder_lowercases_the_secret() {
+        let uri = build_channel_uri("Family", &"AB".repeat(32));
+        assert!(
+            uri.ends_with(&"ab".repeat(32)),
+            "builder output must be lowercase: {uri}"
+        );
+        parse_channel_uri(&uri).expect("lowercased output must parse");
+    }
+
+    #[test]
+    fn parse_channel_uri_accepts_both_secret_widths() {
+        let short = parse_channel_uri(&format!(
+            "meshcadet://channel/add?name=x&secret={}",
+            "0f".repeat(16)
+        ))
+        .unwrap();
+        assert_eq!(
+            short.secret_hex.len(),
+            32,
+            "32-hex (128-bit) secret accepted"
+        );
+        let long = parse_channel_uri(&format!(
+            "meshcadet://channel/add?name=x&secret={}",
+            "0f".repeat(32)
+        ))
+        .unwrap();
+        assert_eq!(
+            long.secret_hex.len(),
+            64,
+            "64-hex (256-bit) secret accepted"
+        );
+    }
+
+    #[test]
+    fn parse_channel_uri_tolerates_query_param_order_and_ignores_unknown_params() {
+        let parsed = parse_channel_uri(&format!(
+            "meshcadet://channel/add?secret={}&extra=1&name=Z",
+            "ab".repeat(32)
+        ))
+        .unwrap();
+        assert_eq!(parsed.name, "Z");
+        assert_eq!(parsed.secret_hex, "ab".repeat(32));
+    }
+
+    #[test]
+    fn parse_channel_uri_rejects_uppercase_secret() {
+        let upper = format!("meshcadet://channel/add?name=x&secret={}", "AB".repeat(32));
+        let err = parse_channel_uri(&upper).expect_err("uppercase hex must be rejected");
+        assert!(
+            err.to_string().contains("lowercase"),
+            "error must say lowercase: {err}"
+        );
+        let mixed = format!("meshcadet://channel/add?name=x&secret={}", "aB".repeat(32));
+        assert!(
+            parse_channel_uri(&mixed).is_err(),
+            "mixed-case hex must be rejected"
+        );
+    }
+
+    #[test]
+    fn parse_channel_uri_rejects_wrong_scheme_or_path() {
+        let secret = "ab".repeat(32);
+        assert!(
+            parse_channel_uri(&format!("meshcore://channel/add?name=x&secret={secret}")).is_err()
+        );
+        assert!(
+            parse_channel_uri(&format!("meshcadet://contact/add?name=x&secret={secret}")).is_err()
+        );
+        assert!(parse_channel_uri(&format!(
+            "meshcore://contact/add?name=x&public_key={secret}&type=1"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn parse_channel_uri_rejects_missing_required_params_and_bad_lengths() {
+        assert!(parse_channel_uri(&format!(
+            "meshcadet://channel/add?secret={}",
+            "ab".repeat(32)
+        ))
+        .is_err());
+        assert!(parse_channel_uri("meshcadet://channel/add?name=x").is_err());
+        assert!(parse_channel_uri(&format!(
+            "meshcadet://channel/add?name=x&secret={}",
+            "ab".repeat(15)
+        ))
+        .is_err());
+        assert!(parse_channel_uri(&format!(
+            "meshcadet://channel/add?name=x&secret={}",
+            "ab".repeat(33)
+        ))
+        .is_err());
+    }
+
+    // ── Channel/contact name-length refusal (ADR-0019 §D9 X-1) ───────────────
+
+    #[test]
+    fn channel_name_bytes_accepts_exactly_32_ascii_bytes() {
+        let bytes = channel_name_bytes(Some(&"a".repeat(32))).expect("32 bytes must be accepted");
+        assert_eq!(bytes.len(), 32);
+    }
+
+    #[test]
+    fn channel_name_bytes_refuses_33_ascii_bytes() {
+        let err = channel_name_bytes(Some(&"a".repeat(33)))
+            .expect_err("33 bytes must be refused, never truncated");
+        assert_eq!(
+            err.to_string(),
+            "channel name must be at most 32 bytes (UTF-8); got 33 bytes"
+        );
+    }
+
+    /// The limit is BYTES, not characters: 16 two-byte characters is exactly
+    /// 32 bytes and accepted; 17 is 34 bytes and refused.
+    #[test]
+    fn channel_name_bytes_counts_utf8_bytes_not_characters() {
+        assert!(channel_name_bytes(Some(&"é".repeat(16))).is_ok());
+        let err = channel_name_bytes(Some(&"é".repeat(17))).expect_err("34 bytes must be refused");
+        assert!(err.to_string().contains("got 34 bytes"), "{err}");
+        // 30 ASCII + one 3-byte character = 33 bytes.
+        let mixed = format!("{}家", "a".repeat(30));
+        assert!(channel_name_bytes(Some(&mixed)).is_err());
+    }
+
+    #[test]
+    fn channel_name_bytes_accepts_empty_and_absent_names() {
+        assert_eq!(channel_name_bytes(None).unwrap(), Vec::<u8>::new());
+        assert_eq!(channel_name_bytes(Some("")).unwrap(), Vec::<u8>::new());
     }
 
     // ── Guest-password resolution (add-room) ──────────────────────────────────
