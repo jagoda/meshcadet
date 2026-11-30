@@ -71,6 +71,7 @@ import {
   decodeRspRoom,
   decodeRspRegion,
   decodeRspDeviceInfo,
+  decodeRspNotifDefaults,
   decodeRspHistoryEntry,
   decodeRspAdvert,
   encodeAddContact,
@@ -94,6 +95,7 @@ import {
   FRAME_QUERY_ROOMS,
   FRAME_QUERY_REGION,
   FRAME_QUERY_DEVICE_INFO,
+  FRAME_QUERY_NOTIF_DEFAULTS,
   FRAME_ADD_CONTACT,
   FRAME_DEL_CONTACT,
   FRAME_ADD_CHANNEL,
@@ -125,6 +127,7 @@ import {
   FRAME_RSP_LOCK,
   FRAME_RSP_REGION,
   FRAME_RSP_DEVICE_INFO,
+  FRAME_RSP_NOTIF_DEFAULTS,
   MAX_RSP_HISTORY_ENTRY_PAYLOAD,
   MAX_ADVERT_CARD_LEN,
 } from "./codec.js";
@@ -241,8 +244,11 @@ const ALL_RSP_FRAME_TYPES = new Set([
   // The optional device-info reply is bounded by a SHORT probe budget
   // (`queryDeviceInfo`), so a device slow enough to miss that budget can
   // still answer just after it — that late reply must be tolerated as a
-  // stray rather than hard-failing the next command.
+  // stray rather than hard-failing the next command. The optional
+  // notification-defaults reply (`queryNotifDefaults`) shares that short
+  // budget and therefore that stray tolerance.
   FRAME_RSP_DEVICE_INFO,
+  FRAME_RSP_NOTIF_DEFAULTS,
 ]);
 
 /**
@@ -1314,6 +1320,46 @@ export class ProvisionerSession {
   /** Set notification defaults (visual/audible). Mirrors `Session::set_notif_defaults`. */
   async setNotifDefaults(visual, audible) {
     await this.#exclusive(() => this.#sendAndExpectOk(FRAME_SET_NOTIF_DEFAULTS, encodeSetNotifDefaults(visual, audible)));
+  }
+
+  /**
+   * Query the device's CURRENT notification defaults (visual/audible).
+   * Sends `FRAME_QUERY_NOTIF_DEFAULTS` (empty payload) and expects a single
+   * `FRAME_RSP_NOTIF_DEFAULTS` back, decoded with the SAME
+   * `visual(1) | audible(1)` layout `setNotifDefaults` writes — so a pair
+   * written through this session reads back identically.
+   *
+   * Read-back counterpart to `setNotifDefaults`; before this pair existed the
+   * page could only write, and had to render both checkboxes unchecked.
+   *
+   * OPTIONAL FRAME, SHORT BUDGET: firmware that predates it answers silence on
+   * a provisioned device (and `RSP_ERROR` on the unprovisioned server), so
+   * this call is bounded by the same short optional-probe budget as
+   * `queryDeviceInfo()` — never the session's full `RETRY_TOTAL_MS`, which
+   * would make every read against an older device look hung. Callers treat a
+   * rejection as "defaults unknown (firmware predates the query)", never as
+   * "both defaults are false" — see `provisioner.js`'s `renderNotifDefaults`
+   * and `notif-defaults.js`'s `resolveNotifDefaultsState`.
+   */
+  async queryNotifDefaults() {
+    return this.#exclusive(async () => {
+      const { frameType, payload } = await this.#sendRecvWithRetry(
+        FRAME_QUERY_NOTIF_DEFAULTS,
+        new Uint8Array(0),
+        (ft) => ft === FRAME_RSP_NOTIF_DEFAULTS,
+        "QUERY_NOTIF_DEFAULTS's RSP_NOTIF_DEFAULTS",
+        { attemptMs: DEVICE_INFO_ATTEMPT_MS, totalMs: DEVICE_INFO_TOTAL_MS }
+      );
+      if (frameType === FRAME_RSP_NOTIF_DEFAULTS) {
+        return decodeRspNotifDefaults(payload);
+      }
+      if (frameType === FRAME_RSP_ERROR) {
+        throw deviceErrorFrom(payload);
+      }
+      throw new Error(
+        `unexpected response 0x${hex2(frameType)} to QUERY_NOTIF_DEFAULTS (expected RSP_NOTIF_DEFAULTS 0x${hex2(FRAME_RSP_NOTIF_DEFAULTS)})`
+      );
+    });
   }
 
   /**

@@ -215,6 +215,31 @@ pub const FRAME_QUERY_REGION: u8 = 0x07;
 ///   provisioner can report the board the user actually flashed.
 pub const FRAME_QUERY_DEVICE_INFO: u8 = 0x08;
 
+/// Query the device's CURRENT notification defaults (visual + audible).
+/// Payload: empty. The device replies [`FRAME_RSP_NOTIF_DEFAULTS`], whose
+/// payload is [`NotifDefaultsPayload`] — the *identical* `visual(1) |
+/// audible(1)` encoding [`FRAME_SET_NOTIF_DEFAULTS`] carries, decoded by the
+/// same function.
+///
+/// Read-back counterpart to [`FRAME_SET_NOTIF_DEFAULTS`], which was
+/// write-only: a provisioner could push defaults but never display the ones
+/// already stored, so its checkboxes always started unchecked.
+///
+/// Code allocation: `0x09` is the next free command code — the query block
+/// runs `0x01..=0x08` (`STATUS`, `CONTACTS`, `CHANNELS`, `ADVERT`, `ROOMS`,
+/// `LOCK`, `REGION`, `DEVICE_INFO`) with nothing at `0x09`; the next command
+/// after that is `0x10` (`ADD_CONTACT`).
+///
+/// Deliberately a dedicated query/response pair rather than a new field on
+/// the frozen [`RspStatusPayload`] (ADR-0002 §3), mirroring
+/// [`FRAME_QUERY_LOCK`]/[`FRAME_QUERY_REGION`]/[`FRAME_QUERY_DEVICE_INFO`].
+/// Like the device-info pair, the reply is OPTIONAL for a host to ask for:
+/// firmware that predates this frame answers silence once provisioned
+/// (`admin_server`'s unknown-frame arm emits no reply), so a client must
+/// probe with a short budget and degrade to "unknown" rather than treating
+/// silence as a failed session — never as "both flags are off".
+pub const FRAME_QUERY_NOTIF_DEFAULTS: u8 = 0x09;
+
 /// Add a contact entry.
 pub const FRAME_ADD_CONTACT: u8 = 0x10;
 /// Delete a contact entry by pubkey.
@@ -359,9 +384,24 @@ pub const FRAME_RSP_REGION: u8 = 0x8E;
 /// [`RspDeviceInfoPayload`] — the static board slug the image itself carries
 /// in `esp_app_desc.version`, a device-info protocol version, and capability
 /// flags. Always the full [`RSP_DEVICE_INFO_PAYLOAD_LEN`] bytes, whatever the
-/// slug's length. (0x8E is `RSP_REGION`; 0x8F is the next free response
-/// code.)
+/// slug's length. (0x8E is `RSP_REGION`; 0x8F was the next free response code
+/// when this pair was added — [`FRAME_RSP_NOTIF_DEFAULTS`] (0x90) now
+/// follows it.)
 pub const FRAME_RSP_DEVICE_INFO: u8 = 0x8F;
+
+/// Response: answer to [`FRAME_QUERY_NOTIF_DEFAULTS`]. Payload:
+/// [`NotifDefaultsPayload`] — `visual(1) | audible(1)`, the same encoding
+/// [`FRAME_SET_NOTIF_DEFAULTS`] carries (see [`encode_rsp_notif_defaults`],
+/// which delegates to [`encode_set_notif_defaults`] so the two can never
+/// drift). Both firmware servers answer: `admin_server` from the live
+/// `ProvisionedConfig` it also writes on `SET_NOTIF_DEFAULTS` (the config-store
+/// struct in `firmware-core`), and `provisioning_server` from the staged config
+/// a `SET_NOTIF_DEFAULTS` in the same session updated.
+///
+/// Code allocation: `0x90` is the next free response code — the response
+/// block runs contiguously `0x80..=0x8F`, ending at
+/// [`FRAME_RSP_DEVICE_INFO`], and nothing else claims `0x90`.
+pub const FRAME_RSP_NOTIF_DEFAULTS: u8 = 0x90;
 
 // ── Error type ────────────────────────────────────────────────────────────────
 
@@ -485,7 +525,11 @@ pub struct DelRoomPayload {
     pub pubkey: [u8; 32],
 }
 
-/// Payload for `FRAME_SET_NOTIF_DEFAULTS`.
+/// Payload for `FRAME_SET_NOTIF_DEFAULTS` and `FRAME_RSP_NOTIF_DEFAULTS`.
+///
+/// One struct, one encoding, both directions: the query answer IS the write
+/// payload, so "what I just set" and "what the device reports" cannot
+/// disagree about shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotifDefaultsPayload {
     /// Enable visual notifications (screen flash / LED) on message receipt.
@@ -1020,6 +1064,16 @@ pub fn encode_set_notif_defaults(visual: bool, audible: bool, out: &mut [u8]) ->
     2
 }
 
+/// Encode an `RspNotifDefaults` payload (answer to
+/// [`FRAME_QUERY_NOTIF_DEFAULTS`]).  Returns bytes written (always 2).
+///
+/// Wire layout: `visual(1) | audible(1)` — literally [`encode_set_notif_defaults`]
+/// delegated, not re-implemented: the read-back and the write it echoes are
+/// one encoding by construction.
+pub fn encode_rsp_notif_defaults(payload: &NotifDefaultsPayload, out: &mut [u8]) -> usize {
+    encode_set_notif_defaults(payload.visual, payload.audible, out)
+}
+
 /// Encode a `SetPin` payload.  Returns bytes written.
 ///
 /// Wire layout: `pin_len(1) | pin(pin_len)`
@@ -1382,6 +1436,16 @@ pub fn decode_set_notif_defaults(payload: &[u8]) -> Result<NotifDefaultsPayload,
         visual: payload[0] != 0,
         audible: payload[1] != 0,
     })
+}
+
+/// Decode an `RspNotifDefaults` payload (answer to
+/// [`FRAME_QUERY_NOTIF_DEFAULTS`]).
+///
+/// Wire layout: `visual(1) | audible(1)` — [`decode_set_notif_defaults`]
+/// delegated, so a value that survived a `SET_NOTIF_DEFAULTS` round trip is
+/// byte-identical to the one this returns.
+pub fn decode_rsp_notif_defaults(payload: &[u8]) -> Result<NotifDefaultsPayload, ProvError> {
+    decode_set_notif_defaults(payload)
 }
 
 /// Decode a `SetPin` payload.
@@ -2069,7 +2133,7 @@ mod tests {
         assert_eq!(decode_rsp_room(&payload), Err(ProvError::TruncatedPayload));
     }
 
-    // ── SetNotifDefaults roundtrip ───────────────────────────────────────────
+    // ── SetNotifDefaults / Query+RspNotifDefaults roundtrips ─────────────────
 
     #[test]
     fn set_notif_defaults_roundtrip() {
@@ -2079,6 +2143,138 @@ mod tests {
         let decoded = decode_set_notif_defaults(&payload_buf[..plen]).unwrap();
         assert!(decoded.visual);
         assert!(!decoded.audible);
+    }
+
+    #[test]
+    fn query_notif_defaults_frame_roundtrip() {
+        let mut buf = [0u8; 16];
+        let n = encode_frame(FRAME_QUERY_NOTIF_DEFAULTS, &[], &mut buf);
+        let (ft, payload) = decode_frame(&buf[..n]).unwrap();
+        assert_eq!(ft, FRAME_QUERY_NOTIF_DEFAULTS);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn rsp_notif_defaults_frame_roundtrip() {
+        for (visual, audible) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut payload_buf = [0u8; 8];
+            let plen = encode_rsp_notif_defaults(
+                &NotifDefaultsPayload { visual, audible },
+                &mut payload_buf,
+            );
+            assert_eq!(plen, 2);
+
+            let mut frame_buf = [0u8; 16];
+            let n = encode_frame(
+                FRAME_RSP_NOTIF_DEFAULTS,
+                &payload_buf[..plen],
+                &mut frame_buf,
+            );
+            let (ft, payload) = decode_frame(&frame_buf[..n]).unwrap();
+            assert_eq!(ft, FRAME_RSP_NOTIF_DEFAULTS);
+
+            let decoded = decode_rsp_notif_defaults(payload).unwrap();
+            assert_eq!(decoded, NotifDefaultsPayload { visual, audible });
+        }
+    }
+
+    #[test]
+    fn rsp_notif_defaults_reuses_the_set_payload_byte_for_byte() {
+        // The query answer must not invent a second encoding: encode the same
+        // pair both ways and require identical bytes, then decode each with
+        // the other's decoder.
+        for (visual, audible) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut set_buf = [0u8; 8];
+            let set_len = encode_set_notif_defaults(visual, audible, &mut set_buf);
+            let mut rsp_buf = [0u8; 8];
+            let rsp_len =
+                encode_rsp_notif_defaults(&NotifDefaultsPayload { visual, audible }, &mut rsp_buf);
+            assert_eq!(set_len, rsp_len);
+            assert_eq!(&set_buf[..set_len], &rsp_buf[..rsp_len]);
+            assert_eq!(
+                decode_rsp_notif_defaults(&set_buf[..set_len])
+                    .unwrap()
+                    .visual,
+                visual
+            );
+            assert_eq!(
+                decode_set_notif_defaults(&rsp_buf[..rsp_len])
+                    .unwrap()
+                    .audible,
+                audible
+            );
+        }
+    }
+
+    #[test]
+    fn decode_rsp_notif_defaults_rejects_a_truncated_payload() {
+        assert_eq!(
+            decode_rsp_notif_defaults(&[]),
+            Err(ProvError::TruncatedPayload)
+        );
+        assert_eq!(
+            decode_rsp_notif_defaults(&[1]),
+            Err(ProvError::TruncatedPayload)
+        );
+        // Trailing bytes are tolerated, same convention as every decoder here.
+        assert!(decode_rsp_notif_defaults(&[1, 0, 0xFF]).is_ok());
+    }
+
+    #[test]
+    fn notif_defaults_frame_ids_are_new_and_distinct() {
+        assert_eq!(FRAME_QUERY_NOTIF_DEFAULTS, 0x09);
+        assert_eq!(FRAME_RSP_NOTIF_DEFAULTS, 0x90);
+        // 0x09 is the next free command code after QUERY_DEVICE_INFO (0x08,
+        // with the query block running 0x01..=0x08) and 0x90 is the next free
+        // response code after RSP_DEVICE_INFO (0x8F, response block
+        // 0x80..=0x8F). Check the whole table in both directions.
+        for claimed in [
+            FRAME_QUERY_STATUS,
+            FRAME_QUERY_CONTACTS,
+            FRAME_QUERY_CHANNELS,
+            FRAME_QUERY_ADVERT,
+            FRAME_QUERY_ROOMS,
+            FRAME_QUERY_LOCK,
+            FRAME_QUERY_REGION,
+            FRAME_QUERY_DEVICE_INFO,
+            FRAME_ADD_CONTACT,
+            FRAME_DEL_CONTACT,
+            FRAME_ADD_CHANNEL,
+            FRAME_DEL_CHANNEL,
+            FRAME_ADD_ROOM,
+            FRAME_DEL_ROOM,
+            FRAME_SET_NOTIF_DEFAULTS,
+            FRAME_SET_PIN,
+            FRAME_SET_DEVICE_NAME,
+            FRAME_SET_LOCK_PIN,
+            FRAME_SET_LOCK_CONFIG,
+            FRAME_SET_REGION,
+            FRAME_COMMIT_PROVISIONING,
+            FRAME_EXPORT_HISTORY,
+            FRAME_CLEAR_HISTORY,
+            FRAME_RSP_OK,
+            FRAME_RSP_ERROR,
+            FRAME_RSP_STATUS,
+            FRAME_RSP_IDENTITY,
+            FRAME_RSP_HISTORY_ENTRY,
+            FRAME_RSP_HISTORY_DONE,
+            FRAME_RSP_CONTACT,
+            FRAME_RSP_CONTACTS_DONE,
+            FRAME_RSP_CHANNEL,
+            FRAME_RSP_CHANNELS_DONE,
+            FRAME_RSP_ADVERT,
+            FRAME_RSP_ROOM,
+            FRAME_RSP_ROOMS_DONE,
+            FRAME_RSP_LOCK,
+            FRAME_RSP_REGION,
+            FRAME_RSP_DEVICE_INFO,
+        ] {
+            assert_ne!(claimed, FRAME_QUERY_NOTIF_DEFAULTS);
+            assert_ne!(claimed, FRAME_RSP_NOTIF_DEFAULTS);
+        }
+        // Retired opcodes stay unclaimed (ADR-0002 §3).
+        assert_ne!(FRAME_QUERY_NOTIF_DEFAULTS, 0x30);
+        assert_ne!(FRAME_QUERY_NOTIF_DEFAULTS, 0x60);
     }
 
     // ── SetPin roundtrip ─────────────────────────────────────────────────────

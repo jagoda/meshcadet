@@ -97,6 +97,21 @@ export const FRAME_QUERY_REGION = 0x07;
  * as a failed session — see `session.js`'s `queryDeviceInfo()`.
  */
 export const FRAME_QUERY_DEVICE_INFO = 0x08;
+/**
+ * Query the device's CURRENT notification defaults (`visual` + `audible`).
+ * Payload: empty. The device replies `FRAME_RSP_NOTIF_DEFAULTS`.
+ *
+ * Read-back counterpart to `FRAME_SET_NOTIF_DEFAULTS` (which was write-only),
+ * carrying the SAME `visual(1) | audible(1)` payload — one encoding, both
+ * directions. Code `0x09` is the next free command code (the query block runs
+ * `0x01..=0x08`; the next command after is `0x10`).
+ *
+ * OPTIONAL frame, like `FRAME_QUERY_DEVICE_INFO`: firmware that predates it
+ * answers silence once provisioned, so callers must probe with a short budget
+ * and degrade to "unknown" — never render silence as "both flags are off".
+ * See `session.js`'s `queryNotifDefaults()`.
+ */
+export const FRAME_QUERY_NOTIF_DEFAULTS = 0x09;
 
 export const FRAME_ADD_CONTACT = 0x10;
 export const FRAME_DEL_CONTACT = 0x11;
@@ -204,6 +219,15 @@ export const FRAME_RSP_REGION = 0x8e;
  * never rejected.
  */
 export const FRAME_RSP_DEVICE_INFO = 0x8f;
+
+/**
+ * Response: answer to `FRAME_QUERY_NOTIF_DEFAULTS`. Payload:
+ * `visual(1) | audible(1)` — byte-for-byte the same layout
+ * `FRAME_SET_NOTIF_DEFAULTS` carries (one struct, both directions). Code
+ * `0x90` is the next free response code (the response block runs
+ * `0x80..=0x8f`).
+ */
+export const FRAME_RSP_NOTIF_DEFAULTS = 0x90;
 
 // ── Screen-lock constants (mirrors provisioning.rs's "Screen-lock
 //    constants") ────────────────────────────────────────────────────────────
@@ -584,6 +608,26 @@ function requireLen(payload, min) {
   if (payload.length < min) {
     throw new ProvError("TruncatedPayload");
   }
+}
+
+/**
+ * Decode an `RspNotifDefaults` payload (answer to
+ * `FRAME_QUERY_NOTIF_DEFAULTS`). Wire layout: `visual(1) | audible(1)` —
+ * identical to the `SetNotifDefaults` payload, so a pair encoded by
+ * `encodeSetNotifDefaults` decodes through this (and vice versa) by
+ * construction.
+ *
+ * A truncated payload is a `TruncatedPayload` error, never a silent
+ * `{ visual: false, audible: false }`: "the device says both are off" and
+ * "the device's answer was unreadable" are different facts, and only the
+ * caller (see `notif-defaults.js`) can decide how to present the second.
+ */
+export function decodeRspNotifDefaults(payload) {
+  requireLen(payload, 2);
+  return {
+    visual: payload[0] !== 0,
+    audible: payload[1] !== 0,
+  };
 }
 
 /**

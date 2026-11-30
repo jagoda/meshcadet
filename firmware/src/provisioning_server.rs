@@ -35,11 +35,11 @@ use esp_idf_svc::nvs::{EspNvsPartition, NvsDefault};
 use protocol::provisioning::{
     FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_COMMIT_PROVISIONING,
     FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM, FRAME_QUERY_CHANNELS,
-    FRAME_QUERY_CONTACTS, FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_REGION, FRAME_QUERY_ROOMS,
-    FRAME_QUERY_STATUS,
+    FRAME_QUERY_CONTACTS, FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_NOTIF_DEFAULTS, FRAME_QUERY_REGION,
+    FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
     FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE,
-    FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_IDENTITY, FRAME_RSP_OK, FRAME_RSP_REGION,
-    FRAME_RSP_STATUS,
+    FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_IDENTITY, FRAME_RSP_NOTIF_DEFAULTS,
+    FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_STATUS,
     FRAME_SET_DEVICE_NAME, FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN, FRAME_SET_REGION,
     FRAME_OVERHEAD, MAX_REGION_NAME_LEN, PROV_MAGIC, RSP_DEVICE_INFO_PAYLOAD_LEN,
     decode_frame, encode_frame,
@@ -54,6 +54,7 @@ use protocol::provisioning::{
 use protocol::channel_hash_var;
 
 use firmware_core::device_info;
+use firmware_core::notif_admin;
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
 
@@ -696,6 +697,30 @@ fn process_frame(
                     return send_error(out, err::DECODE_ERROR, b"del_room decode error");
                 }
             }
+        }
+
+        // ── QUERY_NOTIF_DEFAULTS ────────────────────────────────────────────
+        // The read half of the `SET_NOTIF_DEFAULTS` arm below, and the
+        // unprovisioned half of the pair whose provisioned half lives in
+        // `admin_server.rs` — a device is queryable both before and after
+        // first-boot provisioning, and the answer must not change across that
+        // boundary.
+        //
+        // Answers from `staging.notif_defaults`, the same staged
+        // `ProvisionedConfig` field the `SET_NOTIF_DEFAULTS` arm below
+        // mutates. So a `SET_NOTIF_DEFAULTS` in this session is read back
+        // identically (see `firmware_core::notif_admin`'s symmetry test), and
+        // before any SET the reply is the compile-time default a commit would
+        // persist — never a hardcoded `false`/`false` invented by the client.
+        FRAME_QUERY_NOTIF_DEFAULTS => {
+            let defaults = staging.notif_defaults;
+            log::info!(
+                "prov_server: QUERY_NOTIF_DEFAULTS visual={} audible={}",
+                defaults.visual, defaults.audible
+            );
+            let mut pbuf = [0u8; 2];
+            let plen = notif_admin::encode_response(defaults.visual, defaults.audible, &mut pbuf);
+            send_frame(out, FRAME_RSP_NOTIF_DEFAULTS, &pbuf[..plen])?;
         }
 
         // ── SET_NOTIF_DEFAULTS ───────────────────────────────────────────────
