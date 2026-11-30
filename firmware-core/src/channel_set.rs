@@ -376,4 +376,61 @@ mod tests {
         );
         assert!(set.secret_for_hash(hash.wrapping_add(1)).is_none());
     }
+
+    // ── Stage B: TX routing ──────────────────────────────────────────────
+
+    #[test]
+    fn non_default_entry_seven_transmits_under_its_own_secret() {
+        // The ADR's explicit Stage B case: eight channels, entry 0 is the
+        // default, and the send targets entry 7. Resolution must not consult
+        // `primary`.
+        let secrets: Vec<[u8; 32]> = (1u8..=8).map(|b| [b; 32]).collect();
+        let channels: Vec<Channel> = secrets
+            .iter()
+            .enumerate()
+            .map(|(i, secret)| channel(*secret, 32, i == 0, b"channel"))
+            .collect();
+        let set = ChannelSet::from_config(&config(&channels));
+        let target_hash = channel_hash_var(&secrets[7]);
+        assert_ne!(target_hash, channel_hash_var(&secrets[0]));
+
+        let key = set
+            .secret_for_hash(target_hash)
+            .expect("entry 7 must resolve even though entry 0 is default");
+        assert_eq!(key.secret(), &secrets[7][..]);
+
+        let payload = encrypted(key.secret(), b"sent on entry seven");
+        let mut pt_buf = [0u8; 256];
+        let (hash, fields) = set
+            .try_decrypt(&payload, &mut pt_buf)
+            .expect("the non-default frame must decode under its own channel");
+        assert_eq!(hash, target_hash);
+        assert_eq!(plaintext_text(&fields, &pt_buf), b"sent on entry seven");
+
+        // The same frame must NOT decode under entry 0's key.
+        let mut entry_zero_only = [0u8; 256];
+        assert!(
+            decode_grp_txt_var(&secrets[0], &payload, &mut entry_zero_only).is_err(),
+            "a non-default send is encrypted for its own channel, not the default"
+        );
+    }
+
+    #[test]
+    fn unknown_hash_resolves_to_no_key_and_the_refusal_is_constructible() {
+        let secret = [0x44u8; 32];
+        let set = ChannelSet::from_config(&config(&[channel(secret, 32, true, b"family")]));
+        let unknown = channel_hash_var(&[0x99u8; 32]);
+        assert_ne!(unknown, channel_hash_var(&secret));
+
+        assert!(set.secret_for_hash(unknown).is_none());
+        assert_eq!(
+            set.try_decrypt(&encrypted(&[0x99u8; 32], b"no route"), &mut [0u8; 256]),
+            None
+        );
+
+        let refusal = crate::ui::GroupSendRefusal::unresolved(unknown);
+        assert_eq!(refusal.channel_hash, unknown);
+        assert!(refusal.reason.contains("0x"));
+        assert!(refusal.reason.contains("not provisioned"));
+    }
 }

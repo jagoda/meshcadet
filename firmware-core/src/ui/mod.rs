@@ -88,6 +88,35 @@ pub enum DeliveryState {
     Undelivered,
 }
 
+/// A channel send the firmware refused because its selected hash is not in
+/// the boot-time on-air set (ADR-0019 §D2). The firmware's
+/// `UiEvent::GroupSendRefused` carries these two fields and renders them as a
+/// `"System: …"` thread record — the same content-only refusal surface
+/// `RoomPostRefused` already uses (no markup, no unread bump, no notification).
+///
+/// Kept here, beside the other pure UI models, so its construction is covered
+/// by a host test even though the dispatcher itself only compiles on the
+/// detached ESP target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSendRefusal {
+    pub channel_hash: u8,
+    pub reason: String,
+}
+
+impl GroupSendRefusal {
+    /// The defensive "no resolvable channel" refusal. Unreachable through the
+    /// current UI (a conversation row cannot exist without a boot-catalog
+    /// entry), but a property of the code rather than of that equivalence.
+    pub fn unresolved(channel_hash: u8) -> Self {
+        Self {
+            channel_hash,
+            reason: format!(
+                "channel 0x{channel_hash:02x} is not provisioned on this device — no message was sent"
+            ),
+        }
+    }
+}
+
 /// One stored message in a conversation — mirrors
 /// `firmware::ui::MessageRecord` exactly. `ts_ms` is captured at every
 /// construction site but not read by any pure helper here (no renderer
@@ -585,6 +614,20 @@ mod tests {
             "no untagged record exists — must not overwrite an existing tag"
         );
         assert_eq!(messages[&0x42][0].ack_hash, Some([1, 1, 1, 1]));
+    }
+
+    // ── GroupSendRefusal ─────────────────────────────────────────────────
+
+    #[test]
+    fn group_send_refusal_names_the_unknown_hash_and_renders_as_system_notice() {
+        let refusal = GroupSendRefusal::unresolved(0x7a);
+        assert_eq!(refusal.channel_hash, 0x7a);
+        assert!(refusal.reason.contains("0x7a"));
+        assert!(refusal.reason.contains("not provisioned"));
+        assert_eq!(
+            format!("System: {}", refusal.reason),
+            "System: channel 0x7a is not provisioned on this device — no message was sent"
+        );
     }
 
     // ── roll_selection ───────────────────────────────────────────────────

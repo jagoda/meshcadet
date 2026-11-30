@@ -314,6 +314,7 @@ use battery::BatteryDriver;
 use firmware_core::board::Role;
 use firmware_core::region_scope::RegionScope;
 use firmware_core::ui::battery_indicator::level_to_indicator_level;
+use firmware_core::ui::GroupSendRefusal;
 use dispatcher::{
     AirtimeBudget, DuplicateFilter, OutstandingKind, OutstandingSend,
     OutstandingSends, TxQueue, lora_airtime_ms, tx_guard_allows,
@@ -1722,19 +1723,6 @@ fn run() -> anyhow::Result<()> {
 
     #[cfg(not(feature = "hil"))]
     let channel_set = ChannelSet::from_config(&provisioned_config);
-
-    // Stage A leaves TX on the legacy singular gate; Stage B replaces this
-    // with resolution through the same `ChannelSet`.
-    #[cfg(feature = "hil")]
-    let channel_secret_owned: Option<([u8; 32], usize)> = Some((
-        hil_config::HIL_CHANNEL_SECRET,
-        hil_config::HIL_CHANNEL_KEY_LEN,
-    ));
-    #[cfg(not(feature = "hil"))]
-    let channel_secret_owned: Option<([u8; 32], usize)> =
-        provisioned_config.resolve_channel_secret();
-    let channel_secret: Option<&[u8]> =
-        channel_secret_owned.as_ref().map(|(buf, len)| &buf[..*len]);
 
     // Production diagnosability: make the zero-channel case explicit rather
     // than silent.
@@ -3781,27 +3769,36 @@ fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    // No channel provisioned (`channel_secret == None`): drop
-                    // any UI-initiated group send outright rather than
-                    // computing a hash against a placeholder secret — see
-                    // `meshcadet-grptxt-rx-open-on-published-test-channel-secret`.
-                    ui::UiCommand::SendGroupMsg { channel_hash, text: _ } if channel_secret.is_none() => {
+                    // No channel provisioned (`channel_set.is_empty()`): drop
+                    // any UI-initiated group send outright. This is the empty-set
+                    // arm ADR-0019 §D2 keeps verbatim; with no entry, no hash can
+                    // resolve.
+                    ui::UiCommand::SendGroupMsg { channel_hash, text: _ } if channel_set.is_empty() => {
                         log::warn!(
                             "UI send GRP_TXT: no channel provisioned — dropped (channel_hash=0x{:02x})",
                             channel_hash,
                         );
                     }
                     ui::UiCommand::SendGroupMsg { channel_hash, text } => {
-                        let channel_secret = channel_secret
-                            .expect("guarded by the no-channel arm above");
-                        // Only transmit on the provisioned channel; silently drop mismatches.
-                        let expected_ch = channel_hash_var(channel_secret);
-                        if channel_hash != expected_ch {
-                            log::warn!(
-                                "UI send GRP_TXT: channel_hash 0x{:02x} != provisioned 0x{:02x} — dropped",
-                                channel_hash, expected_ch,
+                        // ADR-0019 §D2: resolve the selected hash through the SAME
+                        // set RX uses. An unknown hash is refused loudly, never
+                        // silently dropped. Resolution is the pure
+                        // `ChannelSet::secret_for_hash` step tested in
+                        // `firmware-core`.
+                        let Some(channel_key) = channel_set.secret_for_hash(channel_hash) else {
+                            let refusal = GroupSendRefusal::unresolved(channel_hash);
+                            log::warn!("UI send GRP_TXT: {} — refused", refusal.reason);
+                            send_ui_event(
+                                &evt_tx,
+                                &mut evt_dropped,
+                                ui::UiEvent::GroupSendRefused {
+                                    channel_hash: refusal.channel_hash,
+                                    reason: refusal.reason,
+                                },
                             );
-                        } else {
+                            continue;
+                        };
+                        {
                             // Channel messages carry no per-sender addressing, so
                             // prepend our node name as MeshCore expects ("<name>: <msg>")
                             // — without it the companion cannot attribute the body.
@@ -3815,7 +3812,7 @@ fn run() -> anyhow::Result<()> {
                                 continue;
                             };
                             let n = build_ui_grp_txt(
-                                now, tx_epoch_base, channel_secret,
+                                now, tx_epoch_base, channel_key,
                                 sender_name.as_bytes(), text.as_bytes(), scope, &mut frame_buf,
                             );
                             log_tx_queue_eviction(
@@ -4397,8 +4394,10 @@ fn device_sender_name(identity: &Identity, _nvs_partition: EspDefaultNvsPartitio
 
 /// Build a flooded GRP_TXT frame for a UI-initiated group send.
 ///
-/// The channel is identified by the secret stored in `channel_secret`; the
-/// single-byte channel hash is embedded in the frame by [`encode_grp_txt_var`].
+/// The channel is the already-resolved [`ChannelKey`] selected by
+/// `SendGroupMsg` (ADR-0019 §D2); the single-byte channel hash is embedded in
+/// the frame by [`encode_grp_txt_var`]. Taking the key rather than a bare
+/// secret makes "unresolved channel" unrepresentable at this call site.
 /// The on-air text is `"<sender_name>: <body>"` (MeshCore channel convention,
 /// `BaseChatMesh::sendGroupMessage`), and the body is truncated so the whole
 /// prefixed text fits in [`MAX_UI_MSG_BYTES`] bytes.
@@ -4410,7 +4409,7 @@ fn device_sender_name(identity: &Identity, _nvs_partition: EspDefaultNvsPartitio
 fn build_ui_grp_txt(
     now_ms: u64,
     tx_epoch_base: u32,
-    channel_secret: &[u8],
+    channel_key: &ChannelKey,
     sender_name: &[u8],
     text: &[u8],
     scope: Option<&[u8; 16]>,
@@ -4422,7 +4421,7 @@ fn build_ui_grp_txt(
     let mut text_buf = [0u8; 160];
     let composed = protocol::format_channel_text(sender_name, text, &mut text_buf);
     let composed = composed.min(MAX_UI_MSG_BYTES);
-    let payload_len = protocol::encode_grp_txt_var(channel_secret, timestamp, 0, 0, &text_buf[..composed], &mut out[2..]);
+    let payload_len = protocol::encode_grp_txt_var(channel_key.secret(), timestamp, 0, 0, &text_buf[..composed], &mut out[2..]);
     let path_len = PathLen::new(2, 0).expect("(hash_size 2, 0 hops) is always a valid path_len");
     firmware_core::region_scope::assemble_flood_frame(
         scope,
