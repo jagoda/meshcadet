@@ -13,7 +13,10 @@
 //   - Legacy (every release before per-board app images): top-level
 //     `app_asset`/`app_offset`, implicitly the T-Deck Plus's app. Only the
 //     T-Deck Plus may use this shape; there was never a Heltec app asset to
-//     guess at.
+//     guess at. Those releases' app images also predate the static board
+//     slug, so `isLegacyUpdateMeta` below is what `runUpgradeFlash` feeds to
+//     `verifyBoardSlug`'s `allowPreSlugLegacy` — the Upgrade-path form of the
+//     same rule the Fresh path applies to a board-less `manifest.json`.
 //   - Current: top-level layout gate (`upgrade_safe`, `layout_hash`,
 //     `layout_baseline`, plus the T-Deck's fields for old consumers) AND a
 //     `builds[]` array whose entries carry `{board, app_asset, app_offset}`.
@@ -80,6 +83,67 @@ export function isValidUpdateMeta(meta) {
     typeof meta.app_asset === "string" &&
     APP_ASSET_RE.test(meta.app_asset) &&
     meta.app_offset === EXPECTED_APP_OFFSET
+  );
+}
+
+/**
+ * Whether `meta` is the LEGACY pre-per-board shape: no `builds[]` key at all
+ * (ADR-0008-era — every release before per-board app images).
+ *
+ * This is the Upgrade path's counterpart of a board-less `manifest.json`: the
+ * same releases, and those images predate the static board slug, so their
+ * `esp_app_desc_t.version` is ESP-IDF's "1" fallback rather than a board
+ * slug. `allowsPreSlugLegacy` below is the full rule `site/flash.js`'s
+ * `runUpgradeFlash` feeds to `verifyBoardSlug`'s `allowPreSlugLegacy` — the
+ * same compatibility rule, and the same scope, the Fresh path derives from
+ * `resolveFreshInstall`'s `legacyBoardLess`.
+ *
+ * SHAPE ONLY, deliberately: it says nothing about which board is selected.
+ * Use `allowsPreSlugLegacy` for the full rule — this predicate is the shape
+ * half of it, and the per-board half is BOARDS' `acceptsBoardLessBuild`.
+ *
+ * A present-but-non-array `builds` value is NOT legacy: that is a malformed
+ * current-shape file, which `resolveUpdateMetaApp` refuses.
+ */
+export function isLegacyUpdateMeta(meta) {
+  return (
+    meta !== null &&
+    typeof meta === "object" &&
+    !Object.prototype.hasOwnProperty.call(meta, "builds")
+  );
+}
+
+/**
+ * Whether the Upgrade path may accept a PRE-SLUG app image for this release
+ * and board — i.e. whether `runUpgradeFlash` passes
+ * `verifyBoardSlug`'s `allowPreSlugLegacy`.
+ *
+ * True exactly when the meta passes the Upgrade gate at all AND both halves
+ * of the compatibility rule hold, and false for every other combination:
+ *
+ *   - `meta` is the legacy pre-per-board shape (see `isLegacyUpdateMeta`) —
+ *     every release that shape covers predates the static board slug, so its
+ *     app image's `esp_app_desc_t.version` is ESP-IDF's "1" fallback; and
+ *   - `boardSlug`'s BOARDS entry states that it accepts pre-per-board images
+ *     (`acceptsBoardLessBuild`, true for the T-Deck Plus alone today — the
+ *     same per-board rule the Fresh path applies to a board-less manifest).
+ *
+ * The board-identity rule is unchanged and unmoved: `verifyBoardSlug` still
+ * treats a KNOWN board slug as authoritative, so a `heltec-v4` image behind a
+ * legacy meta stays refused, and a board-qualified meta never sets the flag.
+ * This predicate only ever authorises "this image predates slugs", never
+ * "this image is a different board".
+ *
+ * `isValidUpdateMeta` is folded in rather than assumed: `runUpgradeFlash`
+ * already returns before this point for a meta that fails the gate, so this
+ * changes nothing there — it just means a caller that forgets that check still
+ * can't relax the descriptor rule on a release Upgrade isn't offered for.
+ */
+export function allowsPreSlugLegacy(meta, boardSlug) {
+  return (
+    isValidUpdateMeta(meta) &&
+    isLegacyUpdateMeta(meta) &&
+    boardBySlug(boardSlug)?.acceptsBoardLessBuild === true
   );
 }
 
