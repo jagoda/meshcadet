@@ -36,6 +36,7 @@
 
 use crate::crypto::{encrypt_then_mac_var, mac_then_decrypt_var, sha256, MacError};
 use crate::header::PathLen;
+use crate::utf8::truncate_utf8;
 use sha2::{Digest, Sha256};
 
 // ── Error type ───────────────────────────────────────────────────────────────
@@ -364,10 +365,45 @@ fn append_clamped(out: &mut [u8], w: usize, src: &[u8]) -> usize {
 /// of bytes written. The returned bytes are the plaintext *text* region only —
 /// the caller still wraps it with the 5-byte `[timestamp][txt_type]` header via
 /// [`encode_grp_txt_var`].
+///
+/// Equivalent to [`format_channel_text_capped`] with no budget beyond `out`'s
+/// own length. Prefer the capped form for any caller with a wire-text budget:
+/// the body then gets an explicit `max_text_bytes - (len(name) + 2)`, instead
+/// of that figure emerging from clamping the composed string.
 pub fn format_channel_text(sender_name: &[u8], body: &[u8], out: &mut [u8]) -> usize {
-    let w = append_clamped(out, 0, sender_name);
+    format_channel_text_capped(sender_name, body, usize::MAX, out)
+}
+
+/// Format `<sender_name>: <body>` into `out`, capped at `max_text_bytes`
+/// TOTAL bytes — sender-name prefix included.
+///
+/// The MeshCore channel text is the whole `"<name>: <body>"` string, so a
+/// wire budget applies to the prefix + body together. Budgeting the prefix
+/// here (rather than capping the body and then subtracting) keeps a long name
+/// from silently starving the body and keeps the two callers — DM body cap and
+/// channel text cap — from drifting apart.
+///
+/// Truncation is delegated to [`truncate_utf8`]: a codepoint that would
+/// straddle the limit is dropped entirely, never split, and U+FFFD is never
+/// substituted. The delimiter is written only when it fits whole (a lone `':'`
+/// is not a prefix any receiver could parse); if the name alone fills the
+/// budget, the name is all that is written.
+///
+/// Returns the number of bytes written (`<= max_text_bytes.min(out.len())`).
+pub fn format_channel_text_capped(
+    sender_name: &[u8],
+    body: &[u8],
+    max_text_bytes: usize,
+    out: &mut [u8],
+) -> usize {
+    let cap = max_text_bytes.min(out.len());
+    let w = append_clamped(out, 0, truncate_utf8(sender_name, cap));
+    if w + CHANNEL_NAME_DELIM.len() > cap {
+        return w;
+    }
     let w = append_clamped(out, w, CHANNEL_NAME_DELIM);
-    append_clamped(out, w, body)
+    let budget = cap - w;
+    append_clamped(out, w, truncate_utf8(body, budget))
 }
 
 /// Split an inbound channel text body into `(sender_name, body)` on the first
@@ -1027,6 +1063,87 @@ mod tests {
         let n = format_channel_text(b"LongName", b"and a long body", &mut out);
         assert_eq!(n, 8);
         assert_eq!(&out[..n], b"LongName");
+    }
+
+    /// The firmware UI channel send caps the WHOLE wire text
+    /// (`"<name>: <body>"`) at its 120-byte wire budget, exactly like the DM
+    /// body cap. The `"<name>: "` prefix is budgeted explicitly, so a long
+    /// body cannot push the frame over the cap and the body is not silently
+    /// short by `len(name) + 2` bytes.
+    #[test]
+    fn channel_text_cap_includes_the_name_prefix() {
+        const MAX_UI_MSG_BYTES: usize = 120; // firmware_core::ui::tx_text
+        let name = b"MeshCadet-AB";
+        let prefix_len = name.len() + CHANNEL_NAME_DELIM.len();
+        let body = "a".repeat(MAX_UI_MSG_BYTES * 2);
+
+        let mut out = [0u8; 160];
+        let n = format_channel_text_capped(name, body.as_bytes(), MAX_UI_MSG_BYTES, &mut out);
+
+        assert_eq!(n, MAX_UI_MSG_BYTES, "the whole prefixed text fills the cap");
+        let (parsed_name, parsed_body) = parse_channel_text(&out[..n]);
+        assert_eq!(parsed_name, Some(&name[..]), "prefix must be intact");
+        assert_eq!(
+            parsed_body.len(),
+            MAX_UI_MSG_BYTES - prefix_len,
+            "the body must get exactly the cap minus the prefix"
+        );
+        assert_eq!(
+            parsed_body,
+            "a".repeat(MAX_UI_MSG_BYTES - prefix_len).as_bytes()
+        );
+    }
+
+    /// A multi-byte codepoint that would straddle the channel cap's body
+    /// budget is dropped whole: the frame text must stay valid UTF-8 so the
+    /// receiver's `from_utf8(...).unwrap_or("<invalid utf8>")` never discards
+    /// the entire body.
+    #[test]
+    fn channel_text_cap_never_splits_a_codepoint() {
+        const MAX_UI_MSG_BYTES: usize = 120; // firmware_core::ui::tx_text
+        let name = b"MeshCadet-AB";
+        let body_budget = MAX_UI_MSG_BYTES - name.len() - CHANNEL_NAME_DELIM.len();
+        // 3-byte codepoints: the budget (106 B = 35×3 + 1) leaves one byte of
+        // the 36th `€`, so that codepoint must be dropped, not split.
+        let body = "€".repeat(40);
+        let mut out = [0u8; 160];
+        let n = format_channel_text_capped(name, body.as_bytes(), MAX_UI_MSG_BYTES, &mut out);
+
+        let (_, parsed_body) = parse_channel_text(&out[..n]);
+        let text = core::str::from_utf8(parsed_body).expect("body must remain valid UTF-8");
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "no replacement character may be introduced"
+        );
+        assert_eq!(text, "€".repeat(body_budget / 3));
+        assert!(n <= MAX_UI_MSG_BYTES);
+        assert_eq!(
+            n,
+            name.len() + CHANNEL_NAME_DELIM.len() + (body_budget / 3) * 3
+        );
+    }
+
+    /// A 4-byte codepoint exactly filling the budget is kept; one byte more is
+    /// dropped rather than sliced.
+    #[test]
+    fn channel_text_cap_keeps_a_codepoint_that_fits_exactly() {
+        // 2-byte name + 2-byte delimiter leave a 4-byte budget: exactly one 😀.
+        let mut out = [0u8; 16];
+        let n = format_channel_text_capped(b"Al", "😀x".as_bytes(), 8, &mut out);
+        assert_eq!(&out[..n], "Al: 😀".as_bytes());
+        let mut out = [0u8; 16];
+        let n = format_channel_text_capped(b"Al", "😀x".as_bytes(), 7, &mut out);
+        assert_eq!(&out[..n], b"Al: ");
+    }
+
+    /// A name that alone fills the budget is truncated on a boundary and the
+    /// delimiter/body are dropped — no partial `": "`, no split codepoint.
+    #[test]
+    fn channel_text_cap_handles_a_name_that_fills_the_budget() {
+        let mut out = [0u8; 16];
+        let n = format_channel_text_capped("ééé".as_bytes(), b"body", 5, &mut out);
+        assert_eq!(&out[..n], "éé".as_bytes());
+        assert_eq!(n, 4);
     }
 
     // ── PATH-return decode ────────────────────────────────────────────────
