@@ -183,6 +183,32 @@ check("decodeRspError rejects a msg_len claiming more bytes than are present", (
   );
 });
 
+check("decodeRspNotifDefaults rejects a payload shorter than the 2-byte floor", () => {
+  for (const len of [0, 1]) {
+    assert.throws(
+      () => codec.decodeRspNotifDefaults(new Uint8Array(len)),
+      (err) => err instanceof codec.ProvError && err.kind === "TruncatedPayload",
+      `a ${len}-byte payload must be rejected, never read as { visual: false, audible: false }`
+    );
+  }
+});
+
+check("decodeRspNotifDefaults maps any non-zero flag byte to true", () => {
+  assert.deepEqual(codec.decodeRspNotifDefaults(new Uint8Array([2, 0xff])), {
+    visual: true,
+    audible: true,
+  });
+  assert.deepEqual(codec.decodeRspNotifDefaults(new Uint8Array([0, 0])), {
+    visual: false,
+    audible: false,
+  });
+  // Trailing bytes are tolerated, the same convention every decoder here uses.
+  assert.deepEqual(codec.decodeRspNotifDefaults(new Uint8Array([1, 0, 0xaa])), {
+    visual: true,
+    audible: false,
+  });
+});
+
 check("decodeRspLock rejects a payload shorter than the 4-byte floor", () => {
   assert.throws(
     () => codec.decodeRspLock(new Uint8Array(3)),
@@ -289,6 +315,7 @@ const ENCODE_OPS = {
   query_lock: () => new Uint8Array(0),
   query_region: () => new Uint8Array(0),
   query_device_info: () => new Uint8Array(0),
+  query_notif_defaults: () => new Uint8Array(0),
   set_region: (p) => codec.encodeSetRegion(p.name),
   set_lock_pin: (p) => codec.encodeSetLockPin(p.pin),
   set_lock_config: (p) => codec.encodeSetLockConfig(p.lock_flags, p.lock_timeout_s),
@@ -318,6 +345,7 @@ const DECODE_OPS = {
   rsp_lock: codec.decodeRspLock,
   rsp_region: codec.decodeRspRegion,
   rsp_device_info: codec.decodeRspDeviceInfo,
+  rsp_notif_defaults: codec.decodeRspNotifDefaults,
 };
 
 // Fields that are raw byte arrays (`Uint8Array`) in codec.js's decoded

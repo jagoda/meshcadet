@@ -156,6 +156,15 @@ jobs:
         # a healthy session is merely idle. See the test file's own header.
         run: node --test site/provisioner/link-health.test.mjs
 
+      - name: notif-defaults.js pre-checks the panel from the device and names the unsupported state
+        # Pure decision functions behind the notification-defaults panel: a
+        # decoded QUERY_NOTIF_DEFAULTS answer pre-checks both boxes from the
+        # DEVICE, while an unanswered query (firmware predating the frame) is
+        # its own explicit unknown state — never two unchecked boxes presented
+        # as if they were the device's stored values. See the test file's own
+        # header.
+        run: node --test site/provisioner/notif-defaults.test.mjs
+
       - name: session.js bounded reads, re-enumeration detection and close discipline
         # Fake-port coverage for the safety guards: a never-settling read()
         # rejects within its bound, total silence stops retrying, failed

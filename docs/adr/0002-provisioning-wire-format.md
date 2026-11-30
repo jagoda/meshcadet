@@ -82,6 +82,7 @@ Each frame type has a fixed, documented wire layout:
 | `ADD_CONTACT (0x10)` | `pubkey(32) \| telemetry(1) \| name_len(1) \| name(N)` |
 | `ADD_CHANNEL (0x20)` | `secret(32) \| key_len(1) \| primary(1) \| name_len(1) \| name(N)` |
 | `SET_NOTIF_DEFAULTS (0x40)` | `visual(1) \| audible(1)` |
+| `RSP_NOTIF_DEFAULTS (0x90)` | `visual(1) \| audible(1)` — the SET payload verbatim, so a written pair reads back identically |
 | `SET_PIN (0x50)` | `pin_len(1) \| pin(N)` |
 | `SET_DEVICE_NAME (0x51)` | `name_len(1) \| name(N)` |
 | `COMMIT_PROVISIONING (0x70)` | (empty) |
@@ -383,6 +384,34 @@ back to their exact inputs — see that file's `room_uri_golden_string`,
 constants, extended via the same golden-vector conformance mechanism as
 every other frame (`xtask`'s `gen-prov-golden-vectors` +
 `codec.conformance.test.mjs`) — see `docs/adr/0007-provisioner-codec.md`.
+
+**2026-11-30 amendment — `QUERY_NOTIF_DEFAULTS (0x09)` /
+`RSP_NOTIF_DEFAULTS (0x90)` added: the SET payload gains a read-back.**
+`SET_NOTIF_DEFAULTS` was write-only, so no surface could display the stored
+pair: the web provisioner had to render both checkboxes unchecked, which read
+as "the device has both off" even when it did not. The new pair is
+`QUERY_NOTIF_DEFAULTS` (empty payload) → `RSP_NOTIF_DEFAULTS`
+(`visual(1) | audible(1)`), reusing `NotifDefaultsPayload` and — in
+`protocol::provisioning` — literally delegating `encode_rsp_notif_defaults` /
+`decode_rsp_notif_defaults` to the SET codec, so the two directions cannot
+drift into two encodings. Both firmware servers answer: `admin_server` from
+the same `ProvisionedConfig::notif_defaults` field its `SET_NOTIF_DEFAULTS`
+arm mutates and persists (unprovisioned `provisioning_server` from the staged
+copy), so a value written in one USB session reads back identically.
+
+Code allocation: `0x09` is the next free COMMAND code — the query block runs
+`0x01..=0x08` (STATUS, CONTACTS, CHANNELS, ADVERT, ROOMS, LOCK, REGION,
+DEVICE_INFO) unchecked against the rest of the table: `0x10/0x11` (contacts),
+`0x20..=0x23` (channels/rooms), `0x40` (SET_NOTIF_DEFAULTS), `0x50..=0x54`
+(PIN/name/lock/region), `0x70..=0x72` (commit/export/clear) are all taken, and
+`0x30`/`0x60` stay retired. `0x90` is the next free RESPONSE code: the
+response block is contiguous `0x80..=0x8F` (ending at `RSP_DEVICE_INFO`) and
+nothing claims `0x90`.
+
+Like `QUERY_DEVICE_INFO`, the answer is OPTIONAL to request: firmware
+predating the frame emits no reply once provisioned, so a client probes with a
+short budget and must report "unknown" rather than rendering silence as
+"both off".
 
 ## Alternatives Considered
 

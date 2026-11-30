@@ -444,6 +444,22 @@ fn rsp_device_info_vector(
     )
 }
 
+fn rsp_notif_defaults_vector(name: &'static str, visual: bool, audible: bool) -> Vector {
+    let payload_in = NotifDefaultsPayload { visual, audible };
+    let mut buf = [0u8; 8];
+    let plen = encode_rsp_notif_defaults(&payload_in, &mut buf);
+    let d = decode_rsp_notif_defaults(&buf[..plen])
+        .expect("golden generator: rsp_notif_defaults self-decode");
+    let expect = Json::Obj(vec![("visual", b(d.visual)), ("audible", b(d.audible))]);
+    decode_vector(
+        name,
+        "rsp_notif_defaults",
+        FRAME_RSP_NOTIF_DEFAULTS,
+        &buf[..plen],
+        expect,
+    )
+}
+
 fn rsp_error_vector(name: &'static str, error_code: u8, msg: &[u8]) -> Vector {
     let mut buf = [0u8; 128];
     let plen = encode_rsp_error(error_code, msg, &mut buf);
@@ -742,6 +758,28 @@ fn build_vectors() -> Vec<Vector> {
             Json::Obj(vec![("visual", b(true)), ("audible", b(false))]),
         ));
     }
+    v.push(encode_vector(
+        "query_notif_defaults",
+        "query_notif_defaults",
+        FRAME_QUERY_NOTIF_DEFAULTS,
+        &[],
+        Json::Obj(vec![]),
+    ));
+    // The read-back half: the SAME `visual(1) | audible(1)` payload the SET
+    // vector above carries, built through the real Rust encoder and decoded
+    // by the real Rust decoder, so the JS codec cannot drift on either the
+    // bytes or the field names. Both non-default combinations are covered
+    // (the all-false and all-true pairs pin the flag polarity).
+    v.push(rsp_notif_defaults_vector(
+        "rsp_notif_defaults_visual_only",
+        true,
+        false,
+    ));
+    v.push(rsp_notif_defaults_vector(
+        "rsp_notif_defaults_both_on",
+        true,
+        true,
+    ));
     {
         let pin = b"1234";
         let mut buf = [0u8; 32];

@@ -35,6 +35,7 @@ import {
   FRAME_QUERY_ROOMS,
   FRAME_QUERY_REGION,
   FRAME_QUERY_DEVICE_INFO,
+  FRAME_QUERY_NOTIF_DEFAULTS,
   FRAME_ADD_CONTACT,
   FRAME_ADD_ROOM,
   FRAME_DEL_ROOM,
@@ -42,6 +43,7 @@ import {
   FRAME_SET_LOCK_PIN,
   FRAME_SET_LOCK_CONFIG,
   FRAME_SET_REGION,
+  FRAME_SET_NOTIF_DEFAULTS,
   FRAME_EXPORT_HISTORY,
   FRAME_CLEAR_HISTORY,
   FRAME_RSP_STATUS,
@@ -60,6 +62,7 @@ import {
   FRAME_RSP_LOCK,
   FRAME_RSP_REGION,
   FRAME_RSP_DEVICE_INFO,
+  FRAME_RSP_NOTIF_DEFAULTS,
   RSP_DEVICE_INFO_PAYLOAD_LEN,
   MAX_BOARD_SLUG_LEN,
   DEVICE_INFO_PROTOCOL_VERSION,
@@ -1308,6 +1311,101 @@ async function deviceInfoSilenceFallsBackWithinTheShortBudget() {
   await session.disconnect();
 }
 
+// ── Notification defaults: write → read back through the same codec ───────
+
+/**
+ * The read half of `FRAME_SET_NOTIF_DEFAULTS`. The device here stores the
+ * pair it decoded from the SET frame and answers QUERY_NOTIF_DEFAULTS from
+ * that stored value — so this asserts the page-side contract the firmware
+ * implements (`firmware_core::notif_admin`'s symmetry test covers the Rust
+ * side): what was just written must read back identically, and the panel's
+ * pre-check therefore reflects the DEVICE rather than a hardcoded default.
+ */
+async function notifDefaultsWriteThenQueryRoundTrip() {
+  const written = [];
+  // Device-side stored pair: mirrors `ProvisionedConfig::notif_defaults`.
+  let stored = { visual: false, audible: false };
+  const { port, push } = makeFakePort((chunk) => {
+    written.push(chunk);
+    const sent = decodeFrame(chunk);
+    if (sent.frameType === FRAME_SET_NOTIF_DEFAULTS) {
+      stored = { visual: sent.payload[0] !== 0, audible: sent.payload[1] !== 0 };
+      setTimeout(() => push(encodeFrame(FRAME_RSP_OK)), 5);
+    } else if (sent.frameType === FRAME_QUERY_NOTIF_DEFAULTS) {
+      const payload = new Uint8Array([stored.visual ? 1 : 0, stored.audible ? 1 : 0]);
+      setTimeout(() => push(encodeFrame(FRAME_RSP_NOTIF_DEFAULTS, payload)), 5);
+    }
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession();
+  await session.connect();
+
+  // Before any write: the compile-time default, read through the query (NOT
+  // an assumption by the caller).
+  const initial = await session.queryNotifDefaults();
+  assert.equal(initial.visual, false);
+  assert.equal(initial.audible, false);
+
+  await session.setNotifDefaults(true, false);
+  const afterVisualOnly = await session.queryNotifDefaults();
+  assert.equal(afterVisualOnly.visual, true);
+  assert.equal(afterVisualOnly.audible, false);
+
+  await session.setNotifDefaults(false, true);
+  const afterAudibleOnly = await session.queryNotifDefaults();
+  assert.equal(afterAudibleOnly.visual, false);
+  assert.equal(afterAudibleOnly.audible, true);
+
+  // Wire shape: the query is an empty-payload frame, and its answer carries
+  // the same two flag bytes the SET frame carries.
+  const queries = written.map((c) => decodeFrame(c)).filter((f) => f.frameType === FRAME_QUERY_NOTIF_DEFAULTS);
+  assert.equal(queries.length, 3);
+  for (const q of queries) assert.equal(q.payload.length, 0);
+
+  await session.disconnect();
+}
+
+/**
+ * Older firmware answers NOTHING to QUERY_NOTIF_DEFAULTS once provisioned
+ * (`admin_server`'s unknown-frame arm emits no reply), while the ordinary
+ * status handshake still works. The page must fall back to "unknown" quickly
+ * — never render two unchecked boxes as if the device had both off, and never
+ * stall for the session's full 10 s retry budget.
+ */
+async function notifDefaultsSilenceResolvesWithinTheShortBudget() {
+  const statusFrameLocal = encodeFrame(FRAME_RSP_STATUS, buildStatusPayload());
+  const identityFrameLocal = encodeFrame(FRAME_RSP_IDENTITY, buildIdentityPayload());
+  const { port, push } = makeFakePort((chunk) => {
+    const sent = decodeFrame(chunk);
+    if (sent.frameType === FRAME_QUERY_STATUS) {
+      setTimeout(() => push(concat(statusFrameLocal, identityFrameLocal)), 5);
+    }
+    // FRAME_QUERY_NOTIF_DEFAULTS: deliberately no reply.
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession();
+  await session.connect();
+
+  const { status } = await session.queryStatus();
+  assert.equal(status.provisioned, true);
+
+  const started = Date.now();
+  await assert.rejects(session.queryNotifDefaults(), /timeout waiting for response frame/i);
+  const elapsed = Date.now() - started;
+  assert.ok(
+    elapsed < 5_000,
+    `a silent QUERY_NOTIF_DEFAULTS must resolve on its own short budget, not the 10 s retry budget (took ${elapsed} ms)`
+  );
+
+  // The session is still usable after the optional probe gives up — the write
+  // path must not be hostage to the read path.
+  assert.equal(session.isConnected, true);
+
+  await session.disconnect();
+}
+
 // ── Scenario 13: exportHistory streams RSP_HISTORY_ENTRY*N -> RSP_HISTORY_DONE ─
 
 /** Wire layout: index(1) | sender_hash(1) | msg_type(1) | timestamp(4 LE) | text_len(1) | is_ours(1) | text(text_len). */
@@ -1878,6 +1976,11 @@ const scenarios = [
   [
     "device-info silence (firmware predating the frame) resolves within the short probe budget",
     deviceInfoSilenceFallsBackWithinTheShortBudget,
+  ],
+  ["setNotifDefaults/queryNotifDefaults round-trip (a written pair reads back identically)", notifDefaultsWriteThenQueryRoundTrip],
+  [
+    "notification-defaults silence (firmware predating the frame) resolves within the short probe budget",
+    notifDefaultsSilenceResolvesWithinTheShortBudget,
   ],
   ["exportHistory streams RSP_HISTORY_ENTRY*N -> RSP_HISTORY_DONE (oldest-first)", exportHistoryStreamsToDone],
   ["exportHistory tolerates a bounded stray reply before the stream", exportHistoryToleratesStrayFrame],

@@ -28,6 +28,7 @@
 //! | `FRAME_ADD_ROOM`        | host→device | upsert a room-server contact (`role = ROLE_ROOM`) by pubkey plus its `RoomExtra` (guest password, fresh session state), erase its dedicated session-store blob (a re-add is a full replace — FINDING D), persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_DEL_ROOM`        | host→device | remove a room-server contact AND its `RoomExtra`, erase its dedicated session-store blob (FINDING D), persist to NVS, reply `RSP_OK` / `RSP_ERROR` — the dispatcher's live `room_runtime` entry is pruned only on the NEXT REBOOT (FINDING E, reboot-required MVP, mirrors `FRAME_CLEAR_HISTORY`'s posture) |
 //! | `FRAME_SET_NOTIF_DEFAULTS`| host→device | update notif defaults, persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_QUERY_NOTIF_DEFAULTS`| host→device | reply `RSP_NOTIF_DEFAULTS` with the CURRENT `visual`/`audible` pair, read from the same `ProvisionedConfig::notif_defaults` field `SET_NOTIF_DEFAULTS` writes above (so a value written in this session reads back identically) |
 //! | `FRAME_SET_PIN`         | host→device | set/reset PIN, persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_SET_DEVICE_NAME` | host→device | set device display name, persist to identity store (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_COMMIT_PROVISIONING`| host→device | re-persist live config **unconditionally**, reply `RSP_OK` (no reboot) |
@@ -130,11 +131,12 @@ use protocol::provisioning::{
     FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
     FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM,
     FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS, FRAME_QUERY_CONTACTS,
-    FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_REGION, FRAME_QUERY_ROOMS,
-    FRAME_QUERY_STATUS,
+    FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_NOTIF_DEFAULTS, FRAME_QUERY_REGION,
+    FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
     FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT,
     FRAME_RSP_CONTACTS_DONE, FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_HISTORY_DONE,
-    FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK, FRAME_RSP_OK, FRAME_RSP_REGION,
+    FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK, FRAME_RSP_NOTIF_DEFAULTS,
+    FRAME_RSP_OK, FRAME_RSP_REGION,
     FRAME_RSP_STATUS, FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN,
     FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN, FRAME_SET_REGION,
     FRAME_OVERHEAD, LOCK_PIN_LEN, LOCK_SCREEN_ENABLE, MAX_NAME_LEN, MAX_REGION_NAME_LEN,
@@ -150,6 +152,7 @@ use protocol::{encode_rsp_history_entry, Identity, MAX_ADVERT_CARD_LEN, MAX_RSP_
 use firmware_core::admin_set;
 use firmware_core::device_info;
 use firmware_core::history_admin::{self, ExportOutcome};
+use firmware_core::notif_admin;
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
 use firmware_core::ui::ui_task_boundary::send_or_count;
@@ -948,6 +951,40 @@ fn handle_frame(
                     return send_error(out, err::INTERNAL, b"device-info encode failed");
                 }
             }
+        }
+        // ── QUERY_NOTIF_DEFAULTS ────────────────────────────────────────────
+        // The read half of the `SET_NOTIF_DEFAULTS` arm above. Until this arm
+        // existed the pair did not exist at all, so the web provisioner could
+        // only ever WRITE the defaults and had to render both checkboxes
+        // unchecked — which reads as "the device has both off" even when it
+        // does not.
+        //
+        // Source of truth: `config.notif_defaults`, the very field the
+        // `SET_NOTIF_DEFAULTS` arm above mutates and persists to NVS before it
+        // replies `RSP_OK` — so a write followed by a query in the SAME USB
+        // session returns exactly what was written, and after a reboot it
+        // returns what `main.rs` loaded from the persisted blob. (See
+        // `firmware_core::notif_admin`'s symmetry test.)
+        //
+        // Deliberately NOT read from `mc_rts` (`runtime_settings_store`): that
+        // store holds the user's LIVE toggles seeded from these defaults, not
+        // the defaults themselves, and its sole writer is the UI thread (see
+        // this file's module doc). Unlike `QUERY_LOCK`'s live store, this
+        // config field is this thread's own and never changes behind it.
+        //
+        // Same optional-frame posture as `QUERY_DEVICE_INFO`: firmware that
+        // predates this arm emits no reply (the unknown-frame arm below), so a
+        // client probes with a short budget and reports "unknown" rather than
+        // pretending both flags are off.
+        FRAME_QUERY_NOTIF_DEFAULTS => {
+            let defaults = config.notif_defaults;
+            log::info!(
+                "admin_server: QUERY_NOTIF_DEFAULTS visual={} audible={}",
+                defaults.visual, defaults.audible
+            );
+            let mut pbuf = [0u8; 2];
+            let plen = notif_admin::encode_response(defaults.visual, defaults.audible, &mut pbuf);
+            send_frame(out, FRAME_RSP_NOTIF_DEFAULTS, &pbuf[..plen])?;
         }
         // ── ADD_ROOM ─────────────────────────────────────────────────────────
         // Upsert a room-server contact keyed on its pubkey: `room_admin::handle_add_room`

@@ -68,6 +68,10 @@ import {
   validateRegionName,
 } from "./provisioner/validation.js";
 import { formatHistoryTranscript } from "./provisioner/history-format.js";
+import {
+  applyNotifDefaultsState,
+  resolveNotifDefaultsState,
+} from "./provisioner/notif-defaults.js";
 import QRCode from "./vendor/qrcode.js";
 
 const unsupportedPanel = document.getElementById("unsupported-panel");
@@ -176,6 +180,7 @@ const notifVisual = document.getElementById("notif-visual");
 const notifAudible = document.getElementById("notif-audible");
 const notifSaveButton = document.getElementById("notif-save-button");
 const notifStatus = document.getElementById("notif-status");
+const notifCurrent = document.getElementById("notif-current");
 
 const regionPanel = document.getElementById("region-panel");
 const regionForm = document.getElementById("region-form");
@@ -537,6 +542,12 @@ function clearFormStatuses() {
   delChannelStatus.textContent = "";
   addRoomStatus.textContent = "";
   notifStatus.textContent = "";
+  // Drop the last read-out and re-empty the boxes: after a disconnect nothing
+  // on this page knows the device's stored defaults any more, and a leftover
+  // checked box would present a stale device state as fact.
+  notifVisual.checked = false;
+  notifAudible.checked = false;
+  notifCurrent.textContent = "—";
   regionStatus.textContent = "";
   regionInput.value = "";
   regionCurrent.textContent = "—";
@@ -587,6 +598,7 @@ async function queryAndRender() {
     renderStatus(status, identity);
     await renderRegion();
     await renderBoard();
+    await renderNotifDefaults();
     await renderQr(identity);
     await renderCardUri();
     await refreshLists();
@@ -1330,18 +1342,56 @@ async function handleClearRegion() {
   });
 }
 
-// ── Notification defaults (set-notif-defaults) ────────────────────────────
+// ── Notification defaults (set-notif-defaults / query-notif-defaults) ─────
 //
-// Write-only, mirroring the CLI: there is no QUERY_STATUS field for the
-// current defaults, so this form always starts unchecked rather than
-// reflecting device state.
+// Both halves: `queryNotifDefaults()` reads the pair the device currently
+// stores and pre-checks the two boxes to match, so the panel reflects the
+// DEVICE rather than a hardcoded default. Before `FRAME_QUERY_NOTIF_DEFAULTS`
+// existed this form was write-only and always started unchecked, which read as
+// "the device has both off" even when it did not.
+//
+// The query is optional for older firmware to answer, so the "no answer" case
+// is its OWN state, not two unchecked boxes: `notif-defaults.js`'s
+// `resolveNotifDefaultsState` turns the outcome into an explicit known/unknown
+// panel state, and the panel says so in words — the same way the CLI's board
+// line degrades to "(unknown — firmware predates device-info)" instead of
+// printing a plausible board. The form stays usable in that state (writing is
+// unaffected by the query's absence); the message just says the boxes show
+// what will be written, not what is stored.
+
+/**
+ * Re-read the device's stored notification defaults and apply them to the
+ * panel. Never throws: a failed/absent answer is a legitimate "unknown" state,
+ * not a failed status render (mirrors `renderBoard`).
+ */
+async function renderNotifDefaults() {
+  let state;
+  try {
+    const defaults = await session.queryNotifDefaults();
+    state = resolveNotifDefaultsState({
+      ok: true,
+      visual: defaults.visual,
+      audible: defaults.audible,
+    });
+  } catch (err) {
+    console.info("MeshCadet provisioner: notification-defaults query unavailable", err);
+    state = resolveNotifDefaultsState({ ok: false });
+  }
+  applyNotifDefaultsState(notifVisual, notifAudible, notifCurrent, state);
+}
 
 async function handleSetNotifDefaults() {
   await withButtonDisabled(notifSaveButton, async () => {
     notifStatus.textContent = "Saving…";
     try {
-      await session.setNotifDefaults(notifVisual.checked, notifAudible.checked);
-      notifStatus.textContent = `Notification defaults set: visual=${notifVisual.checked}, audible=${notifAudible.checked}`;
+      const visual = notifVisual.checked;
+      const audible = notifAudible.checked;
+      await session.setNotifDefaults(visual, audible);
+      notifStatus.textContent = `Notification defaults set: visual=${visual}, audible=${audible}`;
+      // Read back through the query so the panel shows the DEVICE's answer,
+      // not the local checkbox state assumed to have landed — same "re-read
+      // after write" posture as `handleSetRegion`.
+      await renderNotifDefaults();
     } catch (err) {
       reportWriteError(notifStatus, "set notification defaults", err);
     }

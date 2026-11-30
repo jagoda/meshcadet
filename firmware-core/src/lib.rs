@@ -104,6 +104,7 @@ pub mod inbound_replay;
 /// headroom) — see the module doc.
 pub mod interrupt_budget;
 pub mod lock_store;
+pub mod notif_admin;
 pub mod notification;
 pub mod perf;
 pub mod pin_menu;
