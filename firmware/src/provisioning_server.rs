@@ -55,8 +55,9 @@ use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
 
 use crate::config_store::{
-    Channel, ChannelListFull, ChannelUpsert, Contact, NotifDefaults, ProvisionedConfig, RadioPreset,
-    RoomExtra, MAX_CHANNELS, MAX_CONTACTS, MAX_NAME_LEN, MAX_PIN_LEN, ROLE_CHAT,
+    Channel, ChannelListFull, ChannelNotFound, ChannelUpsert, Contact, NotifDefaults,
+    ProvisionedConfig, RadioPreset, RoomExtra, MAX_CHANNELS, MAX_CONTACTS, MAX_NAME_LEN,
+    MAX_PIN_LEN, ROLE_CHAT,
 };
 
 /// Frame receive buffer.  Sized to hold the largest possible provisioning frame
@@ -523,26 +524,34 @@ fn process_frame(
         }
 
         // ── DEL_CHANNEL ──────────────────────────────────────────────────────
+        // Same shared `config_store::remove_channel` as the runtime
+        // admin_server — one compaction implementation, including the
+        // deterministic default promotion when the removed entry was the
+        // default (successor, else predecessor; ADR-0019 §D3 layer 2).
         FRAME_DEL_CHANNEL => {
             match decode_del_channel(payload) {
-                Ok(d) => {
-                    let cnt = staging.channel_count as usize;
-                    match staging.channels[..cnt].iter().position(|ch| ch.secret == d.secret) {
-                        Some(idx) => {
-                            let hash = channel_hash_var(
-                                &staging.channels[idx].secret
-                                    [..staging.channels[idx].key_len_resolved()],
-                            );
-                            for j in idx..cnt - 1 {
-                                staging.channels[j] = staging.channels[j + 1];
-                            }
-                            staging.channel_count -= 1;
-                            log::info!("prov_server: DEL_CHANNEL hash=0x{:02x}", hash);
-                            send_ok(out)?;
-                        }
-                        None => return send_error(out, err::CHANNEL_NOT_FOUND, b"channel not found"),
+                Ok(d) => match staging.remove_channel(&d.secret) {
+                    Ok(removed) => {
+                        let hash = channel_hash_var(
+                            &removed.secret[..removed.key_len_resolved()],
+                        );
+                        let default = match staging.default_channel() {
+                            Some(ch) => format!(
+                                "0x{:02x}",
+                                channel_hash_var(&ch.secret[..ch.key_len_resolved()])
+                            ),
+                            None => "none (no channels)".to_string(),
+                        };
+                        log::info!(
+                            "prov_server: DEL_CHANNEL hash=0x{:02x} — default is now {}",
+                            hash, default,
+                        );
+                        send_ok(out)?;
                     }
-                }
+                    Err(ChannelNotFound) => {
+                        return send_error(out, err::CHANNEL_NOT_FOUND, b"channel not found")
+                    }
+                },
                 Err(e) => {
                     log::warn!("prov_server: DEL_CHANNEL decode: {:?}", e);
                     return send_error(out, err::DECODE_ERROR, b"del_channel decode error");

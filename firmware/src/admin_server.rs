@@ -124,8 +124,8 @@ use firmware_core::ui::ui_task_boundary::send_or_count;
 
 use crate::advert_ts_store;
 use crate::config_store::{
-    Channel, ChannelListFull, ChannelUpsert, Contact, ContactListFull, ContactUpsert,
-    NotifDefaults, ProvisionedConfig, ROLE_CHAT,
+    Channel, ChannelListFull, ChannelNotFound, ChannelUpsert, Contact, ContactListFull,
+    ContactUpsert, NotifDefaults, ProvisionedConfig, ROLE_CHAT,
 };
 use crate::history_store::HistoryStore;
 use crate::room_session;
@@ -731,26 +731,38 @@ fn handle_frame(
             }
         }
         // ── DEL_CHANNEL ──────────────────────────────────────────────────────
+        // Removal goes through the shared `config_store::remove_channel`, the
+        // ONE compaction implementation (ADR-0019 §D3 layer 2): it shifts the
+        // list down AND promotes deterministically when the removed entry was
+        // the default (successor, else predecessor), so a delete can never
+        // leave a non-empty channel list with no default.  It returns the
+        // removed entry so this arm can log its on-air hash without re-finding
+        // it, and the promoted default so the next boot's `channels: …` line
+        // is already explained in the log.
         FRAME_DEL_CHANNEL => {
             match decode_del_channel(payload) {
-                Ok(d) => {
-                    let cnt = config.channel_count as usize;
-                    match config.channels[..cnt].iter().position(|ch| ch.secret == d.secret) {
-                        Some(idx) => {
-                            let hash = channel_hash_var(
-                                &config.channels[idx].secret
-                                    [..config.channels[idx].key_len_resolved()],
-                            );
-                            for j in idx..cnt - 1 {
-                                config.channels[j] = config.channels[j + 1];
-                            }
-                            config.channel_count -= 1;
-                            log::info!("admin_server: DEL_CHANNEL hash=0x{:02x}", hash);
-                            persist_or_rollback(config, nvs_partition, out, ConfigKind::Channel)?;
-                        }
-                        None => return send_error(out, err::CHANNEL_NOT_FOUND, b"channel not found"),
+                Ok(d) => match config.remove_channel(&d.secret) {
+                    Ok(removed) => {
+                        let hash = channel_hash_var(
+                            &removed.secret[..removed.key_len_resolved()],
+                        );
+                        let default = match config.default_channel() {
+                            Some(ch) => format!(
+                                "0x{:02x}",
+                                channel_hash_var(&ch.secret[..ch.key_len_resolved()])
+                            ),
+                            None => "none (no channels)".to_string(),
+                        };
+                        log::info!(
+                            "admin_server: DEL_CHANNEL hash=0x{:02x} — default is now {}",
+                            hash, default,
+                        );
+                        persist_or_rollback(config, nvs_partition, out, ConfigKind::Channel)?;
                     }
-                }
+                    Err(ChannelNotFound) => {
+                        return send_error(out, err::CHANNEL_NOT_FOUND, b"channel not found")
+                    }
+                },
                 Err(e) => {
                     log::warn!("admin_server: DEL_CHANNEL decode: {:?}", e);
                     return send_error(out, err::DECODE_ERROR, b"del_channel decode error");
