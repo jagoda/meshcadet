@@ -499,10 +499,12 @@ all three in sync.
   (`/meshcadet/...`), not a root site — every asset/stylesheet reference must
   be relative (`assets/foo.png`, not `/assets/foo.png`) or it 404s in
   production while still working locally from `file://`.
-- **The absolute production origin is hardcoded in exactly 9 lines** — three
-  per page (`canonical`, `og:url`, `og:image`) in `index.html`, `flash.html`,
-  and `provisioner.html` each spell out `https://jagoda.github.io/meshcadet/…`.
-  Moving to a custom domain means editing all nine and adding `site/CNAME`.
+- **The absolute production origin is hardcoded in exactly 10 places in
+  `site/`**: nine `canonical`/`og:url`/`og:image` lines across `index.html`,
+  `flash.html`, and `provisioner.html`, plus `SITE_ORIGIN` in
+  `meta.test.mjs`. Moving to a custom domain means editing all ten and adding
+  `site/CNAME`; find them all with `grep -rn 'jagoda\.github\.io' site
+  --include='*.html' --include='*.mjs'`.
 - **No build step, on purpose.** Plain HTML/CSS keeps this deployable by a
   two-step Actions job (`upload-pages-artifact` + `deploy-pages`) with zero
   toolchain. If this grows enough to need templating, revisit — but a static

@@ -219,6 +219,15 @@ manual verification checklist used before landing changes in these areas.
    this one script — see its own header), so a leak in a source comment or
    a doc paragraph is caught locally instead of showing up as a red check
    after the PR is already open.
+7. **The commit type decides the changelog entry, not the paths you
+   touched.** release-please sees one package (`.`) with no path filtering,
+   so a scope is cosmetic to it: `feat(site): …` lands in the firmware
+   changelog's "Added" section exactly like a firmware feature. Reserve
+   `feat`/`fix` for changes a firmware user would care about; site plumbing
+   or copy that isn't a firmware behavior change belongs under
+   `chore(site): …`, which `release-please-config.json` hides from the
+   changelog and which doesn't trigger a bump. `docs(site): …` is still right
+   for real documentation content — `docs` is a visible section.
 
 ## Reporting security issues
 
