@@ -5,6 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MeshCadet — LilyGo T-Deck Plus and Heltec V4 firmware</title>
   <meta name="description" content="MeshCadet is MeshCore-interop firmware for the LilyGo T-Deck Plus and Heltec WiFi LoRa 32 V4 R2 + TFT kit, with allowlist-only contacts and no advertising." />
+  <link rel="canonical" href="https://jagoda.github.io/meshcadet/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="MeshCadet" />
+  <meta property="og:title" content="MeshCadet — LilyGo T-Deck Plus and Heltec V4 firmware" />
+  <meta property="og:description" content="MeshCadet is MeshCore-interop firmware for the LilyGo T-Deck Plus and Heltec WiFi LoRa 32 V4 R2 + TFT kit, with allowlist-only contacts and no advertising." />
+  <meta property="og:url" content="https://jagoda.github.io/meshcadet/" />
+  <meta property="og:image" content="https://jagoda.github.io/meshcadet/assets/social-preview.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="MeshCadet messaging interface on a LilyGo T-Deck Plus" />
+  <meta name="twitter:card" content="summary_large_image" />
 
   <!-- GitHub Pages cannot set response headers, so the Content-Security-
        Policy lives here instead (meshcadet-channel-secret-leak-security-audit
@@ -75,6 +87,12 @@
     <section id="about" class="section">
       <div class="wrap">
         <h2>What it does</h2>
+        <p class="section-intro">
+          One firmware written in Rust on ESP-IDF, running on two ESP32-S3
+          boards with an SX1262 LoRa radio each. Both drive a 240&times;320
+          ST7789 panel: the T-Deck Plus's built-in 2.8&Prime; ST7789V2, the
+          Heltec V4's add-on ST7789 + CHSC6x touch kit.
+        </p>
         <div class="card-grid">
           <div class="card">
             <img src="assets/rocket.png" alt="" aria-hidden="true" />
