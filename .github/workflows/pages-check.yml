@@ -254,6 +254,19 @@ jobs:
         # it's shaped as domain enumeration rather than a per-instance check.
         run: node site/csp.test.mjs
 
+      - name: meta — every page has a title, description, canonical URL, and consistent social card tags
+        # The site is hand-written static HTML with no build step and no
+        # templating (site/README.md "No build step, on purpose"), so each
+        # page's <head> is an independent copy of the same metadata. This
+        # ENUMERATES every site/*.html (so a page added later cannot skip the
+        # checks) and asserts presence + internal consistency only: canonical
+        # and og:url agree, canonical URLs are unique across pages, og:image
+        # resolves to a file that actually exists under site/, and optional
+        # image dimensions are the 1200x630 social-card size. Title and
+        # description text/length are deliberately not pinned, so copy edits
+        # stay free. See the test file's own header.
+        run: node site/meta.test.mjs
+
       - name: guest-password-hygiene — the room guest password never reaches storage/console/URL and is cleared on disconnect
         # meshcadet-room-web-provisioner's binding scope requirement: drives
         # session.js's addRoom for real against hostile localStorage/
