@@ -751,10 +751,8 @@ pub fn validate_backup(b: &ConfigBackup) -> Result<(), BackupError> {
         }
         check_text_padding(&c.display_name, c.display_name_len, "contact_name")?;
         check_bool(c.telemetry_enable, "telemetry_enable")?;
-        for j in 0..i {
-            if b.contacts[j].pubkey == c.pubkey {
-                return Err(BackupError::DuplicateContact { index: i });
-            }
+        if b.contacts[..i].iter().any(|prev| prev.pubkey == c.pubkey) {
+            return Err(BackupError::DuplicateContact { index: i });
         }
     }
 
@@ -781,10 +779,8 @@ pub fn validate_backup(b: &ConfigBackup) -> Result<(), BackupError> {
         if ch.primary {
             primaries = primaries.saturating_add(1);
         }
-        for j in 0..i {
-            if b.channels[j].secret == ch.secret {
-                return Err(BackupError::DuplicateChannel { index: i });
-            }
+        if b.channels[..i].iter().any(|prev| prev.secret == ch.secret) {
+            return Err(BackupError::DuplicateChannel { index: i });
         }
     }
     if chc > 0 && primaries != 1 {
@@ -799,10 +795,8 @@ pub fn validate_backup(b: &ConfigBackup) -> Result<(), BackupError> {
             room.guest_password_len,
             "guest_password",
         )?;
-        for j in 0..i {
-            if b.rooms[j].pubkey == room.pubkey {
-                return Err(BackupError::DuplicateRoom { index: i });
-            }
+        if b.rooms[..i].iter().any(|prev| prev.pubkey == room.pubkey) {
+            return Err(BackupError::DuplicateRoom { index: i });
         }
         match b.contacts[..cc].iter().find(|c| c.pubkey == room.pubkey) {
             Some(c) if c.role == ROLE_ROOM => {}
