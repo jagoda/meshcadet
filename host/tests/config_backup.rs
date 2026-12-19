@@ -279,12 +279,12 @@ fn typical_config() -> ProvisionedConfig {
 fn max_config() -> ProvisionedConfig {
     let mut cfg = ProvisionedConfig::empty();
     cfg.contact_count = 16;
-    for i in 0..16usize {
-        cfg.contacts[i] = contact(0x10 + i as u8, ROLE_ROOM, &[b'C'; 32]);
+    for (i, slot) in cfg.contacts.iter_mut().enumerate() {
+        *slot = contact(0x10 + i as u8, ROLE_ROOM, &[b'C'; 32]);
     }
     cfg.channel_count = 8;
-    for i in 0..8usize {
-        cfg.channels[i] = channel(
+    for (i, slot) in cfg.channels.iter_mut().enumerate() {
+        *slot = channel(
             0x60 + i as u8,
             if i % 2 == 0 { 32 } else { 16 },
             i == 0,
@@ -292,8 +292,8 @@ fn max_config() -> ProvisionedConfig {
         );
     }
     cfg.room_count = 16;
-    for i in 0..16usize {
-        cfg.room_extras[i] = RoomExtra {
+    for (i, slot) in cfg.room_extras.iter_mut().enumerate() {
+        *slot = RoomExtra {
             pubkey: [0x10 + i as u8; 32],
             guest_password: [b'P'; 16],
             guest_password_len: 16,

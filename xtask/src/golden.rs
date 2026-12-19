@@ -1636,8 +1636,8 @@ fn sample_backup(name: &'static str) -> firmware_core::config_backup::ConfigBack
             b.admin_pin = [b'X'; 16];
             b.admin_pin_len = 16;
             b.contact_count = 16;
-            for i in 0..16usize {
-                b.contacts[i] = firmware_core::config_store::Contact {
+            for (i, slot) in b.contacts.iter_mut().enumerate() {
+                *slot = firmware_core::config_store::Contact {
                     pubkey: [0x10 + i as u8; 32],
                     telemetry_enable: i % 2 == 0,
                     role: 3,
@@ -1646,11 +1646,11 @@ fn sample_backup(name: &'static str) -> firmware_core::config_backup::ConfigBack
                 };
             }
             b.channel_count = 8;
-            for i in 0..8usize {
+            for (i, slot) in b.channels.iter_mut().enumerate() {
                 let key_len = if i % 2 == 0 { 32u8 } else { 16u8 };
                 let mut secret = [0u8; 32];
                 secret[..key_len as usize].fill(0x60 + i as u8);
-                b.channels[i] = firmware_core::config_store::Channel {
+                *slot = firmware_core::config_store::Channel {
                     secret,
                     key_len,
                     primary: i == 0,
@@ -1659,8 +1659,8 @@ fn sample_backup(name: &'static str) -> firmware_core::config_backup::ConfigBack
                 };
             }
             b.room_count = 16;
-            for i in 0..16usize {
-                b.rooms[i] = BackupRoom {
+            for (i, slot) in b.rooms.iter_mut().enumerate() {
+                *slot = BackupRoom {
                     pubkey: [0x10 + i as u8; 32],
                     guest_password: [b'P'; 16],
                     guest_password_len: 16,

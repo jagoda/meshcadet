@@ -1648,14 +1648,14 @@ mod tests {
         b.admin_pin = [b'X'; MAX_PIN_LEN];
         b.admin_pin_len = MAX_PIN_LEN as u8;
         b.contact_count = MAX_CONTACTS as u8;
-        for i in 0..MAX_CONTACTS {
+        for (i, slot) in b.contacts.iter_mut().enumerate() {
             let mut c = sample_contact(0x10 + i as u8, ROLE_ROOM, &[b'C'; MAX_NAME_LEN]);
             c.role = ROLE_ROOM;
-            b.contacts[i] = c;
+            *slot = c;
         }
         b.channel_count = MAX_CHANNELS as u8;
-        for i in 0..MAX_CHANNELS {
-            b.channels[i] = sample_channel(
+        for (i, slot) in b.channels.iter_mut().enumerate() {
+            *slot = sample_channel(
                 0x60 + i as u8,
                 if i % 2 == 0 { 32 } else { 16 },
                 i == 0,
@@ -1663,8 +1663,8 @@ mod tests {
             );
         }
         b.room_count = MAX_CONTACTS as u8;
-        for i in 0..MAX_CONTACTS {
-            b.rooms[i] = BackupRoom {
+        for (i, slot) in b.rooms.iter_mut().enumerate() {
+            *slot = BackupRoom {
                 pubkey: [0x10 + i as u8; 32],
                 guest_password: [b'P'; MAX_LOGIN_PASSWORD_LEN],
                 guest_password_len: MAX_LOGIN_PASSWORD_LEN as u8,
