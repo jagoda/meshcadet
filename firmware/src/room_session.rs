@@ -50,6 +50,7 @@
 //! section for the full mechanism and its host-run proof.
 
 use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
+pub use esp_idf_svc::sys::EspError;
 
 pub use firmware_core::room_session::*;
 
@@ -248,46 +249,18 @@ pub fn save_room_session(
 /// through, exactly the defect this bump exists to close, surfaced in the
 /// log for a human to notice.
 #[cfg_attr(feature = "hil", allow(dead_code))]
-pub fn delete_room_session(nvs_partition: EspNvsPartition<NvsDefault>, hash: u8) {
-    let nvs = match EspNvs::new(nvs_partition, NVS_NAMESPACE, true) {
-        Ok(nvs) => nvs,
-        Err(e) => {
-            log::warn!(
-                "room_session: failed to open NVS namespace for erase ({:?})",
-                e
-            );
-            return;
-        }
-    };
+pub fn delete_room_session(
+    nvs_partition: EspNvsPartition<NvsDefault>,
+    hash: u8,
+) -> Result<(), EspError> {
+    let nvs = EspNvs::new(nvs_partition, NVS_NAMESPACE, true)?;
     let mut key_buf = [0u8; 3];
     let key = room_key(hash, &mut key_buf);
-    if let Err(e) = nvs.remove(key) {
-        log::warn!(
-            "room_session: NVS erase failed for room 0x{:02x} ({:?})",
-            hash,
-            e
-        );
-    }
+    nvs.remove(key)?;
 
     let mut epoch_key_buf = [0u8; 3];
     let epoch_key = room_epoch_key(hash, &mut epoch_key_buf);
-    let current_epoch = match nvs.get_u8(epoch_key) {
-        Ok(v) => v.unwrap_or(0),
-        Err(e) => {
-            log::warn!(
-                "room_session: NVS epoch read failed for room 0x{:02x} ({:?}) — \
-                 bumping from 0",
-                hash,
-                e
-            );
-            0
-        }
-    };
-    if let Err(e) = nvs.set_u8(epoch_key, next_room_session_epoch(current_epoch)) {
-        log::warn!(
-            "room_session: NVS epoch bump failed for room 0x{:02x} ({:?})",
-            hash,
-            e
-        );
-    }
+    let current_epoch = nvs.get_u8(epoch_key)?.unwrap_or(0);
+    nvs.set_u8(epoch_key, next_room_session_epoch(current_epoch))?;
+    Ok(())
 }

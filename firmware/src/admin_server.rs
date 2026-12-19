@@ -147,13 +147,17 @@ use protocol::provisioning::{
     FRAME_RSP_OK, FRAME_RSP_REGION,
     FRAME_RSP_STATUS, FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN,
     FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN, FRAME_SET_REGION,
-    FRAME_OVERHEAD, LOCK_PIN_LEN, LOCK_SCREEN_ENABLE, MAX_NAME_LEN, MAX_REGION_NAME_LEN,
-    PROV_MAGIC, ProvError, RSP_DEVICE_INFO_PAYLOAD_LEN, RspLockPayload, RspStatusPayload,
+    FRAME_OVERHEAD, FRAME_EXPORT_CONFIG, FRAME_IMPORT_CONFIG_ABORT, FRAME_IMPORT_CONFIG_BEGIN,
+    FRAME_IMPORT_CONFIG_CHUNK, FRAME_IMPORT_CONFIG_COMMIT, FRAME_RSP_CONFIG_CHUNK,
+    FRAME_RSP_CONFIG_DONE, LOCK_PIN_LEN, LOCK_SCREEN_ENABLE, MAX_CONFIG_CHUNK_DATA_LEN,
+    MAX_CONFIG_CHUNK_PAYLOAD_LEN, MAX_NAME_LEN, MAX_REGION_NAME_LEN, PROV_MAGIC, ProvError,
+    RSP_CONFIG_DONE_PAYLOAD_LEN, RSP_DEVICE_INFO_PAYLOAD_LEN, RspLockPayload, RspStatusPayload,
     decode_add_channel, decode_add_contact, decode_del_channel, decode_del_contact, decode_frame,
     decode_set_device_name, decode_set_lock_config, decode_set_lock_pin, decode_set_notif_defaults,
     decode_set_pin,
-    encode_frame, encode_rsp_channel, encode_rsp_contact, encode_rsp_error, encode_rsp_identity,
-    encode_rsp_lock, encode_rsp_status, frame_needs_usb_packet_split,
+    encode_frame, encode_rsp_channel, encode_rsp_config_chunk, encode_rsp_config_done,
+    encode_rsp_contact, encode_rsp_error, encode_rsp_identity, encode_rsp_lock, encode_rsp_status,
+    frame_needs_usb_packet_split,
 };
 use protocol::{
     encode_rsp_history_entry, Identity, PolicyFilter, MAX_ADVERT_CARD_LEN,
@@ -238,6 +242,10 @@ mod err {
     /// cleanly instead of seeing a silent timeout. Same code as
     /// `provisioning_server`'s.
     pub const INTERNAL: u8          = 0x0A;
+    /// Config import/export: malformed/unsupported backup data (shared code).
+    pub const CONFIG_INVALID: u8 = protocol::provisioning::ERR_CONFIG_INVALID;
+    /// Config import/export: import frame out of sequence / incomplete (shared code).
+    pub const CONFIG_SEQUENCE: u8 = protocol::provisioning::ERR_CONFIG_SEQUENCE;
 }
 
 /// Entry point for the admin server thread.
@@ -304,7 +312,7 @@ pub fn run(
     mut config: Box<ProvisionedConfig>,
     nvs_partition: EspNvsPartition<NvsDefault>,
     evt_tx: SyncSender<UiEvent>,
-) {
+) -> bool {
     // Device display name lives in the identity store (`mc_id`/`name`), not
     // the provisioned config blob — see identity_store.rs doc comment. Load
     // whatever is already persisted (possibly set during first-boot
@@ -319,6 +327,7 @@ pub fn run(
     let mut rx_buf = [0u8; RX_BUF_LEN];
     let mut rx_len = 0usize;
     let mut stdout_ = std::io::stdout();
+    let mut import_session = firmware_core::config_backup::ConfigImportSession::new();
     // Count of `UiEvent::LockConfigChanged`/`UiEvent::LockPinChanged`
     // forwards dropped because the UI event queue was full/disconnected
     // (`send_or_count`, ADR-0012 C2) — this thread's own local counter,
@@ -417,6 +426,7 @@ pub fn run(
                 rx_buf.copy_within(frame_len..rx_len, 0);
                 rx_len -= frame_len;
 
+                let mut done = false;
                 if let Err(e) = handle_frame(
                     frame_type,
                     &payload_copy[..copy_len],
@@ -431,9 +441,14 @@ pub fn run(
                     &mut device_name_len,
                     &evt_tx,
                     &mut evt_dropped,
+                    &mut import_session,
+                    &mut done,
                     &mut stdout_,
                 ) {
                     log::warn!("admin_server: handle_frame error: {}", e);
+                }
+                if done {
+                    return true;
                 }
                 // Every handled frame's own call depth (`handle_frame` →
                 // `handle_add_room`/`handle_del_room`/… → `persist_or_rollback`/
@@ -493,6 +508,8 @@ fn handle_frame(
     device_name_len: &mut u8,
     evt_tx: &SyncSender<UiEvent>,
     evt_dropped: &mut u32,
+    import_session: &mut firmware_core::config_backup::ConfigImportSession,
+    done: &mut bool,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     match frame_type {
@@ -1133,7 +1150,13 @@ fn handle_frame(
                     // left to shadow the reset RoomExtra seed at the next
                     // boot — but only once the reset itself is durable.
                     if persist_or_rollback(config, nvs_partition, out, ConfigKind::Room)? {
-                        room_session::delete_room_session(nvs_partition.clone(), hash);
+                        if let Err(e) = room_session::delete_room_session(nvs_partition.clone(), hash) {
+                            log::warn!(
+                                "admin_server: room_session erase failed for room 0x{:02x}: {:?}",
+                                hash,
+                                e
+                            );
+                        }
                     }
                 }
                 AddRoomOutcome::ListFull => {
@@ -1223,7 +1246,13 @@ fn handle_frame(
                     // see `persist_or_rollback`'s doc and the ADD_ROOM arm's
                     // matching comment above.
                     if persist_or_rollback(config, nvs_partition, out, ConfigKind::Room)? {
-                        room_session::delete_room_session(nvs_partition.clone(), hash);
+                        if let Err(e) = room_session::delete_room_session(nvs_partition.clone(), hash) {
+                            log::warn!(
+                                "admin_server: room_session erase failed for room 0x{:02x}: {:?}",
+                                hash,
+                                e
+                            );
+                        }
                     }
                 }
                 DelRoomOutcome::NotFound => {
@@ -1615,6 +1644,148 @@ fn handle_frame(
                 SetRegionOutcome::DecodeError => {
                     log::warn!("admin_server: SET_REGION decode error");
                     return send_error(out, err::DECODE_ERROR, b"set_region decode error");
+                }
+            }
+        }
+        // ── EXPORT_CONFIG ────────────────────────────────────────────────────
+        // Read-only/idempotent canonical `.mcbk` stream. The identity seed is
+        // never read: only `identity.pubkey` is passed as informational source
+        // metadata. Streams contiguous RSP_CONFIG_CHUNK frames then
+        // RSP_CONFIG_DONE. Logs lengths/counts only, never backup bytes.
+        FRAME_EXPORT_CONFIG => {
+            match crate::config_backup_store::build_live_backup_bytes(
+                nvs_partition,
+                identity.pubkey,
+                &*device_name,
+                *device_name_len,
+                &*config,
+            ) {
+                Ok(mut bytes) => {
+                    let total_len = bytes.len() as u16;
+                    let content_len = bytes.len().saturating_sub(firmware_core::config_backup::BACKUP_CRC_LEN);
+                    let crc = firmware_core::config_backup::crc32(&bytes[..content_len]);
+                    let mut offset = 0usize;
+                    let mut chunks = 0usize;
+                    for chunk in bytes.chunks(MAX_CONFIG_CHUNK_DATA_LEN) {
+                        let mut pbuf = [0u8; MAX_CONFIG_CHUNK_PAYLOAD_LEN];
+                        let plen = encode_rsp_config_chunk(offset as u16, chunk, &mut pbuf)
+                            .map_err(|e| anyhow::anyhow!("encode config chunk: {:?}", e))?;
+                        send_frame(out, FRAME_RSP_CONFIG_CHUNK, &pbuf[..plen])?;
+                        offset += chunk.len();
+                        chunks += 1;
+                    }
+                    let mut dbuf = [0u8; RSP_CONFIG_DONE_PAYLOAD_LEN];
+                    let dlen = encode_rsp_config_done(
+                        total_len,
+                        crc,
+                        firmware_core::config_backup::BACKUP_VERSION,
+                        &mut dbuf,
+                    );
+                    send_frame(out, FRAME_RSP_CONFIG_DONE, &dbuf[..dlen])?;
+                    for b in &mut bytes {
+                        *b = 0;
+                    }
+                    log::info!(
+                        "admin_server: EXPORT_CONFIG — {} bytes in {} chunk(s) (contacts={} channels={} rooms={})",
+                        total_len,
+                        chunks,
+                        config.contact_count,
+                        config.channel_count,
+                        config.room_count,
+                    );
+                }
+                Err(crate::config_backup_store::LiveBackupError::Invalid(e)) => {
+                    log::warn!("admin_server: EXPORT_CONFIG — live config invalid: {}", e);
+                    return send_error(out, err::CONFIG_INVALID, b"config backup invalid");
+                }
+                Err(crate::config_backup_store::LiveBackupError::Storage(e)) => {
+                    log::error!("admin_server: EXPORT_CONFIG — storage read failed: {}", e);
+                    return send_error(out, err::STORAGE_ERROR, b"config backup read failed");
+                }
+            }
+        }
+        // ── IMPORT_CONFIG_BEGIN / CHUNK / COMMIT / ABORT ────────────────────
+        // Shared pure state machine in firmware_core::config_backup. No flash
+        // write happens before COMMIT; on COMMIT the canonical backup blob is
+        // written to the NVS journal as the single commit point, then RSP_OK,
+        // 250 ms USB drain, and return `done` so the caller reboots. Log lines
+        // carry offsets/lengths/errors only, never staging bytes.
+        FRAME_IMPORT_CONFIG_BEGIN
+        | FRAME_IMPORT_CONFIG_CHUNK
+        | FRAME_IMPORT_CONFIG_COMMIT
+        | FRAME_IMPORT_CONFIG_ABORT => {
+            use firmware_core::config_backup::ImportFrameAction;
+            match firmware_core::config_backup::handle_import_frame(import_session, frame_type, payload) {
+                ImportFrameAction::ReplyOk => {
+                    if frame_type == FRAME_IMPORT_CONFIG_ABORT {
+                        log::info!("admin_server: IMPORT_CONFIG ABORT — staging cleared");
+                    } else if frame_type == FRAME_IMPORT_CONFIG_BEGIN {
+                        log::info!(
+                            "admin_server: IMPORT_CONFIG BEGIN — version={} total_len={} staged={}",
+                            firmware_core::config_backup::BACKUP_VERSION,
+                            import_session.expected_total_len(),
+                            import_session.staged_len(),
+                        );
+                    } else {
+                        log::info!(
+                            "admin_server: IMPORT_CONFIG CHUNK — staged={}/{}",
+                            import_session.staged_len(),
+                            import_session.expected_total_len(),
+                        );
+                    }
+                    send_ok(out)?;
+                }
+                ImportFrameAction::RejectConfigInvalid => {
+                    log::warn!("admin_server: config import rejected (invalid) — session cleared");
+                    return send_error(out, err::CONFIG_INVALID, b"config backup invalid");
+                }
+                ImportFrameAction::RejectConfigSequence => {
+                    log::warn!("admin_server: config import rejected (sequence) — session cleared");
+                    return send_error(
+                        out,
+                        err::CONFIG_SEQUENCE,
+                        b"config import sequence error",
+                    );
+                }
+                ImportFrameAction::CommitReady {
+                    mut canonical,
+                    contact_count,
+                    channel_count,
+                    room_count,
+                } => {
+                    let journal_res = crate::config_backup_store::write_pending_idempotent(
+                        nvs_partition,
+                        &canonical,
+                    );
+                    let bytes_len = canonical.len();
+                    for b in &mut canonical {
+                        *b = 0;
+                    }
+                    match journal_res {
+                        Ok(wrote) => {
+                            import_session.abort();
+                            log::info!(
+                                "admin_server: IMPORT_CONFIG COMMIT — journal {} ({} bytes; contacts={} channels={} rooms={})",
+                                if wrote { "written" } else { "already present" },
+                                bytes_len,
+                                contact_count,
+                                channel_count,
+                                room_count,
+                            );
+                            send_ok(out)?;
+                            // USB-DRAIN GUARD: give the RSP_OK bytes time to
+                            // reach the host before the caller reboots.
+                            esp_idf_hal::delay::FreeRtos::delay_ms(250);
+                            *done = true;
+                        }
+                        Err(e) => {
+                            log::error!(
+                                "admin_server: IMPORT_CONFIG journal write failed: {:?}",
+                                e
+                            );
+                            return send_error(out, err::STORAGE_ERROR, b"NVS journal write failed");
+                        }
+                    }
                 }
             }
         }

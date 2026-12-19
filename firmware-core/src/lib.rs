@@ -90,6 +90,7 @@ pub mod board;
 #[cfg(feature = "diagnostics")]
 pub mod board_diag;
 pub mod channel_set;
+pub mod config_backup;
 pub mod config_store;
 pub mod device_info;
 pub mod dispatcher;

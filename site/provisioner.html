@@ -602,6 +602,72 @@
           <p id="clear-history-status" class="muted form-status" role="status"></p>
         </div>
 
+        <div class="flash-panel" id="config-backup-panel" hidden>
+          <h2>14. Backup &amp; restore device config</h2>
+          <div class="warn-box">
+            <p>
+              <strong>Backup files are NOT encrypted and contain secrets:</strong>
+              every channel secret, room guest password, admin PIN, and lock PIN
+              are stored in the <code>.mcbk</code> file in plaintext. Treat the
+              file like a password — anyone who has it can join your channels
+              and rooms or use those PINs.
+            </p>
+            <p>
+              <strong>Not included:</strong> the device's Ed25519 identity
+              seed/private key is <strong>NOT</strong> included in the backup and
+              is never exported or changed by restore (the device keeps its own
+              identity). Conversation history is <strong>NOT</strong> included
+              and is <strong>NOT</strong> cleared by export or restore.
+            </p>
+          </div>
+
+          <h3>Export backup</h3>
+          <p>
+            Read the complete device configuration into this browser, review the
+            non-secret summary, then explicitly download the <code>.mcbk</code>
+            file. Nothing is downloaded until you click
+            <em>Download backup (.mcbk)</em>.
+          </p>
+          <div class="cta-row">
+            <button id="config-export-read-button" class="btn btn-primary" type="button">Read config from device</button>
+            <button id="config-export-download-button" class="btn btn-ghost" type="button" hidden>Download backup (.mcbk)</button>
+            <button id="config-export-cancel-button" class="btn btn-ghost" type="button" hidden>Discard</button>
+          </div>
+          <p id="config-export-summary" class="muted" role="status">—</p>
+          <p id="config-export-status" class="muted form-status" role="status"></p>
+
+          <h3>Import / restore backup</h3>
+          <p>
+            Choose a <code>.mcbk</code> file. It is validated locally (format,
+            checksum, and semantics) before anything is sent to the device.
+            Restoring <strong>replaces the whole device configuration</strong>
+            (contacts, channels, rooms, notification/lock/display settings,
+            device name, region, admin PIN, lock PIN) and reboots the device to
+            apply it atomically. The device's Ed25519 identity seed/private key
+            and message history are untouched.
+          </p>
+          <label class="version-label" for="config-import-file">Backup file (.mcbk)</label>
+          <input id="config-import-file" class="text-input" type="file" accept=".mcbk,application/octet-stream" />
+          <p id="config-import-summary" class="muted" role="status">—</p>
+          <div id="config-import-confirm" class="warn-box" hidden>
+            <p>
+              <strong>This replaces the device's whole configuration.</strong>
+              The device will reboot. Its Ed25519 identity/private key stays its
+              own and history is not cleared, but all contacts, channels, rooms,
+              settings, region, admin PIN, and lock PIN will be replaced.
+            </p>
+            <label class="checkbox-label">
+              <input id="config-import-ack" type="checkbox" />
+              I understand this replaces the whole device configuration.
+            </label>
+            <div class="cta-row">
+              <button id="config-import-button" class="btn btn-danger" type="button" disabled>Replace device config…</button>
+              <button id="config-import-cancel-button" class="btn btn-ghost" type="button">Cancel</button>
+            </div>
+          </div>
+          <p id="config-import-status" class="muted form-status" role="status"></p>
+        </div>
+
         <p class="muted">
           MeshCadet is provided as-is, with no warranty and no guarantee of
           safety — read the full disclaimer in the

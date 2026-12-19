@@ -136,7 +136,28 @@ import {
   FRAME_RSP_NOTIF_DEFAULTS,
   MAX_RSP_HISTORY_ENTRY_PAYLOAD,
   MAX_ADVERT_CARD_LEN,
+  MAX_CONFIG_CHUNK_PAYLOAD_LEN,
+  FRAME_EXPORT_CONFIG,
+  FRAME_IMPORT_CONFIG_BEGIN,
+  FRAME_IMPORT_CONFIG_CHUNK,
+  FRAME_IMPORT_CONFIG_COMMIT,
+  FRAME_IMPORT_CONFIG_ABORT,
+  FRAME_RSP_CONFIG_CHUNK,
+  FRAME_RSP_CONFIG_DONE,
+  decodeRspConfigChunk,
+  decodeRspConfigDone,
+  encodeImportConfigBegin,
+  encodeImportConfigChunk,
 } from "./codec.js";
+import {
+  BACKUP_CRC_LEN,
+  BACKUP_VERSION,
+  MAX_BACKUP_LEN,
+  chunkConfigBackup,
+  crc32 as backupCrc32,
+  decodeConfigBackup,
+  scrubConfigBackup,
+} from "./config-backup.js";
 import {
   formatAttempt,
   formatError,
@@ -153,6 +174,7 @@ import {
 } from "./ready-marker.js";
 import {
   COMMAND_FLASH,
+  COMMAND_READ,
   COMMAND_STREAM,
   DEVICE_BUSY_WAIT_MS,
   DEVICE_INFO_ATTEMPT_MS,
@@ -225,7 +247,11 @@ const FRAME_TIMEOUT_MS = 5_000;
  * smaller of the two would misclassify every genuine advert-card frame as
  * noise and byte-drain it into a timeout.
  */
-const MAX_VALID_FRAME_PAYLOAD_LEN = Math.max(MAX_RSP_HISTORY_ENTRY_PAYLOAD, MAX_ADVERT_CARD_LEN);
+const MAX_VALID_FRAME_PAYLOAD_LEN = Math.max(
+  MAX_RSP_HISTORY_ENTRY_PAYLOAD,
+  MAX_ADVERT_CARD_LEN,
+  MAX_CONFIG_CHUNK_PAYLOAD_LEN
+);
 
 /**
  * Every provisioning response frame type this protocol defines. Used by
@@ -268,6 +294,8 @@ const ALL_RSP_FRAME_TYPES = new Set([
   // budget and therefore that stray tolerance.
   FRAME_RSP_DEVICE_INFO,
   FRAME_RSP_NOTIF_DEFAULTS,
+  FRAME_RSP_CONFIG_CHUNK,
+  FRAME_RSP_CONFIG_DONE,
 ]);
 
 /**
@@ -639,6 +667,15 @@ export class ProvisionerSession {
    * reads, no extra calls, no extra output.
    */
   #diagSink = null;
+
+  /**
+   * True for the duration of an exportConfig/importConfig exchange. Raw RX
+   * bytes during that window can contain the unencrypted `.mcbk` backup
+   * (channel secrets, room guest passwords, PINs), so diagnostic raw RX
+   * logging is redacted to a byte-count warning and discarded-byte previews
+   * are not retained/dumped.
+   */
+  #secretTransferActive = false;
 
   // ── Link-health bookkeeping ──────────────────────────────────────────
 
@@ -1595,6 +1632,263 @@ export class ProvisionerSession {
    * should also drop its reference and clear any input field after this
    * resolves — see `provisioner.js`'s `handleSetPin`.)
    */
+  /**
+   * Export the complete logical device config as canonical `.mcbk` bytes.
+   * Streams RSP_CONFIG_CHUNK frames (contiguous offsets) then RSP_CONFIG_DONE;
+   * verifies chunk order/size, DONE total_len/crc32/version, the backup CRC-32,
+   * and strict schema/semantic validity before returning the bytes.
+   *
+   * The returned bytes are an UNENCRYPTED bearer secret. This method never
+   * logs or persists them; callers must scrub them (`.fill(0)`) when done and
+   * only pass non-secret summaries to the DOM/console.
+   */
+  async exportConfig() {
+    return this.#exclusive(async () => {
+      this.#secretTransferActive = true;
+      this.#discardPreview = new Uint8Array(0);
+      try {
+        let { frameType, payload } = await this.#sendRecvWithRetry(
+          FRAME_EXPORT_CONFIG,
+          new Uint8Array(0),
+          (ft) => ft === FRAME_RSP_CONFIG_CHUNK || ft === FRAME_RSP_CONFIG_DONE,
+          "config export"
+        );
+        const parts = [];
+        let offset = 0;
+        let strayFrames = 0;
+        while (true) {
+          if (frameType === FRAME_RSP_CONFIG_CHUNK) {
+            const chunk = decodeRspConfigChunk(payload);
+            if (chunk.data_len === 0) {
+              throw new Error("malformed RSP_CONFIG_CHUNK payload: data_len 0");
+            }
+            if (chunk.offset !== offset) {
+              throw new Error(
+                `config export chunk sequence error: expected offset ${offset}, got ${chunk.offset}`
+              );
+            }
+            if (offset + chunk.data_len > MAX_BACKUP_LEN) {
+              throw new Error(`config export exceeds maximum backup size (${MAX_BACKUP_LEN} bytes)`);
+            }
+            parts.push(chunk.data.slice(0, chunk.data_len));
+            offset += chunk.data_len;
+          } else if (frameType === FRAME_RSP_CONFIG_DONE) {
+            const done = decodeRspConfigDone(payload);
+            if (done.version !== BACKUP_VERSION) {
+              throw new Error(`config export unsupported backup version ${done.version}`);
+            }
+            if (done.total_len !== offset) {
+              throw new Error(
+                `config export length mismatch: DONE declared ${done.total_len} bytes, received ${offset}`
+              );
+            }
+            if (offset < BACKUP_CRC_LEN) {
+              throw new Error("config export too short for a backup");
+            }
+            const bytes = new Uint8Array(offset);
+            let at = 0;
+            for (const p of parts) {
+              bytes.set(p, at);
+              at += p.length;
+            }
+            for (const p of parts) p.fill(0);
+            const actualCrc = backupCrc32(bytes.subarray(0, offset - BACKUP_CRC_LEN));
+            if (actualCrc !== done.crc32) {
+              bytes.fill(0);
+              throw new Error(
+                `config export CRC mismatch: DONE declared 0x${done.crc32.toString(16)}, computed 0x${actualCrc.toString(16)}`
+              );
+            }
+            try {
+              decodeConfigBackup(bytes);
+            } catch (err) {
+              bytes.fill(0);
+              throw new Error(`device exported invalid config backup: ${err.message || err}`);
+            }
+            return bytes;
+          } else if (frameType === FRAME_RSP_ERROR) {
+            throw deviceErrorFrom(payload);
+          } else {
+            const classification = classifyResponseFrame({
+              frameType,
+              isExpected: (ft) => ft === FRAME_RSP_CONFIG_CHUNK || ft === FRAME_RSP_CONFIG_DONE,
+              recognizedTypes: ALL_RSP_FRAME_TYPES,
+              strayFramesSoFar: strayFrames,
+              label: "config export",
+            });
+            if (classification.outcome === OUTCOME_STRAY) {
+              strayFrames = classification.strayFrames;
+            } else {
+              throw new Error(classification.message || `unexpected frame 0x${hex2(frameType)} during config export`);
+            }
+          }
+          ({ frameType, payload } = await this.#recvFrame(this.#frameTimeoutMs));
+        }
+      } finally {
+        this.#secretTransferActive = false;
+      }
+    });
+  }
+
+  /**
+   * Import a validated `.mcbk` backup, replacing the entire device config via
+   * chunked staging + a journaled COMMIT. The bytes are strictly validated
+   * locally BEFORE any frame is sent. BEGIN/CHUNK retries are idempotent;
+   * failures trigger a best-effort ABORT. After COMMIT is sent, a link
+   * drop/timeout is reported as `{ committed: true, postCommitDisconnect:
+   * true }` because the device reboots to apply the journal — the page should
+   * show a reconnect/verify message rather than an error.
+   */
+  async importConfig(bytes, { onProgress } = {}) {
+    if (!(bytes instanceof Uint8Array)) {
+      throw new Error("importConfig: backup must be a Uint8Array");
+    }
+    const parsed = decodeConfigBackup(bytes);
+    scrubConfigBackup(parsed);
+    const totalLen = bytes.length;
+    const crc = backupCrc32(bytes.subarray(0, totalLen - BACKUP_CRC_LEN));
+    const chunks = chunkConfigBackup(bytes);
+    return this.#exclusive(async () => {
+      this.#secretTransferActive = true;
+      this.#discardPreview = new Uint8Array(0);
+      try {
+        try {
+          await this.#sendAndExpectOk(
+            FRAME_IMPORT_CONFIG_BEGIN,
+            encodeImportConfigBegin(BACKUP_VERSION, totalLen, crc)
+          );
+          let chunkIndex = 0;
+          for (const { offset, data } of chunks) {
+            const payload = encodeImportConfigChunk(offset, data);
+            try {
+              await this.#sendAndExpectOk(FRAME_IMPORT_CONFIG_CHUNK, payload);
+            } finally {
+              payload.fill(0);
+              data.fill(0);
+            }
+            chunkIndex += 1;
+            if (typeof onProgress === "function") {
+              try {
+                onProgress({
+                  sent: chunkIndex,
+                  total: chunks.length,
+                  offset,
+                  total_len: totalLen,
+                });
+              } catch {
+                // A UI progress callback must never break the transfer.
+              }
+            }
+          }
+        } catch (err) {
+          await this.#bestEffortAbortImport();
+          throw err;
+        }
+        // COMMIT is sent once, then retried idempotently on timeout while the
+        // link is alive; post-commit disconnect is the expected reboot path.
+        try {
+          await this.#beginCommand(FRAME_IMPORT_CONFIG_COMMIT);
+          const budget = budgetForCommand(FRAME_IMPORT_CONFIG_COMMIT, {
+            fastAttemptMs: this.#retryAttemptMs,
+            fastTotalMs: this.#retryTotalMs,
+            flashAttemptMs: this.#flashAttemptMs,
+            flashTotalMs: this.#flashTotalMs,
+            streamReactionMs: this.#streamReactionMs,
+            streamTotalMs: this.#streamTotalMs,
+          });
+          const attemptMs = budget.attemptMs ?? this.#retryAttemptMs;
+          const totalMs = budget.totalMs ?? this.#retryTotalMs;
+          const overallDeadline = Date.now() + totalMs;
+          let attempt = 0;
+          let sentOnce = false;
+          while (true) {
+            if (this.#fatalError && !sentOnce) {
+              throw this.#fatalError;
+            }
+            attempt += 1;
+            try {
+              await this.#sendFrame(FRAME_IMPORT_CONFIG_COMMIT, new Uint8Array(0));
+              sentOnce = true;
+            } catch (err) {
+              if (sentOnce) {
+                return { committed: true, postCommitDisconnect: true };
+              }
+              throw err;
+            }
+            const attemptDeadline = Math.min(Date.now() + attemptMs, overallDeadline);
+            let timedOut = false;
+            while (Date.now() < attemptDeadline) {
+              const remaining = Math.max(1, attemptDeadline - Date.now());
+              let frame;
+              try {
+                frame = await this.#recvFrame(remaining);
+              } catch (err) {
+                if (sentOnce && (this.#fatalError || String(err.message || "").includes("timeout waiting"))) {
+                  timedOut = true;
+                  break;
+                }
+                if (sentOnce) {
+                  return { committed: true, postCommitDisconnect: true };
+                }
+                throw err;
+              }
+              if (frame.frameType === FRAME_RSP_OK) {
+                return { committed: true, postCommitDisconnect: false };
+              }
+              if (frame.frameType === FRAME_RSP_ERROR) {
+                await this.#bestEffortAbortImport();
+                throw deviceErrorFrom(frame.payload);
+              }
+              if (isRecognizedResponseFrame(frame.frameType, ALL_RSP_FRAME_TYPES)) {
+                continue;
+              }
+              throw new Error(`unexpected frame 0x${hex2(frame.frameType)} to config import COMMIT`);
+            }
+            if (this.#fatalError) {
+              return { committed: true, postCommitDisconnect: true };
+            }
+            if (!timedOut || Date.now() >= overallDeadline) {
+              return { committed: true, postCommitDisconnect: true };
+            }
+            const waitMs = Math.min(
+              retryBackoffMs(budget.kind, attempt),
+              Math.max(0, overallDeadline - Date.now())
+            );
+            if (waitMs > 0) {
+              await this.#sleepBounded(waitMs);
+            }
+            if (this.#fatalError) {
+              return { committed: true, postCommitDisconnect: true };
+            }
+          }
+        } catch (err) {
+          throw err;
+        }
+      } finally {
+        this.#secretTransferActive = false;
+      }
+    });
+  }
+
+  async #bestEffortAbortImport() {
+    try {
+      const budget = {
+        kind: COMMAND_READ,
+        attemptMs: Math.min(this.#retryAttemptMs, 500),
+        totalMs: Math.min(this.#retryTotalMs, 1_000),
+      };
+      await this.#sendRecvWithRetry(
+        FRAME_IMPORT_CONFIG_ABORT,
+        new Uint8Array(0),
+        (ft) => ft === FRAME_RSP_OK,
+        "config import ABORT",
+        budget
+      );
+    } catch {
+      // Best effort: preserve the original failure.
+    }
+  }
+
   async setPin(pin) {
     const payload = encodeSetPin(pin);
     try {
@@ -2666,6 +2960,12 @@ export class ProvisionerSession {
     if (this.#discardPreview.length === 0) {
       return;
     }
+    if (this.#secretTransferActive) {
+      console.warn(
+        `MeshCadet provisioner: ${this.#discardPreview.length} discarded (non-frame) bytes during a config transfer — [redacted: config backup contains secrets]`
+      );
+      return;
+    }
     const hex = Array.from(this.#discardPreview, (b) => b.toString(16).padStart(2, "0")).join(" ");
     const ascii = Array.from(this.#discardPreview, (b) =>
       b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : "."
@@ -2688,6 +2988,9 @@ export class ProvisionerSession {
       return;
     }
     this.#scanForRebootBanner(bytes);
+    if (this.#secretTransferActive) {
+      return;
+    }
     if (this.#discardPreview.length >= DISCARD_PREVIEW_CAP) {
       return;
     }
@@ -2964,6 +3267,16 @@ export class ProvisionerSession {
 
   #diagRx(bytes) {
     if (this.#diagSink === null) {
+      return;
+    }
+    if (this.#secretTransferActive) {
+      this.#diag(
+        formatEvent(
+          Date.now(),
+          "RX",
+          `${bytes.length} B [redacted: config backup contains secrets]`
+        )
+      );
       return;
     }
     this.#diag(formatRxChunk(Date.now(), bytes));

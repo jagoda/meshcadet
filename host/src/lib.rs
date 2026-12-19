@@ -4,6 +4,7 @@
 //! Exposes `transport` and `session` as public modules so the `meshcadet`
 //! binary and integration tests share the same implementation.
 
+pub mod config_backup;
 pub mod history_format;
 pub mod session;
 pub mod status_format;

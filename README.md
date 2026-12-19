@@ -526,7 +526,23 @@ cargo run -p host -- --port /dev/ttyACM0 update-channel --secret-env CHANNEL_SEC
 cargo run -p host -- --port /dev/ttyACM0 add-room --pubkey <HEX64> --name "Lobby" --password-stdin
 cargo run -p host -- --port /dev/ttyACM0 update-room --pubkey <HEX64> --name "Lobby Renamed"
 cargo run -p host -- --port /dev/ttyACM0 commit
+# Whole-config export/restore (`.mcbk`, unencrypted bearer secret — see warning below)
+cargo run -p host -- --port /dev/ttyACM0 export-config --output backup.mcbk
+cargo run -p host -- --port /dev/ttyACM0 import-config --input backup.mcbk
 ```
+
+`export-config` writes contacts, channels, room guest passwords, effective
+runtime settings, device name, region, admin PIN, and screen-lock PIN as a
+versioned `.mcbk` backup (mode 0600, atomic temp+rename; refuses an existing
+destination unless `--force`). **The backup is unencrypted and contains those
+secrets — treat it like a password.** It never includes the Ed25519 identity
+seed/private key (only the public key as informational metadata), message
+history, learned room session state, replay state, advert timestamp, battery
+calibration, GPS baud, or the radio preset. `import-config` validates the file
+locally first, requires confirmation unless `--yes` (non-TTY fails without
+`--yes`), replaces the whole configuration, and reboots the device to apply it
+atomically via an NVS journal; identity and history are untouched. The web
+provisioner exposes the same Backup & restore panel.
 
 Existing contacts, channels, and rooms can be edited in place without removing
 and re-adding them: `update-contact` changes telemetry and/or the display name

@@ -325,6 +325,36 @@ check("decodeRspAdvert accepts a minimal 102-byte structurally valid payload (em
   assert.notEqual(card, payload, "must return a copy, not an alias of the input buffer");
 });
 
+check("config chunk encode/decode rejects empty, oversize and truncated payloads", () => {
+  assert.throws(() => codec.encodeImportConfigChunk(0, new Uint8Array(0)), /1\.\.128/);
+  assert.throws(() => codec.encodeImportConfigChunk(0, new Uint8Array(129)), /1\.\.128/);
+  assert.throws(
+    () => codec.decodeConfigChunk(new Uint8Array([0, 0, 0])),
+    (err) => err instanceof codec.ProvError && err.kind === "ConfigChunkInvalid"
+  );
+  const payload = codec.encodeImportConfigChunk(0, new Uint8Array([1, 2, 3]));
+  assert.equal(payload.length, 6);
+  assert.equal(payload[2], 3);
+  const decoded = codec.decodeRspConfigChunk(payload);
+  assert.equal(decoded.offset, 0);
+  assert.equal(decoded.data_len, 3);
+  assert.equal(decoded.data.length, codec.MAX_CONFIG_CHUNK_DATA_LEN);
+  assert.deepEqual(Array.from(decoded.data.subarray(0, 3)), [1, 2, 3]);
+});
+
+check("config frame IDs and error codes match ADR-0020", () => {
+  assert.equal(codec.FRAME_EXPORT_CONFIG, 0x73);
+  assert.equal(codec.FRAME_IMPORT_CONFIG_BEGIN, 0x74);
+  assert.equal(codec.FRAME_IMPORT_CONFIG_CHUNK, 0x75);
+  assert.equal(codec.FRAME_IMPORT_CONFIG_COMMIT, 0x76);
+  assert.equal(codec.FRAME_IMPORT_CONFIG_ABORT, 0x77);
+  assert.equal(codec.FRAME_RSP_CONFIG_CHUNK, 0x91);
+  assert.equal(codec.FRAME_RSP_CONFIG_DONE, 0x92);
+  assert.equal(codec.ERR_CONFIG_INVALID, 0x0b);
+  assert.equal(codec.ERR_CONFIG_SEQUENCE, 0x0c);
+  assert.equal(codec.MAX_CONFIG_CHUNK_PAYLOAD_LEN, 131);
+});
+
 // ── Golden-vector conformance ─────────────────────────────────────────────────
 
 const ENCODE_OPS = {
@@ -343,6 +373,13 @@ const ENCODE_OPS = {
   commit_provisioning: () => new Uint8Array(0),
   export_history: () => new Uint8Array(0),
   clear_history: () => new Uint8Array(0),
+  export_config: () => new Uint8Array(0),
+  import_config_begin: (p) =>
+    codec.encodeImportConfigBegin(p.version, p.total_len, p.crc32),
+  import_config_chunk: (p) =>
+    codec.encodeImportConfigChunk(p.offset, codec.hexToBytes(p.data)),
+  import_config_commit: () => new Uint8Array(0),
+  import_config_abort: () => new Uint8Array(0),
   add_contact: (p) => codec.encodeAddContact(codec.hexToBytes(p.pubkey), p.telemetry_enable, p.name),
   del_contact: (p) => codec.encodeDelContact(codec.hexToBytes(p.pubkey)),
   update_contact: (p) => codec.encodeUpdateContact(codec.hexToBytes(p.pubkey), p.telemetry_enable, p.name),
@@ -370,6 +407,8 @@ const DECODE_OPS = {
   rsp_region: codec.decodeRspRegion,
   rsp_device_info: codec.decodeRspDeviceInfo,
   rsp_notif_defaults: codec.decodeRspNotifDefaults,
+  rsp_config_chunk: codec.decodeRspConfigChunk,
+  rsp_config_done: codec.decodeRspConfigDone,
 };
 
 // Fields that are raw byte arrays (`Uint8Array`) in codec.js's decoded

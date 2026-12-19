@@ -160,6 +160,8 @@ mod advert_ts_store;
 mod identity_store;
 // Config store + provisioning server — production builds only.
 #[cfg(not(feature = "hil"))]
+mod config_backup_store;
+#[cfg(not(feature = "hil"))]
 mod config_store;
 mod channel_set;
 #[cfg(not(feature = "hil"))]
@@ -983,6 +985,13 @@ fn run() -> anyhow::Result<()> {
 
     // 2. Load identity
     let nvs_partition = EspDefaultNvsPartition::take()?;
+
+    // 2.1. Pending config-import journal apply — BEFORE any config/UI/runtime
+    // reader (and before identity load; it only writes `mc_id`/`name`, never
+    // the seed). A failed apply fails closed (reboots) with the journal
+    // retained, so consumers never observe a half-restored configuration.
+    #[cfg(not(feature = "hil"))]
+    config_backup_store::apply_pending_before_boot(&nvs_partition);
 
     #[cfg(feature = "hil")]
     let identity = {
@@ -2361,7 +2370,7 @@ fn run() -> anyhow::Result<()> {
             // and drive a follow-on trim once hardware is available.
             .stack_size(24576)
             .spawn(move || {
-                admin_server::run(
+                let committed = admin_server::run(
                     &HISTORY,
                     &GPS_STATUS,
                     &BATTERY_STATUS,
@@ -2371,6 +2380,10 @@ fn run() -> anyhow::Result<()> {
                     nvs_for_parent,
                     evt_tx_for_admin,
                 );
+                if committed {
+                    log::info!("admin_server: config import committed — rebooting");
+                    unsafe { esp_idf_svc::sys::esp_restart() };
+                }
             })
             .expect("admin_server thread spawn failed");
         log::info!("admin server thread started");

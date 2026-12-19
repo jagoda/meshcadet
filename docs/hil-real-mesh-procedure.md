@@ -825,7 +825,39 @@ step 6 fails to report charging on the first read, check that
 `BatteryDriver::new` routes its initial sample through `battery_poll_step`
 rather than seeding `cached_charging: false` unconditionally.
 
+### S. Config backup/restore + journal recovery (optional)
+
+Optional verification for the `.mcbk` backup/restore path (ADR-0020). The
+backup file is unencrypted and contains channel secrets, room guest passwords,
+admin PIN, and lock PIN — handle it accordingly; it contains neither the
+Ed25519 identity seed/private key nor message history.
+
+1. Configure a device with at least one contact, one channel, one room, a
+   device name, a region, notification/lock settings, and both PINs. Note its
+   `status` pubkey and at least one flash message.
+2. Run `meshcadet --port <PORT> export-config --output /tmp/test.mcbk`.
+   **Expected:** non-secret summary + path printed (never key/PIN values),
+   file mode 0600; re-running without `--force` refuses to overwrite.
+3. Run `meshcadet --port <PORT> status` (or the web provisioner) to confirm
+   the device identity and config are unchanged (export is read-only).
+4. Run `meshcadet --port <PORT> import-config --input /tmp/test.mcbk` (or the
+   web panel's Import flow with the warning acknowledgement + native confirm).
+   **Expected:** BEGIN/CHUNK/COMMIT acknowledged, device replies `RSP_OK` then
+   reboots (~250 ms USB drain); host/web reports reboot/reconnect.
+5. Reconnect and verify: `status`/`export-config`/lists show the restored
+   config, the **same identity pubkey** as step 1, message history still
+   present, and each room re-login fresh (learned `out_path`/`sync_since`
+   reset). Check the boot log for `config_backup: pending journal applied`;
+   `mc_bak/pending` is erased only after all apply writes succeed.
+6. Journal recovery/failure behavior: the boot path checks `mc_bak/pending`
+   before any config/UI/runtime reader. If a journal apply write fails, the
+   journal is retained, boot fails closed and reboots to retry rather than
+   starting with a mixed config; a corrupt/incomplete journal is likewise
+   rejected before any store write. Do not clear the identity seed or
+   history while testing recovery — those stores are never touched by this
+   feature.
+
 ### Acceptance verdict
 
-All steps A–R must pass on the real T-Deck Plus hardware.  Log the flash image
+All steps A–S must pass on the real T-Deck Plus hardware.  Log the flash image
 commit hash and the run date in the acceptance record.

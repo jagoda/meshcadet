@@ -21,6 +21,7 @@
 | [0017](0017-power-off-and-deep-sleep.md) | Power-Off and Low-Power State: A Hardware Latch on One Board, Software Deep Sleep on the Other | Not planned (2026-11-29) |
 | [0018](0018-heltec-ui-orientation.md) | Heltec V4 UI Architecture and Orientation Policy: Portrait by Default, Landscape Compose, Shared Components per Frame | Proposed (2026-11-28) |
 | [0019](0019-multichannel-group-messaging.md) | Multi-Channel Group Messaging: Every Provisioned Channel Transmits and Decrypts, `primary` Becomes the Default Channel | Proposed (2026-11-29) |
+| [0020](0020-device-config-backup.md) | Device Config Backup/Restore (`.mcbk`): Logical Format, Chunked Transfer, Journaled Boot-Apply | Accepted (2026-12-19) |
 
 ADR-0001 is the project's founding charter: the design decisions made before
 any code was written. Subsequent ADRs (UI toolkit choice, provisioning wire

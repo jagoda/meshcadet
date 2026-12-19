@@ -53,6 +53,14 @@ export const MAX_RSP_HISTORY_ENTRY_PAYLOAD = 73;
 // From protocol::advert — the self-advert "biz card" FRAME_RSP_ADVERT carries
 // as its whole payload, verbatim (see FRAME_RSP_ADVERT's doc comment below).
 export const MAX_ADVERT_CARD_LEN = 134;
+// Config-backup transfer (ADR-0020): chunk payload = offset(2 LE)+data_len(1)+data(<=128).
+export const MAX_CONFIG_CHUNK_DATA_LEN = 128;
+export const CONFIG_CHUNK_HEADER_LEN = 3;
+export const MAX_CONFIG_CHUNK_PAYLOAD_LEN = CONFIG_CHUNK_HEADER_LEN + MAX_CONFIG_CHUNK_DATA_LEN;
+export const IMPORT_CONFIG_BEGIN_PAYLOAD_LEN = 7;
+export const RSP_CONFIG_DONE_PAYLOAD_LEN = 7;
+export const ERR_CONFIG_INVALID = 0x0b;
+export const ERR_CONFIG_SEQUENCE = 0x0c;
 
 // ── Frame-type constants (mirrors provisioning.rs "Frame type constants") ───
 
@@ -191,6 +199,24 @@ export const FRAME_SET_REGION = 0x54;
 export const FRAME_COMMIT_PROVISIONING = 0x70;
 export const FRAME_EXPORT_HISTORY = 0x71;
 export const FRAME_CLEAR_HISTORY = 0x72;
+/**
+ * Export the complete logical config as canonical `.mcbk` bytes, streamed as
+ * `FRAME_RSP_CONFIG_CHUNK` frames then `FRAME_RSP_CONFIG_DONE`. Payload:
+ * empty. Read-only/idempotent. Identity seed/private key and message history
+ * are excluded. See ADR-0020.
+ */
+export const FRAME_EXPORT_CONFIG = 0x73;
+/** Import BEGIN: `version(1) | total_len(2 LE) | crc32(4 LE)`. */
+export const FRAME_IMPORT_CONFIG_BEGIN = 0x74;
+/**
+ * Import CHUNK: `offset(2 LE) | data_len(1) | data(<=128)`, max 131 bytes.
+ * Contiguous from 0; exact retries of staged bytes are idempotent.
+ */
+export const FRAME_IMPORT_CONFIG_CHUNK = 0x75;
+/** Import COMMIT (empty): validate + journal + reboot to apply atomically. */
+export const FRAME_IMPORT_CONFIG_COMMIT = 0x76;
+/** Import ABORT (empty): clear staging/session (idempotent). */
+export const FRAME_IMPORT_CONFIG_ABORT = 0x77;
 
 export const FRAME_RSP_OK = 0x80;
 export const FRAME_RSP_ERROR = 0x81;
@@ -253,6 +279,18 @@ export const FRAME_RSP_DEVICE_INFO = 0x8f;
  * `0x80..=0x8f`).
  */
 export const FRAME_RSP_NOTIF_DEFAULTS = 0x90;
+/**
+ * Response: one chunk of a streamed config export. Payload:
+ * `offset(2 LE) | data_len(1) | data(data_len)` — same layout as
+ * `FRAME_IMPORT_CONFIG_CHUNK`, max 131 bytes. Contains secret material; never
+ * log/print raw payloads.
+ */
+export const FRAME_RSP_CONFIG_CHUNK = 0x91;
+/**
+ * Response: terminal frame of a config export. Payload:
+ * `total_len(2 LE) | crc32(4 LE) | version(1)`.
+ */
+export const FRAME_RSP_CONFIG_DONE = 0x92;
 
 // ── Screen-lock constants (mirrors provisioning.rs's "Screen-lock
 //    constants") ────────────────────────────────────────────────────────────
@@ -709,6 +747,50 @@ export function encodeSetRegion(name) {
   return out;
 }
 
+/** Encode an `ImportConfigBegin` payload. Wire layout: `version(1) | total_len(2 LE) | crc32(4 LE)`. */
+export function encodeImportConfigBegin(version, totalLen, crc32) {
+  const out = new Uint8Array(IMPORT_CONFIG_BEGIN_PAYLOAD_LEN);
+  out[0] = version & 0xff;
+  const view = new DataView(out.buffer);
+  view.setUint16(1, totalLen & 0xffff, true);
+  view.setUint32(3, crc32 >>> 0, true);
+  return out;
+}
+
+/**
+ * Encode a config chunk payload (`FRAME_IMPORT_CONFIG_CHUNK` / response
+ * `FRAME_RSP_CONFIG_CHUNK`): `offset(2 LE) | data_len(1) | data(data_len)`.
+ * Rejects empty or >128-byte chunks rather than truncating.
+ */
+export function encodeImportConfigChunk(offset, data) {
+  if (!(data instanceof Uint8Array)) {
+    data = new Uint8Array(data);
+  }
+  if (data.length === 0 || data.length > MAX_CONFIG_CHUNK_DATA_LEN) {
+    throw new Error(`encodeImportConfigChunk: chunk must be 1..${MAX_CONFIG_CHUNK_DATA_LEN} bytes; got ${data.length}`);
+  }
+  const out = new Uint8Array(CONFIG_CHUNK_HEADER_LEN + data.length);
+  new DataView(out.buffer).setUint16(0, offset & 0xffff, true);
+  out[2] = data.length;
+  out.set(data, 3);
+  return out;
+}
+
+/** Same layout/limits as encodeImportConfigChunk. */
+export function encodeRspConfigChunk(offset, data) {
+  return encodeImportConfigChunk(offset, data);
+}
+
+/** Encode a `RspConfigDone` payload: `total_len(2 LE) | crc32(4 LE) | version(1)`. */
+export function encodeRspConfigDone(totalLen, crc32, version) {
+  const out = new Uint8Array(RSP_CONFIG_DONE_PAYLOAD_LEN);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, totalLen & 0xffff, true);
+  view.setUint32(2, crc32 >>> 0, true);
+  out[6] = version & 0xff;
+  return out;
+}
+
 // ── Payload decode functions (device -> host responses) ─────────────────────
 //
 // Mirrors provisioning.rs's "Payload decode functions" byte-for-byte,
@@ -808,6 +890,46 @@ export function decodeRspDeviceInfo(payload) {
     board_len: boardLen,
     protocol_version: payload[1 + MAX_BOARD_SLUG_LEN],
     flags: payload[RSP_DEVICE_INFO_PAYLOAD_LEN - 1],
+  };
+}
+
+/** Decode an `ImportConfigBegin` payload. */
+export function decodeImportConfigBegin(payload) {
+  requireLen(payload, IMPORT_CONFIG_BEGIN_PAYLOAD_LEN);
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    version: payload[0],
+    total_len: view.getUint16(1, true),
+    crc32: view.getUint32(3, true),
+  };
+}
+
+/** Decode a config chunk payload (same layout both directions). `data` is the fixed 128-byte padded array (mirrors Rust). */
+export function decodeConfigChunk(payload) {
+  requireLen(payload, CONFIG_CHUNK_HEADER_LEN);
+  const offset = payload[0] | (payload[1] << 8);
+  const dataLen = payload[2];
+  if (dataLen === 0 || dataLen > MAX_CONFIG_CHUNK_DATA_LEN || payload.length < CONFIG_CHUNK_HEADER_LEN + dataLen) {
+    throw new ProvError(dataLen === 0 || dataLen > MAX_CONFIG_CHUNK_DATA_LEN ? "ConfigChunkInvalid" : "TruncatedPayload");
+  }
+  const data = new Uint8Array(MAX_CONFIG_CHUNK_DATA_LEN);
+  data.set(payload.subarray(CONFIG_CHUNK_HEADER_LEN, CONFIG_CHUNK_HEADER_LEN + dataLen));
+  return { offset, data_len: dataLen, data };
+}
+
+/** Decode a `RspConfigChunk` payload (same layout as decodeConfigChunk). */
+export function decodeRspConfigChunk(payload) {
+  return decodeConfigChunk(payload);
+}
+
+/** Decode a `RspConfigDone` payload. */
+export function decodeRspConfigDone(payload) {
+  requireLen(payload, RSP_CONFIG_DONE_PAYLOAD_LEN);
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    total_len: view.getUint16(0, true),
+    crc32: view.getUint32(2, true),
+    version: payload[6],
   };
 }
 

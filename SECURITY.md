@@ -94,6 +94,18 @@ auditing this codebase:
   mitigation is operational — rotate the affected channel keys / re-register
   contacts on the rest of the mesh. See
   [ADR-0001, "Consequences"](docs/adr/0001-charter.md).
+- **Config backups are unencrypted bearer secrets.** The `.mcbk` export
+  produced by `meshcadet export-config` or the web provisioner contains
+  channel secrets, room guest passwords, admin PIN, and screen-lock PIN in
+  plaintext (plus contacts, names, region, and runtime settings). Anyone who
+  obtains the file can use those secrets; store and transfer it accordingly
+  (the host CLI writes it mode 0600 and the web panel never auto-downloads or
+  logs it). The backup deliberately **excludes the Ed25519 identity
+  seed/private key** — only the public key appears as informational source
+  metadata — and excludes message history, learned room session state,
+  replay/advert/battery/GPS state, and radio preset. Restoring a backup
+  replaces the whole configuration but leaves the device's own identity seed
+  and history untouched. See [ADR-0020](docs/adr/0020-device-config-backup.md).
 - **No PIN attempt lockout.** The on-device admin-menu PIN check
   (`firmware/src/pin_menu.rs`) is a constant-time comparison (protects
   against timing side-channels) but does not rate-limit or lock out repeated

@@ -19,6 +19,13 @@ path = "src/main.rs"
 name = "gen-prov-golden-vectors"
 path = "src/bin/gen_prov_golden_vectors.rs"
 
+# `cargo run -p xtask --bin gen-config-backup-golden-vectors` — emits the
+# logical `.mcbk` config-backup schema's golden vectors from
+# `firmware_core::config_backup` for the JS codec conformance guard.
+[[bin]]
+name = "gen-config-backup-golden-vectors"
+path = "src/bin/gen_config_backup_golden_vectors.rs"
+
 [dependencies]
 regex = "1"
 protocol.workspace = true

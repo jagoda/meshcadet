@@ -24,11 +24,13 @@
 //! exists in a debug build is one edit away from being silently bypassed.
 
 use protocol::provisioning::{
-    FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, FRAME_UPDATE_CHANNEL, PROV_MAGIC,
+    FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, FRAME_IMPORT_CONFIG_CHUNK, FRAME_UPDATE_CHANNEL,
+    PROV_MAGIC,
 };
 
 /// True if `buf` contains a `PROV_MAGIC` + `ADD_CHANNEL`/`DEL_CHANNEL`/
-/// `UPDATE_CHANNEL` frame header starting anywhere within it.
+/// `UPDATE_CHANNEL`/`IMPORT_CONFIG_CHUNK` frame header starting anywhere
+/// within it.
 ///
 /// Scans the whole buffer rather than only checking offset 0: a
 /// not-yet-synced `rx_buf` can carry leading non-frame bytes (banner text,
@@ -52,7 +54,10 @@ pub fn buffer_holds_secret_bearing_frame(buf: &[u8]) -> bool {
             && w[1] == PROV_MAGIC[1]
             && matches!(
                 w[2],
-                FRAME_ADD_CHANNEL | FRAME_DEL_CHANNEL | FRAME_UPDATE_CHANNEL
+                FRAME_ADD_CHANNEL
+                    | FRAME_DEL_CHANNEL
+                    | FRAME_UPDATE_CHANNEL
+                    | FRAME_IMPORT_CONFIG_CHUNK
             )
     })
 }
@@ -100,6 +105,25 @@ mod tests {
         let mut buf = b"garbage-before-sync\n".to_vec();
         buf.extend_from_slice(&[PROV_MAGIC[0], PROV_MAGIC[1], FRAME_ADD_CHANNEL, 0x01]);
         assert!(buffer_holds_secret_bearing_frame(&buf));
+    }
+
+    #[test]
+    fn config_import_chunk_header_is_detected_as_secret_bearing() {
+        let buf = [
+            PROV_MAGIC[0],
+            PROV_MAGIC[1],
+            FRAME_IMPORT_CONFIG_CHUNK,
+            0x00,
+            0x00,
+            0x03,
+            0xAA,
+            0xBB,
+            0xCC,
+        ];
+        assert!(buffer_holds_secret_bearing_frame(&buf));
+        let mut prefixed = b"noise".to_vec();
+        prefixed.extend_from_slice(&[PROV_MAGIC[0], PROV_MAGIC[1], FRAME_IMPORT_CONFIG_CHUNK]);
+        assert!(buffer_holds_secret_bearing_frame(&prefixed));
     }
 
     #[test]

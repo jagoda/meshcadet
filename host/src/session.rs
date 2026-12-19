@@ -10,11 +10,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 
+use firmware_core::config_backup::{
+    crc32, decode_backup, encode_backup, BACKUP_CRC_LEN, BACKUP_VERSION, MAX_BACKUP_LEN,
+};
 use protocol::history::{decode_rsp_history_entry, HistoryEntry, MAX_RSP_HISTORY_ENTRY_PAYLOAD};
 use protocol::provisioning::{
     // decode helpers
     decode_frame,
     decode_rsp_channel,
+    decode_rsp_config_chunk,
+    decode_rsp_config_done,
     decode_rsp_contact,
     decode_rsp_device_info,
     decode_rsp_error,
@@ -27,10 +32,12 @@ use protocol::provisioning::{
     encode_add_channel,
     encode_add_contact,
     encode_add_room,
+    encode_config_chunk,
     encode_del_channel,
     encode_del_contact,
     encode_del_room,
     encode_frame,
+    encode_import_config_begin,
     encode_query_advert,
     encode_set_device_name,
     encode_set_lock_config,
@@ -49,6 +56,7 @@ use protocol::provisioning::{
     RspRegionPayload,
     RspRoomPayload,
     RspStatusPayload,
+    CONFIG_CHUNK_HEADER_LEN,
     // frame-type constants
     FRAME_ADD_CHANNEL,
     FRAME_ADD_CONTACT,
@@ -58,7 +66,12 @@ use protocol::provisioning::{
     FRAME_DEL_CHANNEL,
     FRAME_DEL_CONTACT,
     FRAME_DEL_ROOM,
+    FRAME_EXPORT_CONFIG,
     FRAME_EXPORT_HISTORY,
+    FRAME_IMPORT_CONFIG_ABORT,
+    FRAME_IMPORT_CONFIG_BEGIN,
+    FRAME_IMPORT_CONFIG_CHUNK,
+    FRAME_IMPORT_CONFIG_COMMIT,
     FRAME_QUERY_ADVERT,
     FRAME_QUERY_CHANNELS,
     FRAME_QUERY_CONTACTS,
@@ -70,6 +83,8 @@ use protocol::provisioning::{
     FRAME_RSP_ADVERT,
     FRAME_RSP_CHANNEL,
     FRAME_RSP_CHANNELS_DONE,
+    FRAME_RSP_CONFIG_CHUNK,
+    FRAME_RSP_CONFIG_DONE,
     FRAME_RSP_CONTACT,
     FRAME_RSP_CONTACTS_DONE,
     FRAME_RSP_DEVICE_INFO,
@@ -78,6 +93,7 @@ use protocol::provisioning::{
     FRAME_RSP_HISTORY_ENTRY,
     FRAME_RSP_IDENTITY,
     FRAME_RSP_LOCK,
+    FRAME_RSP_NOTIF_DEFAULTS,
     FRAME_RSP_OK,
     FRAME_RSP_REGION,
     FRAME_RSP_ROOM,
@@ -93,6 +109,8 @@ use protocol::provisioning::{
     FRAME_UPDATE_CONTACT,
     FRAME_UPDATE_ROOM,
     LOCK_PIN_LEN,
+    MAX_CONFIG_CHUNK_DATA_LEN,
+    MAX_CONFIG_CHUNK_PAYLOAD_LEN,
     MAX_REGION_NAME_LEN,
     // frame synchronisation
     PROV_MAGIC,
@@ -110,10 +128,17 @@ use crate::transport::Transport;
 /// `FRAME_RSP_HISTORY_ENTRY` (`MAX_RSP_HISTORY_ENTRY_PAYLOAD` = 72 bytes) —
 /// a plen guard hardcoded to the smaller of the two would misclassify every
 /// genuine advert-card frame as noise and byte-drain it into a timeout.
-const MAX_VALID_FRAME_PAYLOAD_LEN: usize = if MAX_RSP_HISTORY_ENTRY_PAYLOAD > MAX_ADVERT_CARD_LEN {
-    MAX_RSP_HISTORY_ENTRY_PAYLOAD
-} else {
-    MAX_ADVERT_CARD_LEN
+const MAX_VALID_FRAME_PAYLOAD_LEN: usize = {
+    let advert_or_history = if MAX_RSP_HISTORY_ENTRY_PAYLOAD > MAX_ADVERT_CARD_LEN {
+        MAX_RSP_HISTORY_ENTRY_PAYLOAD
+    } else {
+        MAX_ADVERT_CARD_LEN
+    };
+    if MAX_CONFIG_CHUNK_PAYLOAD_LEN > advert_or_history {
+        MAX_CONFIG_CHUNK_PAYLOAD_LEN
+    } else {
+        advert_or_history
+    }
 };
 
 /// Maximum number of well-formed frames a SINGLE request will skip before
@@ -158,6 +183,17 @@ pub const DEVICE_INFO_ATTEMPT_MS: u64 = 400;
 /// is a bounded nuisance that is still comfortably above any real answer time
 /// (the reply is 19 bytes built from a compile-time constant).
 pub const DEVICE_INFO_TOTAL_MS: u64 = 1_500;
+
+/// Outcome of [`Session::import_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportConfigOutcome {
+    /// Device acknowledged COMMIT with `RSP_OK`; it reboots to apply.
+    Committed,
+    /// COMMIT was sent but the connection closed/timed out before a reply —
+    /// expected as the device reboots; reconnect and verify the applied
+    /// config.
+    CommittedWithDisconnect,
+}
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
@@ -1012,6 +1048,249 @@ impl<T: Transport> Session<T> {
     /// the user a reboot is needed before the cleared state shows on screen.
     pub fn clear_history(&mut self) -> anyhow::Result<()> {
         self.send_and_expect_ok(FRAME_CLEAR_HISTORY, &[])
+    }
+
+    /// Export the device's complete logical configuration as a `.mcbk`
+    /// backup, verifying chunk contiguity, the terminal DONE metadata, the
+    /// backup CRC-32, and strict schema/semantic validation before returning.
+    ///
+    /// The returned bytes are an unencrypted bearer secret (channel keys, room
+    /// guest passwords, admin PIN, lock PIN). Callers must never log or print
+    /// them; use `firmware_core::config_backup::decode_backup` for a
+    /// non-secret summary.
+    pub fn export_config(&mut self) -> anyhow::Result<Vec<u8>> {
+        let (mut ft, mut payload) = self.send_recv_with_retry(
+            FRAME_EXPORT_CONFIG,
+            &[],
+            &[
+                FRAME_RSP_CONFIG_CHUNK,
+                FRAME_RSP_CONFIG_DONE,
+                FRAME_RSP_ERROR,
+            ],
+        )?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut stray_frames: u32 = 0;
+        const MAX_STRAY_FRAMES: u32 = 64;
+        loop {
+            match ft {
+                FRAME_RSP_CONFIG_CHUNK => {
+                    let chunk = decode_rsp_config_chunk(&payload)
+                        .map_err(|e| anyhow::anyhow!("decode RSP_CONFIG_CHUNK payload: {:?}", e))?;
+                    let dl = chunk.data_len as usize;
+                    if chunk.offset as usize != bytes.len() {
+                        anyhow::bail!(
+                            "config export chunk sequence error: expected offset {}, got {}",
+                            bytes.len(),
+                            chunk.offset
+                        );
+                    }
+                    if bytes.len().saturating_add(dl) > MAX_BACKUP_LEN {
+                        anyhow::bail!(
+                            "config export exceeds maximum backup size ({} bytes)",
+                            MAX_BACKUP_LEN
+                        );
+                    }
+                    bytes.extend_from_slice(&chunk.data[..dl]);
+                }
+                FRAME_RSP_CONFIG_DONE => {
+                    let done = decode_rsp_config_done(&payload)
+                        .map_err(|e| anyhow::anyhow!("decode RSP_CONFIG_DONE payload: {:?}", e))?;
+                    if done.version != BACKUP_VERSION {
+                        anyhow::bail!("config export unsupported backup version {}", done.version);
+                    }
+                    if done.total_len as usize != bytes.len() {
+                        anyhow::bail!(
+                            "config export length mismatch: DONE declared {} bytes, received {}",
+                            done.total_len,
+                            bytes.len()
+                        );
+                    }
+                    if bytes.len() < BACKUP_CRC_LEN {
+                        anyhow::bail!("config export too short for a backup");
+                    }
+                    let content_len = bytes.len() - BACKUP_CRC_LEN;
+                    let actual_crc = crc32(&bytes[..content_len]);
+                    if actual_crc != done.crc32 {
+                        anyhow::bail!(
+                            "config export CRC mismatch: DONE declared 0x{:08x}, computed 0x{:08x}",
+                            done.crc32,
+                            actual_crc
+                        );
+                    }
+                    decode_backup(&bytes).map_err(|e| {
+                        anyhow::anyhow!("device exported invalid config backup: {e}")
+                    })?;
+                    return Ok(bytes);
+                }
+                FRAME_RSP_ERROR => {
+                    let e = decode_rsp_error(&payload)
+                        .map_err(|de| anyhow::anyhow!("decode RSP_ERROR: {:?}", de))?;
+                    let msg = std::str::from_utf8(&e.msg[..e.msg_len as usize])
+                        .unwrap_or("<invalid utf-8>");
+                    anyhow::bail!("device error {}: {}", e.error_code, msg);
+                }
+                FRAME_RSP_STATUS
+                | FRAME_RSP_IDENTITY
+                | FRAME_RSP_OK
+                | FRAME_RSP_CONTACT
+                | FRAME_RSP_CONTACTS_DONE
+                | FRAME_RSP_CHANNEL
+                | FRAME_RSP_CHANNELS_DONE
+                | FRAME_RSP_ROOM
+                | FRAME_RSP_ROOMS_DONE
+                | FRAME_RSP_HISTORY_ENTRY
+                | FRAME_RSP_HISTORY_DONE
+                | FRAME_RSP_ADVERT
+                | FRAME_RSP_LOCK
+                | FRAME_RSP_REGION
+                | FRAME_RSP_DEVICE_INFO
+                | FRAME_RSP_NOTIF_DEFAULTS => {
+                    stray_frames += 1;
+                    if stray_frames > MAX_STRAY_FRAMES {
+                        anyhow::bail!(
+                            "too many stray non-config frames (last: 0x{:02X}) during config export",
+                            ft
+                        );
+                    }
+                    eprintln!(
+                        "warning: ignoring stray frame 0x{:02X} during config export",
+                        ft
+                    );
+                }
+                other => {
+                    anyhow::bail!("unexpected frame 0x{:02X} during config export", other);
+                }
+            }
+            (ft, payload) = self.recv_frame()?;
+        }
+    }
+
+    /// Ask the device to replace its entire configuration with `bytes` (a
+    /// validated `.mcbk` backup), using chunked staging + a single journaled
+    /// COMMIT.
+    ///
+    /// The backup is validated locally (format, CRC, semantics) before any
+    /// frame is sent. BEGIN/CHUNK retries are idempotent on the device; any
+    /// failure before/during COMMIT triggers a best-effort ABORT. A
+    /// connection drop/timeout after COMMIT was sent is reported as
+    /// [`ImportConfigOutcome::CommittedWithDisconnect`] because the device
+    /// reboots to apply the journal — reconcile with a reconnect/verify.
+    pub fn import_config(&mut self, bytes: &[u8]) -> anyhow::Result<ImportConfigOutcome> {
+        let backup =
+            decode_backup(bytes).map_err(|e| anyhow::anyhow!("invalid config backup: {e}"))?;
+        let canonical = encode_backup(&backup)
+            .map_err(|e| anyhow::anyhow!("config backup cannot be canonicalized: {e}"))?;
+        if canonical.as_slice() != bytes {
+            anyhow::bail!("invalid config backup: non-canonical encoding");
+        }
+        if bytes.len() > u16::MAX as usize {
+            anyhow::bail!("config backup too large for the wire protocol");
+        }
+        let total_len = bytes.len() as u16;
+        let content_len = bytes.len().saturating_sub(BACKUP_CRC_LEN);
+        let crc = crc32(&bytes[..content_len]);
+
+        let mut begin = [0u8; 7];
+        let plen = encode_import_config_begin(BACKUP_VERSION, total_len, crc, &mut begin);
+        if let Err(e) = self.send_and_expect_ok(FRAME_IMPORT_CONFIG_BEGIN, &begin[..plen]) {
+            self.best_effort_abort();
+            return Err(e.context("config import BEGIN failed"));
+        }
+
+        let mut offset: usize = 0;
+        for chunk in bytes.chunks(MAX_CONFIG_CHUNK_DATA_LEN) {
+            let mut buf = [0u8; MAX_CONFIG_CHUNK_PAYLOAD_LEN];
+            let plen = encode_config_chunk(offset as u16, chunk, &mut buf)
+                .map_err(|e| anyhow::anyhow!("encode config chunk: {:?}", e))?;
+            debug_assert_eq!(plen, CONFIG_CHUNK_HEADER_LEN + chunk.len());
+            if let Err(e) = self.send_and_expect_ok(FRAME_IMPORT_CONFIG_CHUNK, &buf[..plen]) {
+                self.best_effort_abort();
+                return Err(e.context(format!("config import CHUNK at offset {} failed", offset)));
+            }
+            offset += chunk.len();
+        }
+        debug_assert_eq!(offset, bytes.len());
+
+        // COMMIT: retry is idempotent on the device (already-journaled commit
+        // is acknowledged without rewriting), but a post-commit reboot may
+        // drop the connection — treat that as expected success with a verify
+        // note rather than a hard failure.
+        let saved_timeout = self.frame_timeout;
+        self.frame_timeout = Duration::from_millis(self.retry_attempt_ms);
+        let deadline = Instant::now() + Duration::from_millis(self.retry_total_ms);
+        let mut sent_once = false;
+        let commit_result = loop {
+            if let Err(e) = self.send_frame(FRAME_IMPORT_CONFIG_COMMIT, &[]) {
+                if sent_once {
+                    break Ok(ImportConfigOutcome::CommittedWithDisconnect);
+                }
+                break Err(e.context("sending config import COMMIT"));
+            }
+            sent_once = true;
+            let mut stray = 0u32;
+            let attempt = loop {
+                match self.recv_frame() {
+                    Ok((FRAME_RSP_OK, _)) => break Some(Ok(ImportConfigOutcome::Committed)),
+                    Ok((FRAME_RSP_ERROR, p)) => {
+                        let e = decode_rsp_error(&p)
+                            .map_err(|de| anyhow::anyhow!("decode RSP_ERROR: {:?}", de))?;
+                        let msg = std::str::from_utf8(&e.msg[..e.msg_len as usize])
+                            .unwrap_or("<invalid utf-8>");
+                        // Device-side rejection: no reboot; clear sync.
+                        self.best_effort_abort();
+                        break Some(Err(anyhow::anyhow!(
+                            "device returned error {}: {}",
+                            e.error_code,
+                            msg
+                        )));
+                    }
+                    Ok((ft, _)) => {
+                        stray += 1;
+                        if stray > MAX_STRAY_REPLY_FRAMES {
+                            self.best_effort_abort();
+                            break Some(Err(anyhow::anyhow!(
+                                "unexpected response frame 0x{:02X} to config import COMMIT",
+                                ft
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        // A transport error / timeout after COMMIT was sent:
+                        // the device may already have committed the journal
+                        // and begun rebooting. Do not retry blindly into a
+                        // dead link; report expected-success-with-verify.
+                        if e.to_string().contains("timeout waiting") && Instant::now() < deadline {
+                            break None; // retry after the attempt window
+                        }
+                        break Some(Ok(ImportConfigOutcome::CommittedWithDisconnect));
+                    }
+                }
+            };
+            match attempt {
+                Some(r) => break r,
+                None => {
+                    if Instant::now() >= deadline {
+                        break Ok(ImportConfigOutcome::CommittedWithDisconnect);
+                    }
+                    self.acc_buf.clear();
+                    let _ = self.transport.flush_input();
+                }
+            }
+        };
+        self.frame_timeout = saved_timeout;
+        commit_result
+    }
+
+    fn best_effort_abort(&mut self) {
+        let attempt = self.retry_attempt_ms.clamp(1, 200);
+        let total = self.retry_total_ms.max(attempt).min(500);
+        let _ = self.send_recv_with_retry_bounded(
+            FRAME_IMPORT_CONFIG_ABORT,
+            &[],
+            &[FRAME_RSP_OK, FRAME_RSP_ERROR],
+            attempt,
+            total,
+        );
     }
 
     /// Export conversation history from the device.
