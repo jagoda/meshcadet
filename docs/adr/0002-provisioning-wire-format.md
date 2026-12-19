@@ -5,7 +5,8 @@
   amended 2026-07-25 (room-server contacts: `ADD_ROOM`/`DEL_ROOM`/`QUERY_ROOMS`,
   blob v0x03, room URI — see §7);
   amended 2026-09-17 (`decode_add_channel` enforces `key_len ∈ {16, 32}` — see §3 note);
-  amended 2026-12-19 (in-place `UPDATE_CONTACT`/`UPDATE_CHANNEL`/`UPDATE_ROOM` frames — see §3 note)
+  amended 2026-12-19 (in-place `UPDATE_CONTACT`/`UPDATE_CHANNEL`/`UPDATE_ROOM` frames — see §3 note);
+  amended 2026-12-19 (config backup/restore `EXPORT_CONFIG`/`IMPORT_CONFIG_*` frames — see §3 note + ADR-0020)
 - **Deciders:** Maintainer design review
 - **Supersedes:** —
 - **Implements:** ADR-0001 §4 (admin configuration interface via USB-serial)
@@ -91,8 +92,15 @@ Each frame type has a fixed, documented wire layout:
 | `SET_DEVICE_NAME (0x51)` | `name_len(1) \| name(N)` |
 | `COMMIT_PROVISIONING (0x70)` | (empty) |
 | `CLEAR_HISTORY (0x72)` | (empty) |
+| `EXPORT_CONFIG (0x73)` | (empty) — stream canonical `.mcbk` backup (ADR-0020) |
+| `IMPORT_CONFIG_BEGIN (0x74)` | `version(1) \| total_len(2 LE) \| crc32(4 LE)` |
+| `IMPORT_CONFIG_CHUNK (0x75)` | `offset(2 LE) \| data_len(1) \| data(<=128)` (max 131 B) |
+| `IMPORT_CONFIG_COMMIT (0x76)` | (empty) |
+| `IMPORT_CONFIG_ABORT (0x77)` | (empty) |
 | `RSP_STATUS (0x82)` | `provisioned(1) \| pubkey(32) \| contacts(1) \| channels(1) \| gps_has_fix(1) \| gps_lat_e7(4 LE) \| gps_lon_e7(4 LE) \| gps_fix_age_secs(4 LE) \| gps_clock_synced(1) \| gps_clock_sync_age_secs(4 LE) \| battery_percent(1) \| battery_charging(1) \| battery_raw_mv(2 LE) \| battery_held_raw_mv(2 LE) \| battery_level(1) \| battery_confirmed(1)` |
 | `RSP_IDENTITY (0x83)` | `pubkey(32) \| pub_hash(1) \| name_len(1) \| name(N)` |
+| `RSP_CONFIG_CHUNK (0x91)` | `offset(2 LE) \| data_len(1) \| data(<=128)` (max 131 B) |
+| `RSP_CONFIG_DONE (0x92)` | `total_len(2 LE) \| crc32(4 LE) \| version(1)` |
 
 No general TLV wrapping is applied because almost every field is necessary in
 every call. The deliberate exception is `UPDATE_CONTACT`'s single `flags` byte,
@@ -440,6 +448,23 @@ without rewriting NVS. All three frames mutate the in-memory
 existing blob format — no blob-version bump is needed because the telemetry
 flag and display names were already serialized per contact/channel/room, so
 serialization naturally preserves the updated values.
+
+**2026-12-19 amendment — config backup/restore frames `EXPORT_CONFIG (0x73)`,
+`IMPORT_CONFIG_BEGIN (0x74)`, `IMPORT_CONFIG_CHUNK (0x75)`,
+`IMPORT_CONFIG_COMMIT (0x76)`, `IMPORT_CONFIG_ABORT (0x77)`, and responses
+`RSP_CONFIG_CHUNK (0x91)` / `RSP_CONFIG_DONE (0x92)` added (ADR-0020).**
+Configs move in 128-byte chunks (131-byte payload ceiling, matching the
+widened request-payload guard) over the existing CRC-16 frame layer; the
+logical `.mcbk` backup carries its own magic/version/flags/length + IEEE
+CRC-32 and strict schema validation. Import stages only in RAM until COMMIT,
+which writes one NVS journal blob, replies `RSP_OK`, drains USB 250 ms, and
+reboots to apply atomically on boot. New `RSP_ERROR` codes are
+`ERR_CONFIG_INVALID (0x0B)` and `ERR_CONFIG_SEQUENCE (0x0C)` in both servers.
+Code allocation: `0x73..=0x77` continue the post-`0x72` command block
+(`0x30`/`0x60` remain retired, not reused); `0x91`/`0x92` continue the
+response block after `RSP_NOTIF_DEFAULTS (0x90)`. No payload of an existing
+frame changes. See ADR-0020 for the format, secret policy, chunk state
+machine, and journaled boot-apply design.
 
 **2026-11-30 amendment — `QUERY_NOTIF_DEFAULTS (0x09)` /
 `RSP_NOTIF_DEFAULTS (0x90)` added: the SET payload gains a read-back.**

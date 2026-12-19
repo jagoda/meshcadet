@@ -53,6 +53,12 @@ import { formatError, formatEvent } from "./provisioner/diag-log.js";
 import { readDiagnosticLogHash } from "./provisioner/diag-flag.js";
 import { mountDiagnosticPanel } from "./provisioner/diag-panel.js";
 import { bytesToHex, LOCK_SCREEN_ENABLE } from "./provisioner/codec.js";
+import {
+  MAX_BACKUP_LEN,
+  decodeConfigBackup,
+  scrubConfigBackup,
+  summarizeConfigBackup,
+} from "./provisioner/config-backup.js";
 import { buildContactUri, buildRoomUri, cardToUri } from "./provisioner/contact-uri.js";
 import { buildChannelUri } from "./provisioner/channel-uri.js";
 import {
@@ -229,6 +235,20 @@ const clearHistoryConfirmButton = document.getElementById("clear-history-confirm
 const clearHistoryCancelButton = document.getElementById("clear-history-cancel-button");
 const clearHistoryStatus = document.getElementById("clear-history-status");
 
+const configBackupPanel = document.getElementById("config-backup-panel");
+const configExportReadButton = document.getElementById("config-export-read-button");
+const configExportDownloadButton = document.getElementById("config-export-download-button");
+const configExportCancelButton = document.getElementById("config-export-cancel-button");
+const configExportSummary = document.getElementById("config-export-summary");
+const configExportStatus = document.getElementById("config-export-status");
+const configImportFile = document.getElementById("config-import-file");
+const configImportSummary = document.getElementById("config-import-summary");
+const configImportConfirm = document.getElementById("config-import-confirm");
+const configImportAck = document.getElementById("config-import-ack");
+const configImportButton = document.getElementById("config-import-button");
+const configImportCancelButton = document.getElementById("config-import-cancel-button");
+const configImportStatus = document.getElementById("config-import-status");
+
 const writePanels = [
   contactsPanel,
   channelsPanel,
@@ -240,6 +260,7 @@ const writePanels = [
   lockPanel,
   historyPanel,
   clearHistoryPanel,
+  configBackupPanel,
 ];
 
 // Transient hold for a just-read history transcript, awaiting an explicit
@@ -247,6 +268,16 @@ const writePanels = [
 // kept only in this module variable (never logged, stored, or transmitted)
 // and scrubbed on disconnect / re-read. See `handleReadHistory`.
 let pendingTranscript = null;
+
+// Transient holds for the backup/restore panel. `pendingBackupBytes` is a
+// read-but-not-yet-downloaded `.mcbk` (UNENCRYPTED BEARER SECRET: channel
+// secrets, room guest passwords, admin PIN, lock PIN); `pendingImportBytes` is
+// a locally validated file awaiting confirmation. Both are kept only in these
+// module variables, never in storage/URL/console, and are zero-filled on
+// cancel/disconnect/success. Only non-secret summaries ever reach the DOM.
+let pendingBackupBytes = null;
+let pendingImportBytes = null;
+let currentDevicePubkeyHex = null;
 
 const session = new ProvisionerSession();
 
@@ -445,6 +476,18 @@ if (!ProvisionerSession.isSupported() || !ProvisionerSession.isSecureContext()) 
   });
   clearHistoryConfirmButton.addEventListener("click", handleClearHistory);
 
+  configExportReadButton.addEventListener("click", handleReadConfigBackup);
+  configExportDownloadButton.addEventListener("click", handleDownloadConfigBackup);
+  configExportCancelButton.addEventListener("click", handleCancelConfigExport);
+  configImportFile.addEventListener("change", () => {
+    handleConfigImportFileSelected();
+  });
+  configImportAck.addEventListener("change", () => {
+    configImportButton.disabled = !configImportAck.checked || pendingImportBytes === null;
+  });
+  configImportButton.addEventListener("click", handleImportConfigBackup);
+  configImportCancelButton.addEventListener("click", handleCancelConfigImport);
+
   // If the OS reports the connected device physically unplugged, tear down
   // the session instead of leaving the UI showing stale "connected" state.
   navigator.serial.addEventListener("disconnect", (event) => {
@@ -568,6 +611,15 @@ function clearFormStatuses() {
   lockConfigStatus.textContent = "";
   historyStatus.textContent = "";
   clearHistoryStatus.textContent = "";
+  configExportStatus.textContent = "";
+  configExportSummary.textContent = "—";
+  configImportStatus.textContent = "";
+  configImportSummary.textContent = "—";
+  configImportFile.value = "";
+  resetConfigImportConfirm();
+  scrubPendingExportBackup();
+  scrubPendingImportBackup();
+  currentDevicePubkeyHex = null;
   cardUriStatus.textContent = "";
   cardUriEl.textContent = "—";
   // Scrub sensitive UI state on teardown: drop any typed PIN/guest
@@ -702,7 +754,9 @@ function renderStatus(status, identity) {
   statusPanel.hidden = false;
   fields.provisioned.textContent = status.provisioned ? "yes" : "no";
   fields.name.textContent = identity.device_name || "(unnamed)";
-  fields.pubkey.textContent = bytesToHex(identity.pubkey);
+  const pubkeyHex = bytesToHex(identity.pubkey);
+  currentDevicePubkeyHex = pubkeyHex;
+  fields.pubkey.textContent = pubkeyHex;
   fields.contacts.textContent = String(status.contact_count);
   fields.channels.textContent = String(status.channel_count);
   fields.region.textContent = "—"; // filled by renderRegion() from its own query
@@ -1820,4 +1874,209 @@ async function handleClearHistory() {
     // Re-enable so the user can retry without re-arming from scratch.
     clearHistoryConfirmButton.disabled = !clearHistoryAck.checked;
   }
+}
+
+
+// ── Backup & restore device config (`.mcbk`) ──────────────────────────────
+//
+// The backup contains secrets in plaintext (channel keys, room guest
+// passwords, admin PIN, lock PIN). It is never auto-downloaded, never logged,
+// never placed in the URL/storage, and only a non-secret summary is rendered
+// to the page. The raw byte buffers (`pendingBackupBytes`/`pendingImportBytes`)
+// are zero-filled on cancel/disconnect/success. The Ed25519 identity seed is
+// not part of the backup format at all; restore keeps the device's own
+// identity and does not include or clear history.
+
+function formatConfigBackupSummary(summary, sourcePubkeyDiffers = false) {
+  const lines = [
+    `version          : ${summary.version}`,
+    `source pubkey    : ${summary.source_pubkey_hex}`,
+    `device name      : ${summary.device_name || "(unnamed)"}`,
+    `region           : ${summary.region_name || "(none)"}`,
+    `contacts         : ${summary.contact_count}`,
+    `channels         : ${summary.channel_count}`,
+    `rooms            : ${summary.room_count}`,
+    `notifications    : visual=${summary.notif_visual} audible=${summary.notif_audible}`,
+    `screen lock      : ${summary.lock_enabled ? "enabled" : "disabled"} ` +
+      `(timeout ${summary.lock_timeout_s}s, PIN ${summary.lock_pin_set ? "set" : "not set"})`,
+    `admin PIN        : ${summary.admin_pin_set ? "set" : "not set"}`,
+  ];
+  if (sourcePubkeyDiffers) {
+    lines.push(
+      `warning          : source pubkey differs from the connected device; ` +
+        `restore keeps this device's own identity.`
+    );
+  }
+  return lines.join("\n");
+}
+
+function resetConfigImportConfirm() {
+  configImportConfirm.hidden = true;
+  configImportAck.checked = false;
+  configImportButton.disabled = true;
+}
+
+function scrubPendingExportBackup() {
+  if (pendingBackupBytes !== null) {
+    pendingBackupBytes.fill(0);
+    pendingBackupBytes = null;
+  }
+  configExportDownloadButton.hidden = true;
+  configExportCancelButton.hidden = true;
+}
+
+function scrubPendingImportBackup() {
+  if (pendingImportBytes !== null) {
+    pendingImportBytes.fill(0);
+    pendingImportBytes = null;
+  }
+  resetConfigImportConfirm();
+}
+
+async function handleReadConfigBackup() {
+  configExportReadButton.disabled = true;
+  scrubPendingExportBackup();
+  configExportSummary.textContent = "—";
+  configExportStatus.textContent = "Reading config from device…";
+  try {
+    const bytes = await session.exportConfig();
+    let parsed = null;
+    let summary = null;
+    try {
+      parsed = decodeConfigBackup(bytes);
+      summary = summarizeConfigBackup(parsed);
+    } finally {
+      if (parsed !== null) {
+        scrubConfigBackup(parsed);
+        parsed = null;
+      }
+    }
+    pendingBackupBytes = bytes;
+    configExportSummary.textContent = formatConfigBackupSummary(summary);
+    configExportDownloadButton.hidden = false;
+    configExportCancelButton.hidden = false;
+    configExportStatus.textContent =
+      'Configuration read. Click "Download backup (.mcbk)" to save it locally — nothing has been downloaded yet.';
+  } catch (err) {
+    configExportSummary.textContent = "—";
+    reportWriteError(configExportStatus, "read config backup", err);
+  } finally {
+    configExportReadButton.disabled = false;
+  }
+}
+
+function handleDownloadConfigBackup() {
+  if (pendingBackupBytes === null) {
+    configExportStatus.textContent = "Nothing to download — read config from the device first.";
+    return;
+  }
+  const blob = new Blob([pendingBackupBytes], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const now = new Date();
+  const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `meshcadet-config-${stamp}.mcbk`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  configExportStatus.textContent =
+    "Backup saved locally. Warning: the file is unencrypted and contains channel secrets, room guest passwords, admin PIN, and lock PIN.";
+}
+
+function handleCancelConfigExport() {
+  scrubPendingExportBackup();
+  configExportSummary.textContent = "—";
+  configExportStatus.textContent = "Backup discarded — in-memory backup bytes scrubbed.";
+}
+
+async function handleConfigImportFileSelected() {
+  scrubPendingImportBackup();
+  configImportSummary.textContent = "—";
+  configImportStatus.textContent = "";
+  const file = configImportFile.files && configImportFile.files[0];
+  if (!file) {
+    return;
+  }
+  if (file.size > MAX_BACKUP_LEN) {
+    configImportFile.value = "";
+    configImportStatus.textContent = `Couldn't import backup: file is too large (${file.size} bytes; maximum ${MAX_BACKUP_LEN}).`;
+    return;
+  }
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch (err) {
+    configImportFile.value = "";
+    configImportStatus.textContent = `Couldn't read backup file: ${(err && err.message) || err}`;
+    return;
+  }
+  let parsed = null;
+  let summary = null;
+  try {
+    parsed = decodeConfigBackup(bytes);
+    summary = summarizeConfigBackup(parsed);
+  } catch (err) {
+    bytes.fill(0);
+    configImportFile.value = "";
+    configImportStatus.textContent = `Couldn't import backup: ${(err && err.message) || err}`;
+    return;
+  } finally {
+    if (parsed !== null) {
+      scrubConfigBackup(parsed);
+      parsed = null;
+    }
+  }
+  pendingImportBytes = bytes;
+  const differs =
+    currentDevicePubkeyHex !== null &&
+    summary.source_pubkey_hex !== currentDevicePubkeyHex;
+  configImportSummary.textContent = formatConfigBackupSummary(summary, differs);
+  configImportConfirm.hidden = false;
+  configImportAck.checked = false;
+  configImportButton.disabled = true;
+  configImportStatus.textContent =
+    "Backup validated locally. Review the warning, tick the acknowledgement, then choose Replace device config.";
+}
+
+async function handleImportConfigBackup() {
+  if (pendingImportBytes === null || !configImportAck.checked) {
+    return;
+  }
+  const confirmed = window.confirm(
+    "Replace the device's entire configuration with this backup? The device will reboot. Its Ed25519 identity seed/private key and conversation history are NOT replaced or cleared."
+  );
+  if (!confirmed) {
+    configImportStatus.textContent = "Cancelled — nothing was sent.";
+    return;
+  }
+  await withButtonDisabled(configImportButton, async () => {
+    configImportStatus.textContent = "Importing config backup…";
+    try {
+      const outcome = await session.importConfig(pendingImportBytes, {
+        onProgress: ({ sent, total }) => {
+          configImportStatus.textContent = `Importing config backup… chunk ${sent}/${total}`;
+        },
+      });
+      scrubPendingImportBackup();
+      configImportFile.value = "";
+      configImportSummary.textContent = "—";
+      configImportStatus.textContent = outcome.postCommitDisconnect
+        ? "Backup applied — the connection closed as the device reboots to apply the restored configuration. Reconnect once it is back up."
+        : "Backup applied — the device is rebooting to apply the restored configuration. Reconnect once it is back up.";
+    } catch (err) {
+      scrubPendingImportBackup();
+      configImportFile.value = "";
+      configImportSummary.textContent = "—";
+      reportWriteError(configImportStatus, "import config backup", err);
+    }
+  });
+}
+
+function handleCancelConfigImport() {
+  scrubPendingImportBackup();
+  configImportFile.value = "";
+  configImportSummary.textContent = "—";
+  configImportStatus.textContent = "Import cancelled — in-memory backup bytes scrubbed.";
 }

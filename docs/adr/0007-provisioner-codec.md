@@ -5,8 +5,12 @@
 - **Supersedes:** —
 - **Implements:** ADR-0001 §4 (admin configuration interface, physical
   possession = admin authority), ADR-0002 (provisioning wire format)
-- **Code:** `site/provisioner/codec.js`, `site/provisioner/codec.conformance.test.mjs`,
+- **Code:** `site/provisioner/codec.js`,
+  `site/provisioner/config-backup.js`,
+  `site/provisioner/codec.conformance.test.mjs`,
+  `site/provisioner/config-backup.conformance.test.mjs`,
   `xtask/src/golden.rs`, `xtask/src/bin/gen_prov_golden_vectors.rs`,
+  `xtask/src/bin/gen_config_backup_golden_vectors.rs`,
   `.github/workflows/pages-check.yml` (`codec-conformance` job)
 
 ## Context
@@ -166,6 +170,29 @@ This mirrors the `MAX_VERSIONS`/`max_versions` manual-invariant-with-guard
 philosophy ADR-0006 §4 already established for this site: where a shared
 build step isn't available to enforce a cross-file invariant automatically,
 pin it with an explicit, loud CI check instead of hoping nobody forgets.
+
+### 4. Config-backup (`.mcbk`) golden coverage (2026-12-19 extension)
+
+`site/provisioner/config-backup.js` is a DOM-free hand port of
+`firmware_core::config_backup` — the logical `.mcbk` schema, strict
+parser/validator, IEEE CRC-32, non-secret summary, scrub helper, and 128-byte
+import chunker. It is guarded by a second xtask generator,
+`gen-config-backup-golden-vectors` (`xtask::golden::config_backup_vectors_json`),
+which emits empty/typical/max-size backups from the REAL Rust codec together
+with `backup_hex`, content CRC, non-secret summary, and chunk split;
+`site/provisioner/config-backup.conformance.test.mjs` rebuilds each object,
+encodes byte-for-byte, decodes fields back, checks the summary and chunker.
+The protocol frame golden generator also covers the new config transfer
+frames (`EXPORT_CONFIG`/`IMPORT_CONFIG_*` and `RSP_CONFIG_CHUNK`/`_DONE`) in
+`codec.conformance.test.mjs`. `pages-check.yml`'s `codec-conformance` job
+runs both generators/tests and its path triggers include
+`firmware-core/src/config_backup.rs` and the new xtask generator so a
+Rust-only schema change still runs the guard. The `check` job also runs
+`config-backup.test.mjs` (format/validation/UI hygiene),
+`session.config-backup.test.mjs` (fake-port chunking/retry/ABORT/commit-
+disconnect/diagnostics redaction), and the existing whole-suite tests. The
+web diagnostics log redacts secret-bearing config transfer chunks to byte
+counts (ADR-0020).
 
 ## Client-side security model
 

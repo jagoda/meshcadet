@@ -548,6 +548,45 @@ fn rsp_advert_vector(
     )
 }
 
+fn rsp_config_chunk_vector(name: &'static str, offset: u16, data: &[u8]) -> Vector {
+    let mut buf = [0u8; 160];
+    let plen = encode_rsp_config_chunk(offset, data, &mut buf)
+        .expect("golden generator: rsp_config_chunk encode");
+    let d = decode_rsp_config_chunk(&buf[..plen])
+        .expect("golden generator: rsp_config_chunk self-decode");
+    let expect = Json::Obj(vec![
+        ("offset", n(d.offset as i64)),
+        ("data_len", n(d.data_len as i64)),
+        ("data", hexj(&d.data)),
+    ]);
+    decode_vector(
+        name,
+        "rsp_config_chunk",
+        FRAME_RSP_CONFIG_CHUNK,
+        &buf[..plen],
+        expect,
+    )
+}
+
+fn rsp_config_done_vector(name: &'static str, total_len: u16, crc32: u32, version: u8) -> Vector {
+    let mut buf = [0u8; 16];
+    let plen = encode_rsp_config_done(total_len, crc32, version, &mut buf);
+    let d = decode_rsp_config_done(&buf[..plen])
+        .expect("golden generator: rsp_config_done self-decode");
+    let expect = Json::Obj(vec![
+        ("total_len", n(d.total_len as i64)),
+        ("crc32", n(d.crc32 as i64)),
+        ("version", n(d.version as i64)),
+    ]);
+    decode_vector(
+        name,
+        "rsp_config_done",
+        FRAME_RSP_CONFIG_DONE,
+        &buf[..plen],
+        expect,
+    )
+}
+
 // ── The vector set ───────────────────────────────────────────────────────────
 
 // The leading run of `v.push(encode_vector(..))` calls right after `Vec::new()`
@@ -1037,6 +1076,70 @@ fn build_vectors() -> Vec<Vector> {
         Json::Obj(vec![]),
     ));
 
+    v.push(encode_vector(
+        "export_config",
+        "export_config",
+        FRAME_EXPORT_CONFIG,
+        &[],
+        Json::Obj(vec![]),
+    ));
+    {
+        let mut buf = [0u8; 16];
+        let plen = encode_import_config_begin(1, 2533, 0xCBF4_3926, &mut buf);
+        v.push(encode_vector(
+            "import_config_begin",
+            "import_config_begin",
+            FRAME_IMPORT_CONFIG_BEGIN,
+            &buf[..plen],
+            Json::Obj(vec![
+                ("version", n(1)),
+                ("total_len", n(2533)),
+                ("crc32", n(0xCBF4_3926)),
+            ]),
+        ));
+    }
+    {
+        let data: Vec<u8> = (0..131u16).map(|i| (i & 0xFF) as u8).collect();
+        let data = &data[..128];
+        let mut buf = [0u8; 160];
+        let plen = encode_config_chunk(0x1234, data, &mut buf)
+            .expect("golden generator: import_config_chunk encode");
+        v.push(encode_vector(
+            "import_config_chunk_max",
+            "import_config_chunk",
+            FRAME_IMPORT_CONFIG_CHUNK,
+            &buf[..plen],
+            Json::Obj(vec![("offset", n(0x1234)), ("data", hexj(data))]),
+        ));
+    }
+    {
+        let data = b"abc";
+        let mut buf = [0u8; 160];
+        let plen = encode_config_chunk(0, data, &mut buf)
+            .expect("golden generator: import_config_chunk encode");
+        v.push(encode_vector(
+            "import_config_chunk_small",
+            "import_config_chunk",
+            FRAME_IMPORT_CONFIG_CHUNK,
+            &buf[..plen],
+            Json::Obj(vec![("offset", n(0)), ("data", hexj(data))]),
+        ));
+    }
+    v.push(encode_vector(
+        "import_config_commit",
+        "import_config_commit",
+        FRAME_IMPORT_CONFIG_COMMIT,
+        &[],
+        Json::Obj(vec![]),
+    ));
+    v.push(encode_vector(
+        "import_config_abort",
+        "import_config_abort",
+        FRAME_IMPORT_CONFIG_ABORT,
+        &[],
+        Json::Obj(vec![]),
+    ));
+
     // ── Responses (decode direction) ────────────────────────────────────────
 
     v.push(frame_only_vector("rsp_ok", FRAME_RSP_OK));
@@ -1279,6 +1382,23 @@ fn build_vectors() -> Vec<Vector> {
         FRAME_RSP_HISTORY_DONE,
     ));
 
+    v.push(rsp_config_chunk_vector(
+        "rsp_config_chunk",
+        0x0102,
+        b"secret backup slice",
+    ));
+    v.push(rsp_config_chunk_vector(
+        "rsp_config_chunk_max_128",
+        0x0000,
+        &[0x5Au8; 128],
+    ));
+    v.push(rsp_config_done_vector(
+        "rsp_config_done",
+        2533,
+        0xCBF4_3926,
+        1,
+    ));
+
     v
 }
 
@@ -1289,6 +1409,280 @@ pub fn golden_vectors_json() -> String {
     for (i, vec) in vectors.iter().enumerate() {
         out.push_str("  ");
         vec.to_json().write(&mut out);
+        if i + 1 < vectors.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
+// ── Config backup (.mcbk) golden vectors ────────────────────────────────────
+//
+// `site/provisioner/config-backup.js` is a hand port of
+// `firmware_core::config_backup` (the `.mcbk` logical schema + CRC-32 +
+// chunker). This generator emits full-backup vectors from the real Rust
+// codec; `site/provisioner/config-backup.conformance.test.mjs` rebuilds each
+// backup object, encodes it byte-for-byte, decodes the golden bytes back to
+// the same fields, and checks the non-secret summary + chunk split.
+
+fn backup_json(b: &firmware_core::config_backup::ConfigBackup) -> Json {
+    use firmware_core::config_backup::*;
+    let mut contacts = Vec::new();
+    for c in &b.contacts[..b.contact_count as usize] {
+        contacts.push(Json::Obj(vec![
+            ("pubkey", hexj(&c.pubkey)),
+            ("telemetry_enable", b_json(c.telemetry_enable)),
+            ("role", n(c.role as i64)),
+            ("display_name", hexj(&c.display_name)),
+            ("display_name_len", n(c.display_name_len as i64)),
+        ]));
+    }
+    let mut channels = Vec::new();
+    for ch in &b.channels[..b.channel_count as usize] {
+        channels.push(Json::Obj(vec![
+            ("secret", hexj(&ch.secret)),
+            ("key_len", n(ch.key_len as i64)),
+            ("primary", b_json(ch.primary)),
+            ("name", hexj(&ch.name)),
+            ("name_len", n(ch.name_len as i64)),
+        ]));
+    }
+    let mut rooms = Vec::new();
+    for r in &b.rooms[..b.room_count as usize] {
+        rooms.push(Json::Obj(vec![
+            ("pubkey", hexj(&r.pubkey)),
+            ("guest_password", hexj(&r.guest_password)),
+            ("guest_password_len", n(r.guest_password_len as i64)),
+        ]));
+    }
+    Json::Obj(vec![
+        ("version", n(BACKUP_VERSION as i64)),
+        ("flags", n(BACKUP_FLAGS_V1 as i64)),
+        ("source_pubkey", hexj(&b.source_pubkey)),
+        ("device_name", hexj(&b.device_name)),
+        ("device_name_len", n(b.device_name_len as i64)),
+        ("region_name", hexj(&b.region_name)),
+        ("region_name_len", n(b.region_name_len as i64)),
+        (
+            "settings",
+            Json::Obj(vec![
+                ("notif_visual", b_json(b.settings.notif_visual)),
+                ("notif_audible", b_json(b.settings.notif_audible)),
+                ("lock_flags", n(b.settings.lock_flags as i64)),
+                ("lock_timeout_s", n(b.settings.lock_timeout_s as i64)),
+                (
+                    "screen_sleep_timeout_s",
+                    n(b.settings.screen_sleep_timeout_s as i64),
+                ),
+                (
+                    "backlight_brightness",
+                    n(b.settings.backlight_brightness as i64),
+                ),
+            ]),
+        ),
+        ("lock_pin", hexj(&b.lock_pin)),
+        ("lock_pin_len", n(b.lock_pin_len as i64)),
+        ("admin_pin", hexj(&b.admin_pin)),
+        ("admin_pin_len", n(b.admin_pin_len as i64)),
+        ("contacts", Json::Arr(contacts)),
+        ("channels", Json::Arr(channels)),
+        ("rooms", Json::Arr(rooms)),
+    ])
+}
+
+fn b_json(v: bool) -> Json {
+    Json::Bool(v)
+}
+
+fn backup_summary_json(b: &firmware_core::config_backup::ConfigBackup) -> Json {
+    let s = b.summary();
+    Json::Obj(vec![
+        ("version", n(s.version as i64)),
+        ("source_pubkey", hexj(&s.source_pubkey)),
+        ("device_name", hexj(&s.device_name)),
+        ("device_name_len", n(s.device_name_len as i64)),
+        ("region_name", hexj(&s.region_name)),
+        ("region_name_len", n(s.region_name_len as i64)),
+        ("contact_count", n(s.contact_count as i64)),
+        ("channel_count", n(s.channel_count as i64)),
+        ("room_count", n(s.room_count as i64)),
+        ("lock_enabled", b_json(s.lock_enabled)),
+        ("lock_pin_set", b_json(s.lock_pin_set)),
+        ("lock_timeout_s", n(s.lock_timeout_s as i64)),
+        ("admin_pin_set", b_json(s.admin_pin_set)),
+        ("notif_visual", b_json(s.notif_visual)),
+        ("notif_audible", b_json(s.notif_audible)),
+    ])
+}
+
+fn backup_vector_json(name: &'static str, b: &firmware_core::config_backup::ConfigBackup) -> Json {
+    use firmware_core::config_backup::*;
+    let bytes = encode_backup(b).expect("golden generator: encode_backup");
+    let decoded = decode_backup(&bytes).expect("golden generator: decode_backup self-check");
+    assert_eq!(&decoded, b, "{name}: backup self-roundtrip mismatch");
+    let content_len = bytes.len() - BACKUP_CRC_LEN;
+    let crc = crc32(&bytes[..content_len]);
+    let mut chunks = Vec::new();
+    for (i, chunk) in bytes.chunks(128).enumerate() {
+        chunks.push(Json::Obj(vec![
+            ("offset", n((i * 128) as i64)),
+            ("data", hexj(chunk)),
+        ]));
+    }
+    Json::Obj(vec![
+        ("name", s(name)),
+        ("backup_hex", hexj(&bytes)),
+        ("total_len", n(bytes.len() as i64)),
+        ("crc32", n(crc as i64)),
+        ("backup", backup_json(&decoded)),
+        ("summary", backup_summary_json(&decoded)),
+        ("chunks", Json::Arr(chunks)),
+    ])
+}
+
+fn sample_backup(name: &'static str) -> firmware_core::config_backup::ConfigBackup {
+    use firmware_core::config_backup::*;
+    let mut b = ConfigBackup::empty([0x11; 32]);
+    match name {
+        "empty_minimal" => b,
+        "typical" => {
+            b.device_name[..9].copy_from_slice(b"T-Deck-01");
+            b.device_name_len = 9;
+            b.region_name[..7].copy_from_slice(b"seattle");
+            b.region_name_len = 7;
+            b.settings = BackupRuntimeSettings {
+                notif_visual: false,
+                notif_audible: true,
+                lock_flags: 1,
+                lock_timeout_s: 900,
+                screen_sleep_timeout_s: 45,
+                backlight_brightness: 75,
+            };
+            b.lock_pin = *b"4821";
+            b.lock_pin_len = 4;
+            b.admin_pin[..4].copy_from_slice(b"1234");
+            b.admin_pin_len = 4;
+            b.contact_count = 3;
+            for (i, (byte, role, nm)) in [
+                (0x21u8, 0u8, &b"Alice"[..]),
+                (0x22u8, 0u8, &b"Bob"[..]),
+                (0x33u8, 3u8, &b"Lobby"[..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                b.contacts[i] = firmware_core::config_store::Contact {
+                    pubkey: [byte; 32],
+                    telemetry_enable: byte % 2 == 0,
+                    role,
+                    display_name: {
+                        let mut a = [0u8; 32];
+                        a[..nm.len()].copy_from_slice(nm);
+                        a
+                    },
+                    display_name_len: nm.len() as u8,
+                };
+            }
+            b.channel_count = 2;
+            for (i, (byte, key_len, primary, nm)) in [
+                (0x44u8, 32u8, true, &b"family"[..]),
+                (0x55u8, 16u8, false, &b"ops"[..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut secret = [0u8; 32];
+                secret[..key_len as usize].fill(byte);
+                let mut a = [0u8; 32];
+                a[..nm.len()].copy_from_slice(nm);
+                b.channels[i] = firmware_core::config_store::Channel {
+                    secret,
+                    key_len,
+                    primary,
+                    name: a,
+                    name_len: nm.len() as u8,
+                };
+            }
+            b.room_count = 1;
+            b.rooms[0] = BackupRoom {
+                pubkey: [0x33; 32],
+                guest_password: {
+                    let mut p = [0u8; 16];
+                    p[..7].copy_from_slice(b"hunter2");
+                    p
+                },
+                guest_password_len: 7,
+            };
+            b
+        }
+        "max_size" => {
+            b.source_pubkey = [0xAB; 32];
+            b.device_name = [b'N'; 32];
+            b.device_name_len = 32;
+            b.region_name = [b'R'; 31];
+            b.region_name_len = 31;
+            b.settings = BackupRuntimeSettings {
+                notif_visual: true,
+                notif_audible: true,
+                lock_flags: 3,
+                lock_timeout_s: 3600,
+                screen_sleep_timeout_s: 120,
+                backlight_brightness: 10,
+            };
+            b.lock_pin = *b"9876";
+            b.lock_pin_len = 4;
+            b.admin_pin = [b'X'; 16];
+            b.admin_pin_len = 16;
+            b.contact_count = 16;
+            for (i, slot) in b.contacts.iter_mut().enumerate() {
+                *slot = firmware_core::config_store::Contact {
+                    pubkey: [0x10 + i as u8; 32],
+                    telemetry_enable: i % 2 == 0,
+                    role: 3,
+                    display_name: [b'C'; 32],
+                    display_name_len: 32,
+                };
+            }
+            b.channel_count = 8;
+            for (i, slot) in b.channels.iter_mut().enumerate() {
+                let key_len = if i % 2 == 0 { 32u8 } else { 16u8 };
+                let mut secret = [0u8; 32];
+                secret[..key_len as usize].fill(0x60 + i as u8);
+                *slot = firmware_core::config_store::Channel {
+                    secret,
+                    key_len,
+                    primary: i == 0,
+                    name: [b'H'; 32],
+                    name_len: 32,
+                };
+            }
+            b.room_count = 16;
+            for (i, slot) in b.rooms.iter_mut().enumerate() {
+                *slot = BackupRoom {
+                    pubkey: [0x10 + i as u8; 32],
+                    guest_password: [b'P'; 16],
+                    guest_password_len: 16,
+                };
+            }
+            b
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Render the `.mcbk` backup golden vectors as JSON.
+pub fn config_backup_vectors_json() -> String {
+    let vectors = [
+        backup_vector_json("empty_minimal", &sample_backup("empty_minimal")),
+        backup_vector_json("typical", &sample_backup("typical")),
+        backup_vector_json("max_size", &sample_backup("max_size")),
+    ];
+    let mut out = String::from("[\n");
+    for (i, vec) in vectors.iter().enumerate() {
+        out.push_str("  ");
+        vec.write(&mut out);
         if i + 1 < vectors.len() {
             out.push(',');
         }
@@ -1349,5 +1743,24 @@ mod tests {
         assert_eq!(json.matches('{').count(), json.matches('}').count());
         assert_eq!(json.matches('[').count(), json.matches(']').count());
         assert!(json.trim_start().starts_with('['));
+    }
+
+    #[test]
+    fn config_backup_golden_vectors_are_internally_consistent() {
+        let json = config_backup_vectors_json();
+        assert_eq!(json.matches('{').count(), json.matches('}').count());
+        assert_eq!(json.matches('[').count(), json.matches(']').count());
+        assert!(json.contains("\"max_size\""));
+        for name in ["empty_minimal", "typical", "max_size"] {
+            let b = sample_backup(name);
+            let enc = firmware_core::config_backup::encode_backup(&b).unwrap();
+            assert_eq!(
+                firmware_core::config_backup::decode_backup(&enc).unwrap(),
+                b
+            );
+            if name == "max_size" {
+                assert_eq!(enc.len(), firmware_core::config_backup::MAX_BACKUP_LEN);
+            }
+        }
     }
 }

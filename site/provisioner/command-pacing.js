@@ -52,6 +52,10 @@ import {
   FRAME_UPDATE_CHANNEL,
   FRAME_UPDATE_CONTACT,
   FRAME_UPDATE_ROOM,
+  FRAME_IMPORT_CONFIG_BEGIN,
+  FRAME_IMPORT_CONFIG_CHUNK,
+  FRAME_IMPORT_CONFIG_COMMIT,
+  FRAME_IMPORT_CONFIG_ABORT,
 } from "./codec.js";
 
 /** Read-only query: RAM-backed, cheap to retry, old fast budget. */
@@ -256,6 +260,10 @@ const FLASH_FRAME_TYPES = new Set([
   FRAME_SET_REGION,
   FRAME_COMMIT_PROVISIONING,
   FRAME_CLEAR_HISTORY,
+  // Config import COMMIT writes the NVS journal commit point (NVS flash I/O
+  // before replying and rebooting). BEGIN/CHUNK/ABORT stay in the fast class
+  // because they only touch RAM staging (COMMIT is the sole flash write).
+  FRAME_IMPORT_CONFIG_COMMIT,
 ]);
 
 const STREAM_FRAME_TYPES = new Set([FRAME_EXPORT_HISTORY]);

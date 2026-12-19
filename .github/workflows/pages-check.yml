@@ -26,6 +26,15 @@ on:
       - "protocol/src/region.rs"
       - "xtask/src/golden.rs"
       - "xtask/src/bin/gen_prov_golden_vectors.rs"
+      # The `.mcbk` backup schema source of truth mirrored by
+      # site/provisioner/config-backup.js (ADR-0020); a Rust-only schema
+      # change must still run the config-backup conformance guard.
+      - "firmware-core/src/config_backup.rs"
+      - "firmware-core/src/config_store.rs"
+      - "firmware-core/src/pin_menu.rs"
+      - "protocol/src/room.rs"
+      - "protocol/src/constants.rs"
+      - "xtask/src/bin/gen_config_backup_golden_vectors.rs"
       - "xtask/Cargo.toml"
 
 permissions:
@@ -113,6 +122,19 @@ jobs:
         # round-trip coverage of the data-type boundary; the real write
         # itself is verified against hardware, not this suite.
         run: node site/flash-image-encoding.test.mjs
+
+      - name: config-backup.js format/validation/UI-hygiene checks
+        # DOM-free `.mcbk` codec/parser/chunker local coverage (round-trips,
+        # strict corruption/semantic rejection, summary non-secrecy/scrub,
+        # chunker, and static UI warning/no-auto-download/confirm/CSP checks).
+        run: node --test site/provisioner/config-backup.test.mjs
+
+      - name: session.js config backup/restore fake-port coverage (chunk/retry/abort/diagnostics redaction)
+        # Fake Web Serial port coverage for exportConfig/importConfig:
+        # contiguous chunk stream + CRC/schema verify, import chunking/retry,
+        # best-effort ABORT, post-COMMIT disconnect as expected success, and
+        # diagnostics redaction of secret-bearing config chunks.
+        run: node --test site/provisioner/session.config-backup.test.mjs
 
       - name: session.js orchestration smoke test (mocked Web Serial)
         # site/provisioner/session.js (the async Web Serial transport +
@@ -385,3 +407,9 @@ jobs:
 
       - name: Assert codec.js reproduces every golden vector byte-for-byte
         run: node site/provisioner/codec.conformance.test.mjs /tmp/prov-golden-vectors.json
+
+      - name: Generate `.mcbk` config-backup golden vectors from the Rust codec
+        run: cargo run -q -p xtask --bin gen-config-backup-golden-vectors --locked > /tmp/config-backup-vectors.json
+
+      - name: Assert config-backup.js reproduces every `.mcbk` golden vector byte-for-byte
+        run: node site/provisioner/config-backup.conformance.test.mjs /tmp/config-backup-vectors.json

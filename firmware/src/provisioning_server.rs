@@ -42,13 +42,18 @@ use protocol::provisioning::{
     FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_IDENTITY, FRAME_RSP_NOTIF_DEFAULTS,
     FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_STATUS,
     FRAME_SET_DEVICE_NAME, FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN, FRAME_SET_REGION,
-    FRAME_OVERHEAD, MAX_REGION_NAME_LEN, PROV_MAGIC, RSP_DEVICE_INFO_PAYLOAD_LEN,
+    FRAME_OVERHEAD, FRAME_EXPORT_CONFIG, FRAME_IMPORT_CONFIG_ABORT,
+    FRAME_IMPORT_CONFIG_BEGIN, FRAME_IMPORT_CONFIG_CHUNK, FRAME_IMPORT_CONFIG_COMMIT,
+    FRAME_RSP_CONFIG_CHUNK, FRAME_RSP_CONFIG_DONE,
+    MAX_CONFIG_CHUNK_DATA_LEN, MAX_CONFIG_CHUNK_PAYLOAD_LEN, MAX_REGION_NAME_LEN,
+    PROV_MAGIC, RSP_CONFIG_DONE_PAYLOAD_LEN, RSP_DEVICE_INFO_PAYLOAD_LEN,
     decode_frame, encode_frame,
     decode_add_contact, decode_del_contact,
     decode_add_channel, decode_del_channel,
     decode_set_device_name, decode_set_notif_defaults, decode_set_pin,
     encode_rsp_status, encode_rsp_identity, encode_rsp_error,
     encode_rsp_contact, encode_rsp_channel,
+    encode_rsp_config_chunk, encode_rsp_config_done,
     frame_needs_usb_packet_split,
     RspStatusPayload,
 };
@@ -92,6 +97,10 @@ mod err {
     /// A build defect, not a bad request — reported so the host degrades
     /// cleanly instead of seeing a silent timeout.
     pub const INTERNAL: u8          = 0x09;
+    /// Config import/export: malformed/unsupported backup data (shared code).
+    pub const CONFIG_INVALID: u8 = protocol::provisioning::ERR_CONFIG_INVALID;
+    /// Config import/export: import frame out of sequence / incomplete (shared code).
+    pub const CONFIG_SEQUENCE: u8 = protocol::provisioning::ERR_CONFIG_SEQUENCE;
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -165,6 +174,7 @@ pub fn run(
     let mut rx_buf  = [0u8; RX_BUF_LEN];
     let mut rx_len  = 0usize;
     let mut stdout_ = std::io::stdout();
+    let mut import_session = firmware_core::config_backup::ConfigImportSession::new();
 
     // Stack HWM immediately after setup, before the frame loop — mirrors
     // `admin_server::run`'s identical instrumentation, added the same
@@ -295,6 +305,7 @@ pub fn run(
                     identity_pubkey,
                     &mut device_name,
                     &mut device_name_len,
+                    &mut import_session,
                     &mut stdout_,
                 )?;
                 // Sampled after every handled frame (not just at startup, and
@@ -352,6 +363,7 @@ fn process_frame(
     identity_pubkey: &[u8; 32],
     device_name: &mut [u8; MAX_NAME_LEN],
     device_name_len: &mut u8,
+    import_session: &mut firmware_core::config_backup::ConfigImportSession,
     out: &mut impl Write,
 ) -> anyhow::Result<bool> {
     match frame_type {
@@ -917,6 +929,148 @@ fn process_frame(
                 SetRegionOutcome::DecodeError => {
                     log::warn!("prov_server: SET_REGION decode error");
                     return send_error(out, err::DECODE_ERROR, b"set_region decode error");
+                }
+            }
+        }
+
+        // ── EXPORT_CONFIG ────────────────────────────────────────────────────
+        // Read-only/idempotent canonical `.mcbk` stream over the current
+        // staging/defaults + device name/region. Never reads the identity seed
+        // (only `identity_pubkey` as informational source metadata). Logs
+        // lengths/counts only, never backup bytes.
+        FRAME_EXPORT_CONFIG => {
+            match crate::config_backup_store::build_live_backup_bytes(
+                nvs_partition,
+                *identity_pubkey,
+                &*device_name,
+                *device_name_len,
+                &*staging,
+            ) {
+                Ok(mut bytes) => {
+                    let total_len = bytes.len() as u16;
+                    let content_len = bytes
+                        .len()
+                        .saturating_sub(firmware_core::config_backup::BACKUP_CRC_LEN);
+                    let crc = firmware_core::config_backup::crc32(&bytes[..content_len]);
+                    let mut offset = 0usize;
+                    let mut chunks = 0usize;
+                    for chunk in bytes.chunks(MAX_CONFIG_CHUNK_DATA_LEN) {
+                        let mut pbuf = [0u8; MAX_CONFIG_CHUNK_PAYLOAD_LEN];
+                        let plen = encode_rsp_config_chunk(offset as u16, chunk, &mut pbuf)
+                            .map_err(|e| anyhow!("encode config chunk: {:?}", e))?;
+                        send_frame(out, FRAME_RSP_CONFIG_CHUNK, &pbuf[..plen])?;
+                        offset += chunk.len();
+                        chunks += 1;
+                    }
+                    let mut dbuf = [0u8; RSP_CONFIG_DONE_PAYLOAD_LEN];
+                    let dlen = encode_rsp_config_done(
+                        total_len,
+                        crc,
+                        firmware_core::config_backup::BACKUP_VERSION,
+                        &mut dbuf,
+                    );
+                    send_frame(out, FRAME_RSP_CONFIG_DONE, &dbuf[..dlen])?;
+                    for b in &mut bytes {
+                        *b = 0;
+                    }
+                    log::info!(
+                        "prov_server: EXPORT_CONFIG — {} bytes in {} chunk(s) (contacts={} channels={} rooms={})",
+                        total_len,
+                        chunks,
+                        staging.contact_count,
+                        staging.channel_count,
+                        staging.room_count,
+                    );
+                }
+                Err(crate::config_backup_store::LiveBackupError::Invalid(e)) => {
+                    log::warn!("prov_server: EXPORT_CONFIG — staging config invalid: {}", e);
+                    return send_error(out, err::CONFIG_INVALID, b"config backup invalid");
+                }
+                Err(crate::config_backup_store::LiveBackupError::Storage(e)) => {
+                    log::error!("prov_server: EXPORT_CONFIG — storage read failed: {}", e);
+                    return send_error(out, err::STORAGE_ERROR, b"config backup read failed");
+                }
+            }
+        }
+
+        // ── IMPORT_CONFIG_BEGIN / CHUNK / COMMIT / ABORT ────────────────────
+        // Same shared pure state machine as admin_server. No flash write
+        // before COMMIT; COMMIT writes the canonical backup blob to the NVS
+        // journal as the single commit point, replies RSP_OK, drains USB
+        // ~250 ms, then returns done so main reboots and boot-apply runs.
+        FRAME_IMPORT_CONFIG_BEGIN
+        | FRAME_IMPORT_CONFIG_CHUNK
+        | FRAME_IMPORT_CONFIG_COMMIT
+        | FRAME_IMPORT_CONFIG_ABORT => {
+            use firmware_core::config_backup::ImportFrameAction;
+            match firmware_core::config_backup::handle_import_frame(import_session, frame_type, payload) {
+                ImportFrameAction::ReplyOk => {
+                    if frame_type == FRAME_IMPORT_CONFIG_ABORT {
+                        log::info!("prov_server: IMPORT_CONFIG ABORT — staging cleared");
+                    } else if frame_type == FRAME_IMPORT_CONFIG_BEGIN {
+                        log::info!(
+                            "prov_server: IMPORT_CONFIG BEGIN — version={} total_len={}",
+                            firmware_core::config_backup::BACKUP_VERSION,
+                            import_session.expected_total_len(),
+                        );
+                    } else {
+                        log::info!(
+                            "prov_server: IMPORT_CONFIG CHUNK — staged={}/{}",
+                            import_session.staged_len(),
+                            import_session.expected_total_len(),
+                        );
+                    }
+                    send_ok(out)?;
+                }
+                ImportFrameAction::RejectConfigInvalid => {
+                    log::warn!("prov_server: config import rejected (invalid) — session cleared");
+                    return send_error(out, err::CONFIG_INVALID, b"config backup invalid");
+                }
+                ImportFrameAction::RejectConfigSequence => {
+                    log::warn!("prov_server: config import rejected (sequence) — session cleared");
+                    return send_error(
+                        out,
+                        err::CONFIG_SEQUENCE,
+                        b"config import sequence error",
+                    );
+                }
+                ImportFrameAction::CommitReady {
+                    mut canonical,
+                    contact_count,
+                    channel_count,
+                    room_count,
+                } => {
+                    let journal_res = crate::config_backup_store::write_pending_idempotent(
+                        nvs_partition,
+                        &canonical,
+                    );
+                    let bytes_len = canonical.len();
+                    for b in &mut canonical {
+                        *b = 0;
+                    }
+                    match journal_res {
+                        Ok(wrote) => {
+                            import_session.abort();
+                            log::info!(
+                                "prov_server: IMPORT_CONFIG COMMIT — journal {} ({} bytes; contacts={} channels={} rooms={})",
+                                if wrote { "written" } else { "already present" },
+                                bytes_len,
+                                contact_count,
+                                channel_count,
+                                room_count,
+                            );
+                            send_ok(out)?;
+                            esp_idf_hal::delay::FreeRtos::delay_ms(250);
+                            return Ok(true);
+                        }
+                        Err(e) => {
+                            log::error!(
+                                "prov_server: IMPORT_CONFIG journal write failed: {:?}",
+                                e
+                            );
+                            return send_error(out, err::STORAGE_ERROR, b"NVS journal write failed");
+                        }
+                    }
                 }
             }
         }

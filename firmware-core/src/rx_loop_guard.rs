@@ -64,18 +64,25 @@ pub fn flush_if_rx_buffer_full(rx_len: &mut usize, rx_buf_len: usize) -> bool {
 /// `MAX_VALID_FRAME_PAYLOAD_LEN` and `site/provisioner/session.js`'s
 /// `MAX_VALID_FRAME_PAYLOAD_LEN` already apply to the opposite direction
 /// (DEVICE→HOST response payloads). `FRAME_ADD_ROOM`'s payload — the widest
-/// request this protocol defines (`protocol::provisioning::encode_add_room`:
-/// `pubkey(32) + pw_len(1) + guest_password(<=MAX_ROOM_PASSWORD_LEN) +
-/// name_len(1) + name(<=MAX_NAME_LEN)`) — is ahead of `FRAME_ADD_CHANNEL`
-/// and `FRAME_ADD_CONTACT`. Computed from the same protocol constants the
-/// encoder itself is built from, rather than hand-copied as a bare number,
-/// so a future change to either constant cannot silently leave this guard's
-/// own ceiling stale.
-pub const MAX_VALID_REQUEST_PAYLOAD_LEN: usize = 32
-    + 1
-    + protocol::provisioning::MAX_ROOM_PASSWORD_LEN
-    + 1
-    + protocol::provisioning::MAX_NAME_LEN;
+/// request this protocol defines is `FRAME_IMPORT_CONFIG_CHUNK` at 131 bytes
+/// (`offset(2) + data_len(1) + data(<=128)`), ahead of `FRAME_ADD_ROOM`
+/// (`pubkey(32) + pw_len(1) + guest_password(<=MAX_ROOM_PASSWORD_LEN) +
+/// name_len(1) + name(<=MAX_NAME_LEN)`). Computed from the same protocol
+/// constants the encoders are built from rather than hand-copied, so a
+/// future change cannot silently leave this guard's ceiling stale.
+pub const MAX_VALID_REQUEST_PAYLOAD_LEN: usize = {
+    let add_room = 32
+        + 1
+        + protocol::provisioning::MAX_ROOM_PASSWORD_LEN
+        + 1
+        + protocol::provisioning::MAX_NAME_LEN;
+    let chunk = protocol::provisioning::MAX_CONFIG_CHUNK_PAYLOAD_LEN;
+    if chunk > add_room {
+        chunk
+    } else {
+        add_room
+    }
+};
 
 /// Whether the candidate frame currently at the front of `rx_buf` (already
 /// synced to a confirmed two-byte magic match by the caller's own
@@ -173,6 +180,19 @@ mod tests {
     fn one_byte_past_max_is_oversized() {
         assert!(oversized_plen(
             &candidate(MAX_VALID_REQUEST_PAYLOAD_LEN as u16 + 1),
+            MAX_VALID_REQUEST_PAYLOAD_LEN
+        ));
+    }
+
+    #[test]
+    fn config_chunk_payload_at_131_bytes_is_allowed() {
+        assert_eq!(MAX_VALID_REQUEST_PAYLOAD_LEN, 131);
+        assert!(!oversized_plen(
+            &candidate(131),
+            MAX_VALID_REQUEST_PAYLOAD_LEN
+        ));
+        assert!(oversized_plen(
+            &candidate(132),
             MAX_VALID_REQUEST_PAYLOAD_LEN
         ));
     }

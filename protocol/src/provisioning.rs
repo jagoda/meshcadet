@@ -51,6 +51,38 @@ pub const MAX_PIN_LEN: usize = 16;
 /// Maximum error message length in an RspError payload.
 pub const MAX_ERR_MSG_LEN: usize = 64;
 
+/// Maximum data bytes carried in one config-import/export chunk payload.
+/// Chunking exists because the device RX buffers are intentionally small;
+/// keeping this at 128 leaves the full chunk payload at 131 bytes — well
+/// below the 512-byte server receive buffers while still moving the worst
+/// case (2533-byte backup) in 20 frames.
+pub const MAX_CONFIG_CHUNK_DATA_LEN: usize = 128;
+
+/// Fixed chunk payload header: `offset(2 LE) | data_len(1)`.
+pub const CONFIG_CHUNK_HEADER_LEN: usize = 3;
+
+/// Maximum config chunk payload: `CONFIG_CHUNK_HEADER_LEN +
+/// MAX_CONFIG_CHUNK_DATA_LEN` (131 bytes). Shared by FRAME_IMPORT_CONFIG_CHUNK
+/// and FRAME_RSP_CONFIG_CHUNK.
+pub const MAX_CONFIG_CHUNK_PAYLOAD_LEN: usize = CONFIG_CHUNK_HEADER_LEN + MAX_CONFIG_CHUNK_DATA_LEN;
+
+/// Payload length of `FRAME_IMPORT_CONFIG_BEGIN`: version(1) | total_len(2 LE)
+/// | crc32(4 LE).
+pub const IMPORT_CONFIG_BEGIN_PAYLOAD_LEN: usize = 7;
+
+/// Payload length of `FRAME_RSP_CONFIG_DONE`: total_len(2 LE) | crc32(4 LE) |
+/// version(1).
+pub const RSP_CONFIG_DONE_PAYLOAD_LEN: usize = 7;
+
+/// RSP_ERROR code shared by both firmware servers: an import request carried
+/// malformed/unsupported data, or a COMMIT failed full backup validation.
+pub const ERR_CONFIG_INVALID: u8 = 0x0B;
+
+/// RSP_ERROR code shared by both firmware servers: a config-import frame
+/// arrived out of sequence (missing BEGIN, gap/overlap/overrun chunk, or
+/// COMMIT without a complete staged backup).
+pub const ERR_CONFIG_SEQUENCE: u8 = 0x0C;
+
 /// Maximum room guest-password length this codec will encode — reuses
 /// [`crate::room::MAX_LOGIN_PASSWORD_LEN`] (the `simple_room_server` login
 /// codec's own limit, NUL byte included) rather than redeclaring it, so the
@@ -362,6 +394,33 @@ pub const FRAME_EXPORT_HISTORY: u8 = 0x71;
 /// after a reboot — see their host CLI "note: reboot the device..." messages).
 /// The host CLI's `clear-history` output tells the user a reboot is needed.
 pub const FRAME_CLEAR_HISTORY: u8 = 0x72;
+/// Request: host asks the device to export its complete logical device config
+/// as a canonical `.mcbk` backup, streamed as `FRAME_RSP_CONFIG_CHUNK` frames
+/// followed by `FRAME_RSP_CONFIG_DONE`. Payload: empty. Read-only/idempotent —
+/// safe to retry. The Ed25519 identity seed/private key is never part of the
+/// export (only the public key as informational source metadata); message
+/// history, learned room sessions, replay state, battery/GPS/advert runtime
+/// state are also excluded. See ADR-0020.
+pub const FRAME_EXPORT_CONFIG: u8 = 0x73;
+/// Request: start a config-import session. Payload:
+/// `version(1) | total_len(2 LE) | crc32(4 LE)` (the canonical backup's
+/// version, total length, and CRC-32). Validates version/length bounds and
+/// resets any prior session. Replies `RSP_OK` or `RSP_ERROR(CONFIG_INVALID)`.
+pub const FRAME_IMPORT_CONFIG_BEGIN: u8 = 0x74;
+/// Request: stage one contiguous chunk of the backup. Payload:
+/// `offset(2 LE) | data_len(1) | data(data_len)` with `data_len` in `1..=128`
+/// and total payload `<= 131` bytes. Replies `RSP_OK` or
+/// `RSP_ERROR(CONFIG_SEQUENCE)` on a gap/overlap/overrun; an exact retry of
+/// already-staged bytes is idempotently accepted. See ADR-0020.
+pub const FRAME_IMPORT_CONFIG_CHUNK: u8 = 0x75;
+/// Request: validate the fully staged backup (exact length + CRC-32 + strict
+/// schema/semantics), write it to the NVS journal `mc_bak/pending` as the
+/// single commit point, reply `RSP_OK`, and reboot to apply atomically on
+/// boot. Payload: empty.
+pub const FRAME_IMPORT_CONFIG_COMMIT: u8 = 0x76;
+/// Request: abort and clear the in-progress import staging/session. Payload:
+/// empty. Replies `RSP_OK` (idempotent when no session exists).
+pub const FRAME_IMPORT_CONFIG_ABORT: u8 = 0x77;
 /// Response: one history entry in a streamed export sequence.
 pub const FRAME_RSP_HISTORY_ENTRY: u8 = 0x84;
 /// Response: terminal frame of a history export stream (no payload).
@@ -426,6 +485,17 @@ pub const FRAME_RSP_DEVICE_INFO: u8 = 0x8F;
 /// [`FRAME_RSP_DEVICE_INFO`], and nothing else claims `0x90`.
 pub const FRAME_RSP_NOTIF_DEFAULTS: u8 = 0x90;
 
+/// Response: one chunk of a streamed `FRAME_EXPORT_CONFIG` backup. Payload:
+/// `offset(2 LE) | data_len(1) | data(data_len)` — the same layout as
+/// `FRAME_IMPORT_CONFIG_CHUNK`, at most 131 bytes. Contains secret material
+/// (channel secrets, room guest passwords, PINs): never log/print these bytes.
+pub const FRAME_RSP_CONFIG_CHUNK: u8 = 0x91;
+
+/// Response: terminal frame of a streamed config export. Payload:
+/// `total_len(2 LE) | crc32(4 LE) | version(1)` — verified against the
+/// assembled chunks and the backup's own CRC before the host accepts it.
+pub const FRAME_RSP_CONFIG_DONE: u8 = 0x92;
+
 // ── Error type ────────────────────────────────────────────────────────────────
 
 /// Errors from provisioning frame encode/decode operations.
@@ -476,6 +546,10 @@ pub enum ProvError {
     KeyLenInvalid,
     /// An `UPDATE_CONTACT` flags byte is zero or carries an unknown bit.
     ContactUpdateFlagsInvalid,
+    /// A config-chunk payload is malformed: zero data bytes, more than
+    /// [`MAX_CONFIG_CHUNK_DATA_LEN`] data bytes, or a data length that
+    /// disagrees with the payload length.
+    ConfigChunkInvalid,
 }
 
 // ── Payload structs ───────────────────────────────────────────────────────────
@@ -922,6 +996,39 @@ pub struct RspRoomPayload {
     pub name: [u8; MAX_NAME_LEN],
     /// Actual byte length of `name`.
     pub name_len: u8,
+}
+
+/// Payload for `FRAME_IMPORT_CONFIG_BEGIN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportConfigBeginPayload {
+    /// `.mcbk` schema version the host intends to send.
+    pub version: u8,
+    /// Exact total backup length in bytes (including header and CRC trailer).
+    pub total_len: u16,
+    /// CRC-32 (IEEE) over the backup bytes excluding the 4-byte CRC trailer.
+    pub crc32: u32,
+}
+
+/// Payload for `FRAME_IMPORT_CONFIG_CHUNK` and `FRAME_RSP_CONFIG_CHUNK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigChunkPayload {
+    /// Byte offset into the backup (contiguous from 0).
+    pub offset: u16,
+    /// Number of significant bytes in `data` (`1..=MAX_CONFIG_CHUNK_DATA_LEN`).
+    pub data_len: u8,
+    /// Chunk bytes, zero-padded to `MAX_CONFIG_CHUNK_DATA_LEN`.
+    pub data: [u8; MAX_CONFIG_CHUNK_DATA_LEN],
+}
+
+/// Payload for `FRAME_RSP_CONFIG_DONE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RspConfigDonePayload {
+    /// Total bytes the device streamed (matches the backup's header length).
+    pub total_len: u16,
+    /// CRC-32 (IEEE) of the streamed backup bytes excluding its last 4 bytes.
+    pub crc32: u32,
+    /// `.mcbk` schema version of the streamed backup.
+    pub version: u8,
 }
 
 /// Payload for `FRAME_RSP_ERROR`.
@@ -1446,6 +1553,56 @@ pub fn encode_rsp_room(
     out[name_off] = name_len as u8;
     out[name_off + 1..name_off + 1 + name_len].copy_from_slice(&name[..name_len]);
     name_off + 1 + name_len
+}
+
+/// Encode an `ImportConfigBegin` payload. Returns bytes written (always 7).
+///
+/// Wire layout: `version(1) | total_len(2 LE) | crc32(4 LE)`.
+pub fn encode_import_config_begin(
+    version: u8,
+    total_len: u16,
+    crc32: u32,
+    out: &mut [u8],
+) -> usize {
+    out[0] = version;
+    out[1..3].copy_from_slice(&total_len.to_le_bytes());
+    out[3..7].copy_from_slice(&crc32.to_le_bytes());
+    IMPORT_CONFIG_BEGIN_PAYLOAD_LEN
+}
+
+/// Encode a config chunk payload (`FRAME_IMPORT_CONFIG_CHUNK` or
+/// `FRAME_RSP_CONFIG_CHUNK`). Returns bytes written (`3 + data.len()`).
+///
+/// Rejects an empty or over-128-byte chunk with `ConfigChunkInvalid` instead
+/// of silently truncating — a truncated chunk would corrupt the staged backup.
+pub fn encode_config_chunk(offset: u16, data: &[u8], out: &mut [u8]) -> Result<usize, ProvError> {
+    if data.is_empty() || data.len() > MAX_CONFIG_CHUNK_DATA_LEN {
+        return Err(ProvError::ConfigChunkInvalid);
+    }
+    out[0..2].copy_from_slice(&offset.to_le_bytes());
+    out[2] = data.len() as u8;
+    out[3..3 + data.len()].copy_from_slice(data);
+    Ok(CONFIG_CHUNK_HEADER_LEN + data.len())
+}
+
+/// Encode a `RspConfigChunk` payload. Same layout and limits as
+/// [`encode_config_chunk`].
+pub fn encode_rsp_config_chunk(
+    offset: u16,
+    data: &[u8],
+    out: &mut [u8],
+) -> Result<usize, ProvError> {
+    encode_config_chunk(offset, data, out)
+}
+
+/// Encode a `RspConfigDone` payload. Returns bytes written (always 7).
+///
+/// Wire layout: `total_len(2 LE) | crc32(4 LE) | version(1)`.
+pub fn encode_rsp_config_done(total_len: u16, crc32: u32, version: u8, out: &mut [u8]) -> usize {
+    out[0..2].copy_from_slice(&total_len.to_le_bytes());
+    out[2..6].copy_from_slice(&crc32.to_le_bytes());
+    out[6] = version;
+    RSP_CONFIG_DONE_PAYLOAD_LEN
 }
 
 /// Encode an `RspError` payload.  Returns bytes written.
@@ -2096,6 +2253,58 @@ pub fn decode_rsp_room(payload: &[u8]) -> Result<RspRoomPayload, ProvError> {
         out_path_len: out_path_len as u8,
         name,
         name_len: name_len as u8,
+    })
+}
+
+/// Decode an `ImportConfigBegin` payload.
+pub fn decode_import_config_begin(payload: &[u8]) -> Result<ImportConfigBeginPayload, ProvError> {
+    if payload.len() < IMPORT_CONFIG_BEGIN_PAYLOAD_LEN {
+        return Err(ProvError::TruncatedPayload);
+    }
+    Ok(ImportConfigBeginPayload {
+        version: payload[0],
+        total_len: u16::from_le_bytes(payload[1..3].try_into().unwrap()),
+        crc32: u32::from_le_bytes(payload[3..7].try_into().unwrap()),
+    })
+}
+
+/// Decode a config chunk payload (either direction — same layout).
+pub fn decode_config_chunk(payload: &[u8]) -> Result<ConfigChunkPayload, ProvError> {
+    if payload.len() < CONFIG_CHUNK_HEADER_LEN {
+        return Err(ProvError::TruncatedPayload);
+    }
+    let offset = u16::from_le_bytes(payload[0..2].try_into().unwrap());
+    let data_len = payload[2] as usize;
+    if data_len == 0 || data_len > MAX_CONFIG_CHUNK_DATA_LEN {
+        return Err(ProvError::ConfigChunkInvalid);
+    }
+    if payload.len() < CONFIG_CHUNK_HEADER_LEN + data_len {
+        return Err(ProvError::TruncatedPayload);
+    }
+    let mut data = [0u8; MAX_CONFIG_CHUNK_DATA_LEN];
+    data[..data_len].copy_from_slice(&payload[3..3 + data_len]);
+    Ok(ConfigChunkPayload {
+        offset,
+        data_len: data_len as u8,
+        data,
+    })
+}
+
+/// Decode a `RspConfigChunk` payload. Same layout/validation as
+/// [`decode_config_chunk`].
+pub fn decode_rsp_config_chunk(payload: &[u8]) -> Result<ConfigChunkPayload, ProvError> {
+    decode_config_chunk(payload)
+}
+
+/// Decode an `RspConfigDone` payload.
+pub fn decode_rsp_config_done(payload: &[u8]) -> Result<RspConfigDonePayload, ProvError> {
+    if payload.len() < RSP_CONFIG_DONE_PAYLOAD_LEN {
+        return Err(ProvError::TruncatedPayload);
+    }
+    Ok(RspConfigDonePayload {
+        total_len: u16::from_le_bytes(payload[0..2].try_into().unwrap()),
+        crc32: u32::from_le_bytes(payload[2..6].try_into().unwrap()),
+        version: payload[6],
     })
 }
 
@@ -4064,5 +4273,142 @@ mod tests {
             );
             assert!(frame_needs_usb_packet_split(total));
         }
+    }
+}
+
+#[cfg(test)]
+mod config_backup_frame_tests {
+    use super::*;
+
+    #[test]
+    fn config_frame_ids_are_distinct_and_in_expected_ranges() {
+        assert_eq!(FRAME_EXPORT_CONFIG, 0x73);
+        assert_eq!(FRAME_IMPORT_CONFIG_BEGIN, 0x74);
+        assert_eq!(FRAME_IMPORT_CONFIG_CHUNK, 0x75);
+        assert_eq!(FRAME_IMPORT_CONFIG_COMMIT, 0x76);
+        assert_eq!(FRAME_IMPORT_CONFIG_ABORT, 0x77);
+        assert_eq!(FRAME_RSP_CONFIG_CHUNK, 0x91);
+        assert_eq!(FRAME_RSP_CONFIG_DONE, 0x92);
+        assert_eq!(ERR_CONFIG_INVALID, 0x0B);
+        assert_eq!(ERR_CONFIG_SEQUENCE, 0x0C);
+        assert_eq!(MAX_CONFIG_CHUNK_PAYLOAD_LEN, 131);
+        assert_eq!(IMPORT_CONFIG_BEGIN_PAYLOAD_LEN, 7);
+        assert_eq!(RSP_CONFIG_DONE_PAYLOAD_LEN, 7);
+    }
+
+    #[test]
+    fn import_begin_roundtrips() {
+        let mut buf = [0u8; 16];
+        let n = encode_import_config_begin(1, 2533, 0xCBF4_3926, &mut buf);
+        assert_eq!(n, 7);
+        assert_eq!(&buf[..n], &[1, 0xE5, 0x09, 0x26, 0x39, 0xF4, 0xCB]);
+        let d = decode_import_config_begin(&buf[..n]).unwrap();
+        assert_eq!(
+            d,
+            ImportConfigBeginPayload {
+                version: 1,
+                total_len: 2533,
+                crc32: 0xCBF4_3926,
+            }
+        );
+        assert_eq!(
+            decode_import_config_begin(&buf[..6]),
+            Err(ProvError::TruncatedPayload)
+        );
+    }
+
+    #[test]
+    fn chunk_roundtrips_at_min_and_max_sizes() {
+        let mut buf = [0u8; 160];
+        for len in [1usize, 128] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let n = encode_config_chunk(0x1234, &data, &mut buf).unwrap();
+            assert_eq!(n, 3 + len);
+            assert!(n <= MAX_CONFIG_CHUNK_PAYLOAD_LEN);
+            assert_eq!(buf[0], 0x34);
+            assert_eq!(buf[1], 0x12);
+            assert_eq!(buf[2], len as u8);
+            let d = decode_config_chunk(&buf[..n]).unwrap();
+            assert_eq!(d.offset, 0x1234);
+            assert_eq!(d.data_len, len as u8);
+            assert_eq!(&d.data[..len], &data[..]);
+            assert!(d.data[len..].iter().all(|&b| b == 0));
+            // Same layout for the response direction.
+            let rd = decode_rsp_config_chunk(&buf[..n]).unwrap();
+            assert_eq!(rd, d);
+        }
+    }
+
+    #[test]
+    fn chunk_rejects_empty_oversize_and_truncated() {
+        let mut buf = [0u8; 160];
+        assert_eq!(
+            encode_config_chunk(0, &[], &mut buf),
+            Err(ProvError::ConfigChunkInvalid)
+        );
+        assert_eq!(
+            encode_config_chunk(0, &[0u8; 129], &mut buf),
+            Err(ProvError::ConfigChunkInvalid)
+        );
+        assert_eq!(
+            decode_config_chunk(&[0, 0, 0]),
+            Err(ProvError::ConfigChunkInvalid)
+        );
+        let mut p = [0u8; 131];
+        p[2] = 129;
+        assert_eq!(decode_config_chunk(&p), Err(ProvError::ConfigChunkInvalid));
+        let mut short = [0u8; 4];
+        short[2] = 5;
+        assert_eq!(
+            decode_config_chunk(&short),
+            Err(ProvError::TruncatedPayload)
+        );
+        assert_eq!(
+            decode_config_chunk(&[0, 0]),
+            Err(ProvError::TruncatedPayload)
+        );
+    }
+
+    #[test]
+    fn rsp_config_done_roundtrips() {
+        let mut buf = [0u8; 16];
+        let n = encode_rsp_config_done(0x0102, 0xDEAD_BEEF, 1, &mut buf);
+        assert_eq!(n, 7);
+        assert_eq!(&buf[..n], &[0x02, 0x01, 0xEF, 0xBE, 0xAD, 0xDE, 1]);
+        assert_eq!(
+            decode_rsp_config_done(&buf[..n]).unwrap(),
+            RspConfigDonePayload {
+                total_len: 0x0102,
+                crc32: 0xDEAD_BEEF,
+                version: 1,
+            }
+        );
+        assert_eq!(
+            decode_rsp_config_done(&buf[..6]),
+            Err(ProvError::TruncatedPayload)
+        );
+    }
+
+    #[test]
+    fn new_frames_encode_and_decode_through_frame_codec() {
+        let mut pbuf = [0u8; 160];
+        let mut fbuf = [0u8; 200];
+        for ft in [
+            FRAME_EXPORT_CONFIG,
+            FRAME_IMPORT_CONFIG_BEGIN,
+            FRAME_IMPORT_CONFIG_COMMIT,
+            FRAME_IMPORT_CONFIG_ABORT,
+        ] {
+            let n = encode_frame(ft, &[], &mut fbuf);
+            let (dec_ft, payload) = decode_frame(&fbuf[..n]).unwrap();
+            assert_eq!(dec_ft, ft);
+            assert!(payload.is_empty());
+        }
+        let plen = encode_config_chunk(0, &[0xAB; 128], &mut pbuf).unwrap();
+        let n = encode_frame(FRAME_IMPORT_CONFIG_CHUNK, &pbuf[..plen], &mut fbuf);
+        assert_eq!(n, 7 + 131);
+        let (ft, payload) = decode_frame(&fbuf[..n]).unwrap();
+        assert_eq!(ft, FRAME_IMPORT_CONFIG_CHUNK);
+        assert_eq!(decode_config_chunk(payload).unwrap().data_len, 128);
     }
 }

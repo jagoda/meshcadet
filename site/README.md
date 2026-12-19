@@ -181,6 +181,17 @@ all three in sync.
   toolchain on `PATH` and fails loudly without one. See `docs/adr/0007-provisioner-codec.md`
   for the full design (why pure JS instead of WASM, and the client-side
   security model the rest of the provisioner page must uphold).
+- `provisioner/config-backup.js` — DOM-free pure-JS hand port of
+  `firmware-core/src/config_backup.rs`: the canonical `.mcbk` v1 logical
+  backup schema (fixed-width fields, strict validation, IEEE CRC-32),
+  non-secret summary, secret-scrub helper, and 128-byte import chunker. No
+  build step; guarded against Rust schema drift by
+  `provisioner/config-backup.conformance.test.mjs` +
+  `xtask --bin gen-config-backup-golden-vectors` (run by `pages-check.yml`'s
+  `codec-conformance` job), with local format/validation/UI-hygiene tests in
+  `provisioner/config-backup.test.mjs`. A `.mcbk` file is an unencrypted
+  bearer secret (channel secrets, room guest passwords, admin PIN, lock PIN)
+  and never includes the Ed25519 identity seed/private key or history.
 - `provisioner/session.js` — async Web Serial transport + session
   orchestration (`send_recv_with_retry`, the `recv_frame` accumulation loop,
   `find_magic_start` resync, the two-frame `QUERY_STATUS` ->
@@ -383,6 +394,21 @@ all three in sync.
   (`session.smoke.test.mjs`'s room scenarios; `guest-password-hygiene.test.mjs`
   for the storage/console/URL/autofill invariants specifically) — see that
   test file's own header for why it's split from `session.smoke.test.mjs`.
+  A **Backup & restore device config** section exports the complete device
+  configuration as an unencrypted `.mcbk` bearer-secret file (channel
+  secrets, room guest passwords, admin PIN, lock PIN) and restores one with
+  local validation, an explicit warning/acknowledgement plus native
+  `confirm()`, chunked import progress, best-effort ABORT on failure, and a
+  reboot/reconnect success message. The panel permanently states the identity
+  seed/private key is NOT included and history is NOT included/cleared;
+  export shows only a non-secret summary before an explicit Download button
+  (no auto-download), imports warn on source-pubkey mismatch (device keeps
+  its own identity), the raw byte buffers are zeroed on cancel/disconnect,
+  and the developer diagnostics log redacts secret-bearing config transfer
+  chunks to byte counts (`session.config-backup.test.mjs` covers the
+  fake-port export/import/chunk/retry/ABORT/commit-disconnect/redaction
+  paths; `config-backup.test.mjs` covers format/validation/UI/CSP hygiene).
+  See ADR-0020.
   The `meshcadet-screen-lock` campaign's web child adds a **Screen lock**
   section: a masked, `inputmode="numeric"` 4-digit lock-PIN field
   (`session.js`'s `setLockPin`, sent then cleared from the DOM — the field's
@@ -521,6 +547,13 @@ all three in sync.
   two-step Actions job (`upload-pages-artifact` + `deploy-pages`) with zero
   toolchain. If this grows enough to need templating, revisit — but a static
   landing page doesn't.
+- **Config backup files are unencrypted bearer secrets** (channel secrets,
+  room guest passwords, admin PIN, lock PIN). The backup panel never
+  auto-downloads, never logs or places backup bytes in `localStorage`/
+  `sessionStorage`/URL/console, scrubs pending byte buffers on cancel and
+  disconnect, and only renders non-secret summaries; the identity seed/
+  private key and conversation history are excluded. See ADR-0020.
+
 - **Every page carries a Content-Security-Policy `<meta>` tag** (GitHub Pages
   can't set response headers, so this is the only enforcement mechanism
   available — meshcadet-channel-secret-leak-security-audit finding B3). Each

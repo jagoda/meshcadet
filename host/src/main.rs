@@ -656,6 +656,43 @@ enum Cmd {
     /// `docs/adr/0002-provisioning-wire-format.md`'s `CLEAR_HISTORY`
     /// amendment). Reboot the device afterward to see the cleared state.
     ClearHistory,
+
+    /// Export the device's complete logical configuration as an unencrypted
+    /// `.mcbk` backup (contacts, channels, room entries, room guest
+    /// passwords, active runtime settings, device name, region, screen-lock
+    /// PIN, admin PIN). The Ed25519 identity seed/private key and message
+    /// history are NOT included.
+    ///
+    /// The backup contains secret material (channel secrets, room guest
+    /// passwords, admin PIN, lock PIN). It is written only to `--output`
+    /// with mode 0600 via a sibling temp file and atomic rename; its bytes
+    /// are never printed to stdout/stderr.
+    ExportConfig {
+        /// Destination `.mcbk` file path.
+        #[arg(long)]
+        output: PathBuf,
+        /// Overwrite `--output` if it already exists (default: refuse).
+        #[arg(long, action = ArgAction::SetTrue)]
+        force: bool,
+    },
+
+    /// Restore a `.mcbk` backup to the device, replacing the whole
+    /// configuration (contacts, channels, rooms, runtime settings, device
+    /// name, region, admin PIN, lock PIN). The device keeps its own Ed25519
+    /// identity/seed and message history is neither imported nor cleared.
+    ///
+    /// The file is validated locally before any frame is sent. Because this
+    /// replaces the entire configuration, confirmation is required unless
+    /// `--yes` is passed; non-TTY stdin is refused without `--yes`. The
+    /// device writes a NVS journal and reboots to apply atomically.
+    ImportConfig {
+        /// Source `.mcbk` backup file path.
+        #[arg(long)]
+        input: PathBuf,
+        /// Skip the interactive whole-config replacement confirmation.
+        #[arg(long, action = ArgAction::SetTrue)]
+        yes: bool,
+    },
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -1409,6 +1446,96 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
             session.clear_history()?;
             println!("history cleared — all conversations (DMs and channels) wiped on flash");
             println!("  note: reboot the device to refresh the on-screen conversation views.");
+        }
+
+        Cmd::ExportConfig { output, force } => {
+            if !force && output.exists() {
+                anyhow::bail!(
+                    "output file already exists: {} (pass --force to overwrite)",
+                    output.display()
+                );
+            }
+            eprintln!("reading device configuration…");
+            let bytes = session.export_config()?;
+            let backup = firmware_core::config_backup::decode_backup(&bytes)
+                .map_err(|e| anyhow::anyhow!("device exported invalid config backup: {e}"))?;
+            println!("{}", host::config_backup::format_summary(&backup.summary()));
+            host::config_backup::write_backup_atomically(&output, &bytes, force)?;
+            println!(
+                "wrote unencrypted config backup ({} bytes, mode 0600) to {}",
+                bytes.len(),
+                output.display()
+            );
+            println!(
+                "  warning: this file contains channel secrets, room guest passwords, admin PIN, and lock PIN."
+            );
+            println!(
+                "  the Ed25519 identity seed/private key and message history are NOT included."
+            );
+        }
+
+        Cmd::ImportConfig { input, yes } => {
+            // Validate locally (format + CRC + semantics) BEFORE any serial
+            // traffic or confirmation prompt.
+            let (bytes, backup) = host::config_backup::read_and_validate_backup(&input)?;
+            println!("{}", host::config_backup::format_summary(&backup.summary()));
+            println!(
+                "warning: this backup is unencrypted and contains channel secrets, room guest passwords,"
+            );
+            println!(
+                "         admin PIN, and lock PIN. Restoring replaces the WHOLE device config;"
+            );
+            println!(
+                "         the device keeps its own Ed25519 identity seed and history is untouched."
+            );
+
+            let status = session.query_status()?;
+            if status.pubkey != backup.source_pubkey {
+                println!(
+                    "warning: backup source pubkey {} differs from connected device {};",
+                    hex::encode(backup.source_pubkey),
+                    hex::encode(status.pubkey)
+                );
+                println!("         the device keeps its own identity (only config is restored).");
+            }
+
+            let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+            if !yes && stdin_is_tty {
+                eprint!(
+                    "Type 'yes' to replace the whole device configuration (this reboots the device): "
+                );
+                std::io::stderr().flush().ok();
+            }
+            let confirmed = host::config_backup::confirm_replacement(yes, stdin_is_tty, || {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map(|_| line)
+            })?;
+            if !confirmed {
+                println!("import cancelled — nothing was sent.");
+                return Ok(());
+            }
+            eprintln!(
+                "importing config backup ({} bytes, {} chunk(s))…",
+                bytes.len(),
+                bytes
+                    .len()
+                    .div_ceil(protocol::provisioning::MAX_CONFIG_CHUNK_DATA_LEN)
+            );
+            match session.import_config(&bytes)? {
+                host::session::ImportConfigOutcome::Committed => {
+                    println!(
+                        "config backup imported — device is rebooting to apply the restored configuration."
+                    );
+                }
+                host::session::ImportConfigOutcome::CommittedWithDisconnect => {
+                    println!(
+                        "config backup committed — connection closed as the device reboots to apply it."
+                    );
+                }
+            }
+            println!(
+                "  reconnect and verify with `meshcadet --port <P> status` / `export-config` once it is back up."
+            );
         }
     }
 

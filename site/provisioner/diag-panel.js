@@ -70,8 +70,9 @@ export function createDiagnosticPanel(doc) {
       null,
       make(doc, "strong", { text: "Privacy:" }),
       " the log records every byte the device sends — including provisioning data, and private " +
-        "message text if you export history while diagnostics are on. Do not export history in this " +
-        "mode, and treat the copied log as private."
+        "message text if you export history while diagnostics are on. Config backup export/import " +
+        "frames are redacted to byte counts (the backup contains secrets), but do not export history " +
+        "in this mode, and treat the copied log as private."
     )
   );
 
