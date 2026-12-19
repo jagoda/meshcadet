@@ -12,8 +12,12 @@
 //! meshcadet --port /dev/ttyUSB0 identity --set-name "Alex's MeshCadet"
 //! meshcadet gen-channel-secret --bits 256
 //! meshcadet --port /dev/ttyUSB0 add-contact --pubkey <HEX64> --name "Alice" --telemetry
+//! meshcadet --port /dev/ttyUSB0 update-contact --pubkey <HEX64> --telemetry
+//! meshcadet --port /dev/ttyUSB0 update-contact --pubkey <HEX64> --name "Alice Renamed"
 //! meshcadet --port /dev/ttyUSB0 add-channel --secret <HEX64> --name "family" --primary
+//! meshcadet --port /dev/ttyUSB0 update-channel --secret <HEX64> --name "family-renamed"
 //! meshcadet --port /dev/ttyUSB0 add-room --pubkey <HEX64> --name "Lobby" --password-stdin
+//! meshcadet --port /dev/ttyUSB0 update-room --pubkey <HEX64> --name "Lobby Renamed"
 //! meshcadet --port /dev/ttyUSB0 list-rooms
 //! meshcadet --port /dev/ttyUSB0 set-notif-defaults --visual --audible
 //! meshcadet --port /dev/ttyUSB0 set-region --name seattle
@@ -167,6 +171,35 @@ enum Cmd {
         pubkey: String,
     },
 
+    /// Update an existing contact in place (telemetry and/or display name).
+    ///
+    /// Identifies the contact by its full public key and preserves every
+    /// unspecified field (pubkey, role, room extras, other contacts). At
+    /// least one of `--name`, `--telemetry`, or `--no-telemetry` must be
+    /// supplied. Telemetry changes apply to the live radio policy gate
+    /// immediately (no reboot); a rename persists immediately and is visible
+    /// to `list-contacts`, with the on-device list refreshing at next boot.
+    UpdateContact {
+        /// Contact Ed25519 public key — 64 hex characters.
+        #[arg(long)]
+        pubkey: String,
+
+        /// New display name (at most 32 bytes UTF-8); pass an empty string
+        /// ("") to clear the stored name. Omit to preserve the current name.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Allow this existing contact to pull telemetry (GPS location).
+        /// Mutually exclusive with `--no-telemetry`.
+        #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_telemetry")]
+        telemetry: bool,
+
+        /// Disallow telemetry pulls from this existing contact. Mutually
+        /// exclusive with `--telemetry`.
+        #[arg(long = "no-telemetry", action = ArgAction::SetTrue, conflicts_with = "telemetry")]
+        no_telemetry: bool,
+    },
+
     /// Add (or replace) a channel on the device.
     ///
     /// The channel secret crosses the USB link in the clear — correct and
@@ -258,6 +291,39 @@ enum Cmd {
         secret_stdin: bool,
     },
 
+    /// Rename an existing channel in place without remove/re-add.
+    ///
+    /// Identified by its full 32-byte secret (the same identity `del-channel`
+    /// uses; the secret is never echoed in status/error output and is never
+    /// accepted on argv unless you choose `--secret` — prefer the file/env/
+    /// stdin sources above). The channel secret, key length, and default
+    /// (`primary`) flag are preserved. Pass an empty string to clear the name.
+    UpdateChannel {
+        /// Channel secret — 32 hex chars (128-bit) or 64 hex chars
+        /// (256-bit), given directly on the command line. Exposed in shell
+        /// history; prefer one of the other --secret-* sources. Mutually
+        /// exclusive with them.
+        #[arg(long)]
+        secret: Option<String>,
+
+        /// Read the channel secret from a file (trailing newline stripped).
+        #[arg(long = "secret-file", value_name = "PATH")]
+        secret_file: Option<PathBuf>,
+
+        /// Read the channel secret from the named environment variable.
+        #[arg(long = "secret-env", value_name = "VAR")]
+        secret_env: Option<String>,
+
+        /// Read the channel secret as one line from stdin (trailing newline
+        /// stripped).
+        #[arg(long = "secret-stdin", action = ArgAction::SetTrue)]
+        secret_stdin: bool,
+
+        /// New channel name (at most 32 bytes UTF-8); pass "" to clear it.
+        #[arg(long)]
+        name: String,
+    },
+
     /// Generate a CSPRNG channel secret and print it as hex.
     ///
     /// Uses `OsRng` (matches the RNG `firmware`/`protocol` already use for
@@ -347,6 +413,20 @@ enum Cmd {
         /// Room server Ed25519 public key — 64 hex characters (32 bytes).
         #[arg(long)]
         pubkey: String,
+    },
+
+    /// Rename an existing room-server contact in place without remove/re-add.
+    ///
+    /// Identified by its full public key; preserves the room's role, guest
+    /// password, learned sync/session extras, and every other contact.
+    UpdateRoom {
+        /// Room server Ed25519 public key — 64 hex characters (32 bytes).
+        #[arg(long)]
+        pubkey: String,
+
+        /// New display name (at most 32 bytes UTF-8); pass "" to clear it.
+        #[arg(long)]
+        name: String,
     },
 
     /// Set notification defaults (what happens on message receipt before the user changes them).
@@ -897,7 +977,7 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
             // device reboots. Make that explicit so an enabled-telemetry contact
             // is not silently dropped on air despite list-contacts showing it.
             println!(
-                "  note: reboot the device to apply this to the live mesh (allowlist + telemetry gate are loaded at boot)."
+                "  note: reboot the device to apply this new contact to the live mesh (the allowlist is loaded at boot); use update-contact to edit an existing contact in place."
             );
         }
 
@@ -905,6 +985,53 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
             let pk = parse_32bytes_hex(&pubkey, "pubkey")?;
             session.del_contact(&pk)?;
             println!("contact removed: {}", hex_short(&pk));
+        }
+
+        Cmd::UpdateContact {
+            pubkey,
+            name,
+            telemetry,
+            no_telemetry,
+        } => {
+            let pk = parse_32bytes_hex(&pubkey, "pubkey")?;
+            let telemetry_update = match (telemetry, no_telemetry) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+                (true, true) => unreachable!("clap rejects --telemetry with --no-telemetry"),
+            };
+            if name.is_none() && telemetry_update.is_none() {
+                anyhow::bail!("specify at least one of --name, --telemetry, --no-telemetry");
+            }
+            let name_bytes = match &name {
+                Some(n) => Some(contact_name_bytes(n)?),
+                None => None,
+            };
+            session.update_contact(&pk, telemetry_update, name_bytes.as_deref())?;
+            let mut changes: Vec<String> = Vec::new();
+            if let Some(t) = telemetry_update {
+                changes.push(format!("telemetry={}", t));
+            }
+            if let Some(n) = &name {
+                if n.is_empty() {
+                    changes.push("name cleared".to_string());
+                } else {
+                    changes.push(format!("name=\"{}\"", n));
+                }
+            }
+            println!(
+                "contact updated: {} ({})",
+                hex_short(&pk),
+                changes.join(", ")
+            );
+            if telemetry_update.is_some() {
+                println!("  telemetry gate updated live (no reboot required).");
+            }
+            if name.is_some() {
+                println!(
+                    "  note: reboot the device to refresh the on-device contact list with the new name."
+                );
+            }
         }
 
         Cmd::AddChannel {
@@ -971,6 +1098,36 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
             println!(
                 "channel removed: hash=0x{:02X}",
                 protocol::channel_hash_var(&sec[..key_len as usize])
+            );
+        }
+
+        Cmd::UpdateChannel {
+            secret,
+            secret_file,
+            secret_env,
+            secret_stdin,
+            name,
+        } => {
+            let secret = resolve_channel_secret(
+                secret.as_deref(),
+                secret_file.as_deref(),
+                secret_env.as_deref(),
+                secret_stdin,
+            )?;
+            let (sec, key_len) = parse_channel_secret_hex(&secret)?;
+            let name_bytes = channel_name_bytes(Some(&name))?;
+            session.update_channel(&sec, &name_bytes)?;
+            println!(
+                "channel updated: hash=0x{:02X} ({})",
+                protocol::channel_hash_var(&sec[..key_len as usize]),
+                if name.is_empty() {
+                    "name cleared".to_string()
+                } else {
+                    format!("name=\"{}\"", name)
+                }
+            );
+            println!(
+                "  note: reboot the device to refresh the on-device channel list with the new name."
             );
         }
 
@@ -1078,6 +1235,24 @@ fn run_command(session: &mut Session<SerialTransport>, cmd: Cmd) -> anyhow::Resu
             println!(
                 "  note: reboot the device to stop it logging in to / syncing from this room \
                  (the live session keeps running until then)."
+            );
+        }
+
+        Cmd::UpdateRoom { pubkey, name } => {
+            let pk = parse_32bytes_hex(&pubkey, "pubkey")?;
+            let name_bytes = room_name_bytes(&name)?;
+            session.update_room(&pk, &name_bytes)?;
+            println!(
+                "room updated: {} ({})",
+                hex_short(&pk),
+                if name.is_empty() {
+                    "name cleared".to_string()
+                } else {
+                    format!("name=\"{}\"", name)
+                }
+            );
+            println!(
+                "  note: reboot the device to refresh the on-device room label with the new name."
             );
         }
 
@@ -1335,10 +1510,27 @@ fn parse_channel_secret_hex(s: &str) -> anyhow::Result<([u8; 32], u8)> {
 /// A byte length, not a character count, so a multi-byte UTF-8 name has a
 /// lower character ceiling. `None`/empty is valid (channels may be unnamed).
 fn channel_name_bytes(name: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    let bytes = name.unwrap_or("").as_bytes();
+    bounded_name_bytes(name.unwrap_or(""), "channel")
+}
+
+/// Same byte-budget validation for `update-contact`'s display name.
+fn contact_name_bytes(name: &str) -> anyhow::Result<Vec<u8>> {
+    bounded_name_bytes(name, "contact")
+}
+
+/// Same byte-budget validation for `update-room`'s display name.
+fn room_name_bytes(name: &str) -> anyhow::Result<Vec<u8>> {
+    bounded_name_bytes(name, "room")
+}
+
+/// Refuse an over-length UTF-8 name rather than letting a wire encoder
+/// truncate it silently. The byte limit is [`protocol::provisioning::MAX_NAME_LEN`].
+fn bounded_name_bytes(name: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    let bytes = name.as_bytes();
     if bytes.len() > protocol::provisioning::MAX_NAME_LEN {
         anyhow::bail!(
-            "channel name must be at most {} bytes (UTF-8); got {} bytes",
+            "{} name must be at most {} bytes (UTF-8); got {} bytes",
+            label,
             protocol::provisioning::MAX_NAME_LEN,
             bytes.len()
         );
@@ -2006,11 +2198,11 @@ mod tests {
     use super::url_encode;
     use super::{
         build_channel_uri, build_contact_add_uri, build_room_add_uri, channel_name_bytes,
-        format_battery, format_battery_held_raw_mv, format_battery_level, format_battery_raw_mv,
-        format_gps_clock, format_gps_coords, format_gps_fix, generate_channel_secret_hex,
-        parse_channel_secret_hex, parse_channel_uri, parse_contact_uri,
-        password_truncation_warning, resolve_admin_pin, resolve_channel_secret,
-        resolve_guest_password, validate_lock_pin, validate_lock_timeout,
+        contact_name_bytes, format_battery, format_battery_held_raw_mv, format_battery_level,
+        format_battery_raw_mv, format_gps_clock, format_gps_coords, format_gps_fix,
+        generate_channel_secret_hex, parse_channel_secret_hex, parse_channel_uri,
+        parse_contact_uri, password_truncation_warning, resolve_admin_pin, resolve_channel_secret,
+        resolve_guest_password, room_name_bytes, validate_lock_pin, validate_lock_timeout,
         weak_secret_pattern_warning, Cli, Cmd, SecretBits,
     };
     use clap::Parser;
@@ -2579,6 +2771,21 @@ mod tests {
         assert_eq!(channel_name_bytes(Some("")).unwrap(), Vec::<u8>::new());
     }
 
+    #[test]
+    fn contact_and_room_name_bytes_match_the_shared_32_byte_rule() {
+        assert_eq!(contact_name_bytes("Alice").unwrap(), b"Alice");
+        assert_eq!(contact_name_bytes("").unwrap(), Vec::<u8>::new());
+        assert!(contact_name_bytes(&"a".repeat(32)).is_ok());
+        assert!(contact_name_bytes(&"a".repeat(33)).is_err());
+        assert!(room_name_bytes(&"é".repeat(16)).is_ok());
+        assert!(room_name_bytes(&"é".repeat(17)).is_err());
+        let err = room_name_bytes(&"a".repeat(33)).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "room name must be at most 32 bytes (UTF-8); got 33 bytes"
+        );
+    }
+
     // ── Guest-password resolution (add-room) ──────────────────────────────────
 
     #[test]
@@ -3039,6 +3246,125 @@ mod tests {
         let cli = Cli::try_parse_from(["meshcadet", "--port", "/dev/ttyUSB0", "lock-status"])
             .expect("lock-status must parse");
         assert!(matches!(cli.cmd, Cmd::LockStatus));
+    }
+
+    // ── CLI parsing — update-contact / update-channel / update-room ─────────
+
+    #[test]
+    fn cli_parses_update_contact_telemetry_only() {
+        let cli = Cli::try_parse_from([
+            "meshcadet",
+            "--port",
+            "/dev/ttyUSB0",
+            "update-contact",
+            "--pubkey",
+            &"ab".repeat(32),
+            "--telemetry",
+        ])
+        .expect("update-contact --telemetry must parse");
+        match cli.cmd {
+            Cmd::UpdateContact {
+                pubkey,
+                name,
+                telemetry,
+                no_telemetry,
+            } => {
+                assert_eq!(pubkey, "ab".repeat(32));
+                assert!(name.is_none());
+                assert!(telemetry);
+                assert!(!no_telemetry);
+            }
+            other => panic!("expected Cmd::UpdateContact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_update_contact_name_only_and_no_telemetry() {
+        let cli = Cli::try_parse_from([
+            "meshcadet",
+            "--port",
+            "/dev/ttyUSB0",
+            "update-contact",
+            "--pubkey",
+            &"cd".repeat(32),
+            "--name",
+            "Alice Renamed",
+            "--no-telemetry",
+        ])
+        .expect("update-contact --name --no-telemetry must parse");
+        match cli.cmd {
+            Cmd::UpdateContact {
+                name,
+                telemetry,
+                no_telemetry,
+                ..
+            } => {
+                assert_eq!(name.as_deref(), Some("Alice Renamed"));
+                assert!(!telemetry);
+                assert!(no_telemetry);
+            }
+            other => panic!("expected Cmd::UpdateContact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_rejects_update_contact_telemetry_and_no_telemetry_together() {
+        let result = Cli::try_parse_from([
+            "meshcadet",
+            "--port",
+            "/dev/ttyUSB0",
+            "update-contact",
+            "--pubkey",
+            &"ab".repeat(32),
+            "--telemetry",
+            "--no-telemetry",
+        ]);
+        assert!(
+            result.is_err(),
+            "--telemetry and --no-telemetry must be mutually exclusive at the arg-parsing layer"
+        );
+    }
+
+    #[test]
+    fn cli_parses_update_channel_and_update_room() {
+        let channel = Cli::try_parse_from([
+            "meshcadet",
+            "--port",
+            "/dev/ttyUSB0",
+            "update-channel",
+            "--secret-stdin",
+            "--name",
+            "family-renamed",
+        ])
+        .expect("update-channel must parse");
+        match channel.cmd {
+            Cmd::UpdateChannel {
+                secret_stdin, name, ..
+            } => {
+                assert!(secret_stdin);
+                assert_eq!(name, "family-renamed");
+            }
+            other => panic!("expected Cmd::UpdateChannel, got {other:?}"),
+        }
+
+        let room = Cli::try_parse_from([
+            "meshcadet",
+            "--port",
+            "/dev/ttyUSB0",
+            "update-room",
+            "--pubkey",
+            &"ef".repeat(32),
+            "--name",
+            "Lobby Renamed",
+        ])
+        .expect("update-room must parse");
+        match room.cmd {
+            Cmd::UpdateRoom { pubkey, name } => {
+                assert_eq!(pubkey, "ef".repeat(32));
+                assert_eq!(name, "Lobby Renamed");
+            }
+            other => panic!("expected Cmd::UpdateRoom, got {other:?}"),
+        }
     }
 
     // ── CLI parsing — set-region shape ──────────────────────────────────────

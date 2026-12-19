@@ -4,7 +4,8 @@
   amended 2026-07-03 (retired `SET_RADIO_PRESET`/`SET_LOCKS` — see §3 note);
   amended 2026-07-25 (room-server contacts: `ADD_ROOM`/`DEL_ROOM`/`QUERY_ROOMS`,
   blob v0x03, room URI — see §7);
-  amended 2026-09-17 (`decode_add_channel` enforces `key_len ∈ {16, 32}` — see §3 note)
+  amended 2026-09-17 (`decode_add_channel` enforces `key_len ∈ {16, 32}` — see §3 note);
+  amended 2026-12-19 (in-place `UPDATE_CONTACT`/`UPDATE_CHANNEL`/`UPDATE_ROOM` frames — see §3 note)
 - **Deciders:** Maintainer design review
 - **Supersedes:** —
 - **Implements:** ADR-0001 §4 (admin configuration interface via USB-serial)
@@ -80,7 +81,10 @@ Each frame type has a fixed, documented wire layout:
 | Frame type | Key payload fields |
 |------------|--------------------|
 | `ADD_CONTACT (0x10)` | `pubkey(32) \| telemetry(1) \| name_len(1) \| name(N)` |
+| `UPDATE_CONTACT (0x12)` | `pubkey(32) \| flags(1) \| [telemetry(1)] \| [name_len(1) \| name(N)]` — `flags` bits `0x01` telemetry, `0x02` name; at least one set; omitted fields preserved |
 | `ADD_CHANNEL (0x20)` | `secret(32) \| key_len(1) \| primary(1) \| name_len(1) \| name(N)` |
+| `UPDATE_CHANNEL (0x24)` | `secret(32) \| name_len(1) \| name(N)` — rename only; key/key_len/default preserved |
+| `UPDATE_ROOM (0x25)` | `pubkey(32) \| name_len(1) \| name(N)` — rename only; role/password/room extras preserved |
 | `SET_NOTIF_DEFAULTS (0x40)` | `visual(1) \| audible(1)` |
 | `RSP_NOTIF_DEFAULTS (0x90)` | `visual(1) \| audible(1)` — the SET payload verbatim, so a written pair reads back identically |
 | `SET_PIN (0x50)` | `pin_len(1) \| pin(N)` |
@@ -90,9 +94,12 @@ Each frame type has a fixed, documented wire layout:
 | `RSP_STATUS (0x82)` | `provisioned(1) \| pubkey(32) \| contacts(1) \| channels(1) \| gps_has_fix(1) \| gps_lat_e7(4 LE) \| gps_lon_e7(4 LE) \| gps_fix_age_secs(4 LE) \| gps_clock_synced(1) \| gps_clock_sync_age_secs(4 LE) \| battery_percent(1) \| battery_charging(1) \| battery_raw_mv(2 LE) \| battery_held_raw_mv(2 LE) \| battery_level(1) \| battery_confirmed(1)` |
 | `RSP_IDENTITY (0x83)` | `pubkey(32) \| pub_hash(1) \| name_len(1) \| name(N)` |
 
-No TLV wrapping is applied because every field is necessary in every call —
-there are no optional sub-fields.  The `name_len` / `pin_len` prefix handles
-the only variably-sized fields (names and PIN).
+No general TLV wrapping is applied because almost every field is necessary in
+every call. The deliberate exception is `UPDATE_CONTACT`'s single `flags` byte,
+which selects the optional telemetry/name update fields in a fixed order (the
+same presence-mask shape used by no other frame, so an update can preserve
+unselected fields); the `name_len` / `pin_len` prefix handles the
+variably-sized fields (names and PIN).
 
 **2026-07-03 amendment — `SET_RADIO_PRESET (0x30)` and `SET_LOCKS (0x60)`
 retired.** A host-command audit found both had
@@ -385,6 +392,55 @@ constants, extended via the same golden-vector conformance mechanism as
 every other frame (`xtask`'s `gen-prov-golden-vectors` +
 `codec.conformance.test.mjs`) — see `docs/adr/0007-provisioner-codec.md`.
 
+**2026-12-19 amendment — in-place update frames `UPDATE_CONTACT (0x12)`,
+`UPDATE_CHANNEL (0x24)`, `UPDATE_ROOM (0x25)` added.** Previously changing a
+contact's telemetry flag (or any display name) meant deleting and re-adding the
+entity, which disturbed its paired runtime/session state and could not be done
+without the full replacement payload. The three new frames update an EXISTING
+record in place, keyed by the same unambiguous identity the delete/add frames
+use, and preserve every field they do not explicitly select:
+
+- `UPDATE_CONTACT` is identified by the full 32-byte `pubkey` (the
+  `ADD_CONTACT`/`DEL_CONTACT` key). Its `flags` byte is a non-zero bitmask of
+  `CONTACT_UPDATE_TELEMETRY (0x01)` and `CONTACT_UPDATE_NAME (0x02)`: the
+  telemetry byte follows only when `0x01` is set, and
+  `name_len(1) | name(name_len)` follows only when `0x02` is set (an empty
+  name clears the display name). Unknown flag bits or a zero flags byte are
+  rejected at decode (`ProvError::ContactUpdateFlagsInvalid`). All unselected
+  fields — pubkey, role, and a room contact's paired `RoomExtra` — are
+  preserved. A telemetry update is applied to the live runtime
+  `PolicyFilter` (`admin_server` updates the shared policy before replying
+  `RSP_OK`) so pull-telemetry behavior changes immediately without a reboot;
+  the persisted config blob is still written first so a failed NVS write
+  rolls back the in-memory change and leaves the gate untouched.
+- `UPDATE_CHANNEL` is identified by the full 32-byte channel `secret` (the
+  `ADD_CHANNEL`/`DEL_CHANNEL` key; the secret is never echoed in responses or
+  logs, and the diagnostics raw-RX redaction treats `UPDATE_CHANNEL` as
+  secret-bearing like `ADD`/`DEL_CHANNEL`). It carries only a replacement
+  `name_len(1) | name(name_len)`; the secret, `key_len`, `primary`/default
+  flag, and every other channel are preserved.
+- `UPDATE_ROOM` is identified by the full room `pubkey` (`ADD_ROOM`/`DEL_ROOM`
+  key) and only matches a contact with `role == ROOM`; it carries only
+  `name_len(1) | name(name_len)`. The room's role, guest password, learned
+  `sync_since`/`permissions`/`out_path` extras, and every other contact are
+  preserved.
+
+Name validation matches the existing `MAX_NAME_LEN` (32-byte) UTF-8 display
+name rule for every update frame: over-length names fail with
+`ProvError::NameTooLong`, non-UTF-8 name bytes with
+`ProvError::NameInvalidUtf8`, and truncated payloads with
+`ProvError::TruncatedPayload`; all map to `RSP_ERROR` with the servers'
+`DECODE_ERROR` code. Unknown identities map to `CONTACT_NOT_FOUND` (contacts
+and rooms) or `CHANNEL_NOT_FOUND` (channels); NVS failures map to
+`STORAGE_ERROR` and roll the in-memory record back to its previous value.
+Idempotent requests whose selected fields already match return `RSP_OK`
+without rewriting NVS. All three frames mutate the in-memory
+`ProvisionedConfig` (so subsequent `QUERY_CONTACTS`/`QUERY_CHANNELS`/
+`QUERY_ROOMS`/`status` reads reflect them immediately) and persist the same
+existing blob format — no blob-version bump is needed because the telemetry
+flag and display names were already serialized per contact/channel/room, so
+serialization naturally preserves the updated values.
+
 **2026-11-30 amendment — `QUERY_NOTIF_DEFAULTS (0x09)` /
 `RSP_NOTIF_DEFAULTS (0x90)` added: the SET payload gains a read-back.**
 `SET_NOTIF_DEFAULTS` was write-only, so no surface could display the stored
@@ -401,8 +457,8 @@ copy), so a value written in one USB session reads back identically.
 
 Code allocation: `0x09` is the next free COMMAND code — the query block runs
 `0x01..=0x08` (STATUS, CONTACTS, CHANNELS, ADVERT, ROOMS, LOCK, REGION,
-DEVICE_INFO) unchecked against the rest of the table: `0x10/0x11` (contacts),
-`0x20..=0x23` (channels/rooms), `0x40` (SET_NOTIF_DEFAULTS), `0x50..=0x54`
+DEVICE_INFO) unchecked against the rest of the table: `0x10..=0x12` (contacts),
+`0x20..=0x25` (channels/rooms), `0x40` (SET_NOTIF_DEFAULTS), `0x50..=0x54`
 (PIN/name/lock/region), `0x70..=0x72` (commit/export/clear) are all taken, and
 `0x30`/`0x60` stay retired. `0x90` is the next free RESPONSE code: the
 response block is contiguous `0x80..=0x8F` (ending at `RSP_DEVICE_INFO`) and

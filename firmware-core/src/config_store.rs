@@ -190,7 +190,7 @@ pub const MAX_BLOB_LEN: usize = CFG_HEADER_LEN
 // ── Config structs ────────────────────────────────────────────────────────────
 
 /// A provisioned contact entry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contact {
     /// Ed25519 public key (32 bytes).
     pub pubkey: [u8; 32],
@@ -221,7 +221,7 @@ impl Contact {
 }
 
 /// A provisioned channel entry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
     /// 32-byte symmetric channel secret.
     /// For 128-bit channels, only bytes `[0..16]` carry the secret;
@@ -284,7 +284,7 @@ impl Channel {
 /// / [`ProvisionedConfig::remove_room`] / [`ProvisionedConfig::room_extra`] /
 /// [`ProvisionedConfig::room_extra_mut`] are the only ways this list should
 /// be mutated or read.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoomExtra {
     /// The room's Ed25519 public key — links this entry to its `Contact`.
     pub pubkey: [u8; 32],
@@ -347,6 +347,41 @@ pub struct ChannelListFull;
 /// given secret exists. No mutation has happened on this error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelNotFound;
+
+/// Returned by [`ProvisionedConfig::update_contact`] when no contact with the
+/// given full pubkey exists. No mutation has happened on this error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactNotFound;
+
+/// Returned by [`ProvisionedConfig::update_room_name`] when no room-role
+/// contact with the given pubkey exists. No mutation has happened on this
+/// error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomNotFound;
+
+/// Outcome of [`ProvisionedConfig::update_contact`] /
+/// [`ProvisionedConfig::update_room_name`]. `Updated` carries the complete
+/// previous `Contact` record so the caller can roll it back atomically if the
+/// NVS persist fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactUpdateOutcome {
+    /// At least one requested field changed; the previous record is returned
+    /// for rollback-on-persist-failure.
+    Updated { previous: Contact },
+    /// Every requested field already had the requested value; no mutation.
+    Unchanged,
+}
+
+/// Outcome of [`ProvisionedConfig::update_channel_name`]. `Updated` carries
+/// the complete previous `Channel` record for rollback-on-persist-failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelUpdateOutcome {
+    /// The channel name changed; the previous record is returned for
+    /// rollback-on-persist-failure.
+    Updated { previous: Channel },
+    /// The channel already had that name; no mutation.
+    Unchanged,
+}
 
 /// Outcome of [`ProvisionedConfig::upsert_contact`] / [`ProvisionedConfig::upsert_room`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -647,6 +682,118 @@ impl ProvisionedConfig {
         self.repair_default_channel();
 
         Ok(removed)
+    }
+
+    /// Update an existing channel's display name in place, keyed on its full
+    /// 32-byte `secret` (the same unambiguous identity `ADD_CHANNEL`/`DEL_CHANNEL`
+    /// use). Preserves the secret, `key_len`, and `primary`/default flag —
+    /// only `name` / `name_len` can change, and the default-channel invariant
+    /// is untouched.
+    ///
+    /// `name` is clamped defensively to [`MAX_NAME_LEN`] bytes; the protocol
+    /// update decoder already rejects over-length or non-UTF-8 names before
+    /// this method is called. An empty slice clears the stored name.
+    ///
+    /// Returns [`ChannelUpdateOutcome::Unchanged`] when the semantic name
+    /// prefix already matches, so an idempotent host retry can skip an NVS
+    /// flash write while still replying `RSP_OK`.
+    pub fn update_channel_name(
+        &mut self,
+        secret: &[u8; 32],
+        name: &[u8],
+    ) -> Result<ChannelUpdateOutcome, ChannelNotFound> {
+        let cnt = self.channel_count as usize;
+        let idx = self.channels[..cnt]
+            .iter()
+            .position(|c| &c.secret == secret)
+            .ok_or(ChannelNotFound)?;
+        let len = name.len().min(MAX_NAME_LEN);
+        let mut padded = [0u8; MAX_NAME_LEN];
+        padded[..len].copy_from_slice(&name[..len]);
+        let current = &self.channels[idx];
+        let same = current.name_len as usize == len && current.name[..len] == padded[..len];
+        if same {
+            return Ok(ChannelUpdateOutcome::Unchanged);
+        }
+        let previous = *current;
+        self.channels[idx].name = padded;
+        self.channels[idx].name_len = len as u8;
+        Ok(ChannelUpdateOutcome::Updated { previous })
+    }
+
+    /// Update an existing contact's display name and/or telemetry gate in
+    /// place, keyed on its full 32-byte `pubkey`. Only the fields passed as
+    /// `Some` are touched; `pubkey`, `role`, and every other field (including
+    /// a room's paired [`RoomExtra`]) are preserved exactly.
+    ///
+    /// `display_name` is clamped defensively to [`MAX_NAME_LEN`] bytes; the
+    /// protocol update decoder already rejects over-length or non-UTF-8 names.
+    /// An empty slice clears the stored name. Returns
+    /// [`ContactUpdateOutcome::Unchanged`] when every requested field already
+    /// matches, so idempotent retries can skip the NVS write.
+    pub fn update_contact(
+        &mut self,
+        pubkey: &[u8; 32],
+        telemetry_enable: Option<bool>,
+        display_name: Option<&[u8]>,
+    ) -> Result<ContactUpdateOutcome, ContactNotFound> {
+        let cnt = self.contact_count as usize;
+        let idx = self.contacts[..cnt]
+            .iter()
+            .position(|c| &c.pubkey == pubkey)
+            .ok_or(ContactNotFound)?;
+        let current = self.contacts[idx];
+        let mut next = current;
+
+        if let Some(telemetry) = telemetry_enable {
+            next.telemetry_enable = telemetry;
+        }
+        if let Some(name) = display_name {
+            let len = name.len().min(MAX_NAME_LEN);
+            let mut padded = [0u8; MAX_NAME_LEN];
+            padded[..len].copy_from_slice(&name[..len]);
+            next.display_name = padded;
+            next.display_name_len = len as u8;
+        }
+
+        if next.telemetry_enable == current.telemetry_enable
+            && next.display_name_len == current.display_name_len
+            && next.display_name[..next.display_name_len as usize]
+                == current.display_name[..current.display_name_len as usize]
+        {
+            return Ok(ContactUpdateOutcome::Unchanged);
+        }
+        self.contacts[idx] = next;
+        Ok(ContactUpdateOutcome::Updated { previous: current })
+    }
+
+    /// Rename an existing room-server contact in place, keyed on its full
+    /// 32-byte `pubkey`. Requires the matching contact entry to carry
+    /// `role == ROLE_ROOM`; chat contacts are not rooms and return
+    /// [`RoomNotFound`]. Preserves the room's role, paired [`RoomExtra`]
+    /// (guest password, sync watermark, permissions, learned path), and every
+    /// other contact field.
+    pub fn update_room_name(
+        &mut self,
+        pubkey: &[u8; 32],
+        name: &[u8],
+    ) -> Result<ContactUpdateOutcome, RoomNotFound> {
+        let cnt = self.contact_count as usize;
+        let idx = self.contacts[..cnt]
+            .iter()
+            .position(|c| &c.pubkey == pubkey && c.role == ROLE_ROOM)
+            .ok_or(RoomNotFound)?;
+        let len = name.len().min(MAX_NAME_LEN);
+        let mut padded = [0u8; MAX_NAME_LEN];
+        padded[..len].copy_from_slice(&name[..len]);
+        let current = self.contacts[idx];
+        if current.display_name_len as usize == len && current.display_name[..len] == padded[..len]
+        {
+            return Ok(ContactUpdateOutcome::Unchanged);
+        }
+        self.contacts[idx].display_name = padded;
+        self.contacts[idx].display_name_len = len as u8;
+        Ok(ContactUpdateOutcome::Updated { previous: current })
     }
 
     /// Insert or update a contact, keyed on its full 32-byte `pubkey` (the
@@ -1481,6 +1628,22 @@ mod tests {
         }
     }
 
+    trait TestSeedName {
+        fn seed_name(&self) -> &[u8];
+    }
+    impl TestSeedName for Contact {
+        fn seed_name(&self) -> &[u8] {
+            let len = (self.display_name_len as usize).min(self.display_name.len());
+            &self.display_name[..len]
+        }
+    }
+    impl TestSeedName for Channel {
+        fn seed_name(&self) -> &[u8] {
+            let len = (self.name_len as usize).min(self.name.len());
+            &self.name[..len]
+        }
+    }
+
     fn channel(secret_byte: u8, primary: bool, name: &[u8]) -> Channel {
         let mut n = [0u8; MAX_NAME_LEN];
         n[..name.len()].copy_from_slice(name);
@@ -1930,6 +2093,200 @@ mod tests {
 
         assert_eq!(cfg.room_extra(&pubkey).unwrap().sync_since, 1234);
         assert_eq!(cfg.room_extra(&pubkey).unwrap().out_path_len, 3);
+    }
+
+    // ── update_contact / update_channel_name / update_room_name ─────────────
+
+    #[test]
+    fn update_contact_telemetry_only_preserves_name_role_and_neighbours() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_contact(contact(0x11, ROLE_CHAT, b"Alice"))
+            .unwrap();
+        cfg.upsert_contact(contact(0x22, ROLE_CHAT, b"Bob"))
+            .unwrap();
+        let before = cfg.contacts[0];
+
+        let outcome = cfg.update_contact(&[0x11; 32], Some(true), None).unwrap();
+        assert!(matches!(
+            outcome,
+            ContactUpdateOutcome::Updated { previous } if previous == before
+        ));
+        let updated = cfg.contacts[0];
+        assert!(updated.telemetry_enable, "telemetry flag changed");
+        assert_eq!(updated.display_name_len, before.display_name_len);
+        assert_eq!(updated.display_name, before.display_name, "name preserved");
+        assert_eq!(updated.pubkey, before.pubkey);
+        assert_eq!(updated.role, before.role);
+        assert_eq!(cfg.contact_count, 2);
+        assert_eq!(cfg.contacts[1], contact(0x22, ROLE_CHAT, b"Bob"));
+    }
+
+    #[test]
+    fn update_contact_name_only_preserves_telemetry_and_can_clear() {
+        let mut cfg = ProvisionedConfig::empty();
+        let mut original = contact(0x11, ROLE_CHAT, b"Alice");
+        original.telemetry_enable = true;
+        cfg.upsert_contact(original).unwrap();
+
+        cfg.update_contact(&[0x11; 32], None, Some(b"Alice Renamed"))
+            .unwrap();
+        assert!(cfg.contacts[0].telemetry_enable);
+        assert_eq!(cfg.contacts[0].seed_name(), b"Alice Renamed");
+
+        cfg.update_contact(&[0x11; 32], None, Some(&[])).unwrap();
+        assert_eq!(cfg.contacts[0].display_name_len, 0);
+        assert!(cfg.contacts[0].telemetry_enable);
+        assert_eq!(cfg.contacts[0].pubkey, [0x11; 32]);
+    }
+
+    #[test]
+    fn update_contact_is_idempotent_and_rejects_unknown_pubkey() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_contact(contact(0x11, ROLE_CHAT, b"Alice"))
+            .unwrap();
+        let telemetry = cfg.contacts[0].telemetry_enable;
+        assert_eq!(
+            cfg.update_contact(&[0x11; 32], Some(telemetry), Some(b"Alice"))
+                .unwrap(),
+            ContactUpdateOutcome::Unchanged
+        );
+        assert_eq!(
+            cfg.update_contact(&[0xEE; 32], Some(true), Some(b"Nope"))
+                .unwrap_err(),
+            ContactNotFound
+        );
+        assert_eq!(cfg.contact_count, 1);
+        assert_eq!(cfg.contacts[0], contact(0x11, ROLE_CHAT, b"Alice"));
+    }
+
+    #[test]
+    fn update_contact_roundtrips_through_the_config_blob() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_contact(contact(0x11, ROLE_CHAT, b"Alice"))
+            .unwrap();
+        cfg.update_contact(&[0x11; 32], Some(true), Some(b"Alice Updated"))
+            .unwrap();
+
+        let mut blob = [0u8; MAX_BLOB_LEN];
+        let n = serialize_config(&cfg, &mut blob);
+        let restored = deserialize_config(&blob[..n]).expect("updated config must round-trip");
+        assert!(restored.contacts[0].telemetry_enable);
+        assert_eq!(restored.contacts[0].seed_name(), b"Alice Updated");
+    }
+
+    #[test]
+    fn update_channel_name_preserves_secret_key_len_and_default_flag() {
+        let mut cfg = ProvisionedConfig::empty();
+        let secret = [0x22u8; 32];
+        let mut original = channel(0x22, true, b"family");
+        original.key_len = 16;
+        cfg.upsert_channel(original).unwrap();
+        let before = cfg.channels[0];
+
+        let outcome = cfg.update_channel_name(&secret, b"family-renamed").unwrap();
+        assert!(matches!(
+            outcome,
+            ChannelUpdateOutcome::Updated { previous } if previous == before
+        ));
+        assert_eq!(cfg.channels[0].secret, secret, "secret/key preserved");
+        assert_eq!(cfg.channels[0].key_len, 16, "key_len preserved");
+        assert!(cfg.channels[0].primary, "default flag preserved");
+        assert_eq!(cfg.channels[0].seed_name(), b"family-renamed");
+        assert_eq!(cfg.channel_count, 1);
+
+        // Idempotent and unknown-secret cases.
+        assert_eq!(
+            cfg.update_channel_name(&secret, b"family-renamed").unwrap(),
+            ChannelUpdateOutcome::Unchanged
+        );
+        assert_eq!(
+            cfg.update_channel_name(&[0xEE; 32], b"nope").unwrap_err(),
+            ChannelNotFound
+        );
+    }
+
+    #[test]
+    fn update_channel_name_roundtrips_through_the_config_blob() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_channel(channel(0x22, false, b"family")).unwrap();
+        cfg.update_channel_name(&[0x22; 32], b"renamed").unwrap();
+        let mut blob = [0u8; MAX_BLOB_LEN];
+        let n = serialize_config(&cfg, &mut blob);
+        let restored = deserialize_config(&blob[..n]).unwrap();
+        assert_eq!(restored.channels[0].seed_name(), b"renamed");
+        assert_eq!(restored.channels[0].secret, [0x22; 32]);
+    }
+
+    #[test]
+    fn update_room_name_preserves_role_credentials_and_room_extras() {
+        let mut cfg = ProvisionedConfig::empty();
+        cfg.upsert_contact(contact(0x11, ROLE_CHAT, b"Alice"))
+            .unwrap();
+        let room_pubkey = [0x55u8; 32];
+        let mut extra = RoomExtra::EMPTY;
+        extra.pubkey = room_pubkey;
+        extra.guest_password[..7].copy_from_slice(b"hunter2");
+        extra.guest_password_len = 7;
+        extra.sync_since = 1234;
+        extra.permissions = RoomPermission::ReadWrite as u8;
+        extra.out_path[..3].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        extra.out_path_len = 3;
+        cfg.upsert_room(contact(0x55, ROLE_ROOM, b"Lobby"), extra)
+            .unwrap();
+        let before_contact = cfg.contacts[1];
+        let before_extra = *cfg.room_extra(&room_pubkey).unwrap();
+
+        let outcome = cfg
+            .update_room_name(&room_pubkey, b"Lobby Renamed")
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ContactUpdateOutcome::Updated { previous } if previous == before_contact
+        ));
+        assert_eq!(cfg.contacts[1].role, ROLE_ROOM, "role preserved");
+        assert_eq!(cfg.contacts[1].pubkey, room_pubkey);
+        assert_eq!(cfg.contacts[1].seed_name(), b"Lobby Renamed");
+        assert_eq!(*cfg.room_extra(&room_pubkey).unwrap(), before_extra);
+        assert_eq!(cfg.contacts[0], contact(0x11, ROLE_CHAT, b"Alice"));
+
+        // A chat contact is not a room; an unknown pubkey is not a room.
+        assert_eq!(
+            cfg.update_room_name(&[0x11; 32], b"Nope").unwrap_err(),
+            RoomNotFound
+        );
+        assert_eq!(
+            cfg.update_room_name(&[0xEE; 32], b"Nope").unwrap_err(),
+            RoomNotFound
+        );
+        assert_eq!(
+            cfg.update_room_name(&room_pubkey, b"Lobby Renamed")
+                .unwrap(),
+            ContactUpdateOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn update_room_name_roundtrips_through_the_config_blob() {
+        let mut cfg = ProvisionedConfig::empty();
+        let room_pubkey = [0x55u8; 32];
+        let mut extra = RoomExtra::EMPTY;
+        extra.pubkey = room_pubkey;
+        extra.guest_password[..2].copy_from_slice(b"pw");
+        extra.guest_password_len = 2;
+        extra.sync_since = 7;
+        cfg.upsert_room(contact(0x55, ROLE_ROOM, b"Lobby"), extra)
+            .unwrap();
+        cfg.update_room_name(&room_pubkey, b"Lobby New").unwrap();
+
+        let mut blob = [0u8; MAX_BLOB_LEN];
+        let n = serialize_config(&cfg, &mut blob);
+        let restored = deserialize_config(&blob[..n]).unwrap();
+        assert_eq!(restored.contacts[0].seed_name(), b"Lobby New");
+        assert_eq!(restored.contacts[0].role, ROLE_ROOM);
+        let restored_extra = restored.room_extra(&room_pubkey).unwrap();
+        assert_eq!(restored_extra.guest_password_len, 2);
+        assert_eq!(&restored_extra.guest_password[..2], b"pw");
+        assert_eq!(restored_extra.sync_since, 7);
     }
 
     // ── v0x02 → v0x03 forward migration (mandatory, lossless) ───────────────

@@ -27,19 +27,21 @@ use protocol::provisioning::{
     decode_add_channel, decode_add_contact, decode_add_room, decode_del_channel,
     decode_del_contact, decode_del_room, decode_frame, decode_set_device_name,
     decode_set_lock_config, decode_set_lock_pin, decode_set_notif_defaults, decode_set_pin,
-    encode_frame, encode_rsp_channel, encode_rsp_contact, encode_rsp_device_info, encode_rsp_error,
+    decode_update_channel, decode_update_contact, decode_update_room, encode_frame,
+    encode_rsp_channel, encode_rsp_contact, encode_rsp_device_info, encode_rsp_error,
     encode_rsp_identity, encode_rsp_lock, encode_rsp_region, encode_rsp_room, encode_rsp_status,
-    RspDeviceInfoPayload, RspLockPayload, RspStatusPayload, DEVICE_INFO_FLAG_HAS_DISPLAY,
-    DEVICE_INFO_PROTOCOL_VERSION, FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM,
-    FRAME_CLEAR_HISTORY, FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT,
-    FRAME_DEL_ROOM, FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS,
-    FRAME_QUERY_CONTACTS, FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_ROOMS,
-    FRAME_QUERY_STATUS, FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE,
-    FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE, FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR,
-    FRAME_RSP_HISTORY_DONE, FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK,
-    FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_ROOM, FRAME_RSP_ROOMS_DONE, FRAME_RSP_STATUS,
-    FRAME_SET_DEVICE_NAME, FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS,
-    FRAME_SET_PIN, RSP_DEVICE_INFO_PAYLOAD_LEN,
+    RspDeviceInfoPayload, RspLockPayload, RspStatusPayload, CONTACT_UPDATE_NAME,
+    CONTACT_UPDATE_TELEMETRY, DEVICE_INFO_FLAG_HAS_DISPLAY, DEVICE_INFO_PROTOCOL_VERSION,
+    FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
+    FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM,
+    FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS, FRAME_QUERY_CONTACTS,
+    FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
+    FRAME_RSP_ADVERT, FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT,
+    FRAME_RSP_CONTACTS_DONE, FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_HISTORY_DONE,
+    FRAME_RSP_HISTORY_ENTRY, FRAME_RSP_IDENTITY, FRAME_RSP_LOCK, FRAME_RSP_OK, FRAME_RSP_REGION,
+    FRAME_RSP_ROOM, FRAME_RSP_ROOMS_DONE, FRAME_RSP_STATUS, FRAME_SET_DEVICE_NAME,
+    FRAME_SET_LOCK_CONFIG, FRAME_SET_LOCK_PIN, FRAME_SET_NOTIF_DEFAULTS, FRAME_SET_PIN,
+    FRAME_UPDATE_CHANNEL, FRAME_UPDATE_CONTACT, FRAME_UPDATE_ROOM, RSP_DEVICE_INFO_PAYLOAD_LEN,
 };
 
 // Pull in the host crate's public types.
@@ -252,6 +254,25 @@ impl MockDevice {
                 Err(e) => error_frame(1, &format!("{:?}", e)),
             },
 
+            FRAME_UPDATE_CONTACT => match decode_update_contact(payload) {
+                Ok(u) => match self.contacts.iter_mut().find(|c| c.pubkey == u.pubkey) {
+                    Some(c) => {
+                        if u.update_flags & CONTACT_UPDATE_TELEMETRY != 0 {
+                            c.telemetry = u.telemetry_enable;
+                            self.last_contact_telemetry = Some(u.telemetry_enable);
+                        }
+                        if u.update_flags & CONTACT_UPDATE_NAME != 0 {
+                            let name = u.display_name[..u.display_name_len as usize].to_vec();
+                            self.last_contact_name = Some(name.clone());
+                            c.name = name;
+                        }
+                        ok_frame()
+                    }
+                    None => error_frame(3, "contact not found"),
+                },
+                Err(e) => error_frame(5, &format!("{:?}", e)),
+            },
+
             FRAME_ADD_CHANNEL => match decode_add_channel(payload) {
                 Ok(ch) => {
                     self.last_channel_primary = Some(ch.primary);
@@ -271,6 +292,17 @@ impl MockDevice {
                     ok_frame()
                 }
                 Err(e) => error_frame(1, &format!("{:?}", e)),
+            },
+
+            FRAME_UPDATE_CHANNEL => match decode_update_channel(payload) {
+                Ok(u) => match self.channels.iter_mut().find(|ch| ch.secret == u.secret) {
+                    Some(ch) => {
+                        ch.name = u.name[..u.name_len as usize].to_vec();
+                        ok_frame()
+                    }
+                    None => error_frame(4, "channel not found"),
+                },
+                Err(e) => error_frame(5, &format!("{:?}", e)),
             },
 
             FRAME_DEL_CHANNEL => match decode_del_channel(payload) {
@@ -326,6 +358,17 @@ impl MockDevice {
                     None => error_frame(5, "room not found"),
                 },
                 Err(e) => error_frame(1, &format!("{:?}", e)),
+            },
+
+            FRAME_UPDATE_ROOM => match decode_update_room(payload) {
+                Ok(u) => match self.rooms.iter_mut().find(|r| r.pubkey == u.pubkey) {
+                    Some(r) => {
+                        r.name = u.name[..u.name_len as usize].to_vec();
+                        ok_frame()
+                    }
+                    None => error_frame(5, "room not found"),
+                },
+                Err(e) => error_frame(5, &format!("{:?}", e)),
             },
 
             FRAME_QUERY_ROOMS => {
@@ -1185,6 +1228,145 @@ fn test_del_contact() {
 
     let status = session.query_status().expect("status after del");
     assert_eq!(status.contact_count, 0);
+}
+
+/// Acceptance: update-contact changes only the selected fields in place —
+/// preserving the contact's name/telemetry when the other is updated, keeping
+/// the count unchanged, and surfacing not-found errors for unknown pubkeys.
+#[test]
+fn test_update_contact_telemetry_and_name_preserve_other_fields() {
+    let mut session = make_session_v2([0x44_u8; 32]);
+    let alice = [0xA1_u8; 32];
+    let bob = [0xB0_u8; 32];
+    session
+        .add_contact(&alice, false, b"Alice")
+        .expect("add Alice");
+    session.add_contact(&bob, false, b"Bob").expect("add Bob");
+
+    // Telemetry-only update: name and neighbour untouched, count unchanged.
+    session
+        .update_contact(&alice, Some(true), None)
+        .expect("enable Alice telemetry");
+    let contacts = session.list_contacts().expect("list contacts");
+    assert_eq!(contacts.len(), 2, "update must not append a duplicate");
+    assert_eq!(contacts[0].pubkey, alice);
+    assert!(contacts[0].telemetry_enable);
+    assert_eq!(
+        &contacts[0].display_name[..contacts[0].display_name_len as usize],
+        b"Alice"
+    );
+    assert!(!contacts[1].telemetry_enable, "neighbour untouched");
+    assert_eq!(
+        &contacts[1].display_name[..contacts[1].display_name_len as usize],
+        b"Bob"
+    );
+
+    // Name-only update: telemetry untouched.
+    session
+        .update_contact(&alice, None, Some(b"Alice Renamed"))
+        .expect("rename Alice");
+    let contacts = session.list_contacts().expect("list contacts after rename");
+    assert!(contacts[0].telemetry_enable);
+    assert_eq!(
+        &contacts[0].display_name[..contacts[0].display_name_len as usize],
+        b"Alice Renamed"
+    );
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(session.query_status().unwrap().contact_count, 2);
+
+    // Both fields + explicit telemetry disable in one frame.
+    session
+        .update_contact(&alice, Some(false), Some(b"Alice Final"))
+        .expect("update both fields");
+    let contacts = session.list_contacts().expect("list contacts after both");
+    assert!(!contacts[0].telemetry_enable);
+    assert_eq!(
+        &contacts[0].display_name[..contacts[0].display_name_len as usize],
+        b"Alice Final"
+    );
+
+    // Clearing the name with an empty slice preserves telemetry and pubkey.
+    session
+        .update_contact(&alice, Some(true), Some(&[]))
+        .expect("clear name");
+    let contacts = session.list_contacts().expect("list contacts after clear");
+    assert!(contacts[0].telemetry_enable);
+    assert_eq!(contacts[0].display_name_len, 0);
+    assert_eq!(contacts[0].pubkey, alice);
+}
+
+#[test]
+fn test_update_contact_unknown_pubkey_surfaces_device_error() {
+    let mut session = make_session_v2([0x44_u8; 32]);
+    let err = session
+        .update_contact(&[0xEE_u8; 32], Some(true), None)
+        .expect_err("updating an unknown contact must fail");
+    assert!(err.to_string().contains("contact not found"), "{err}");
+}
+
+/// Verify that update-channel renames in place while preserving the secret,
+/// key_len, default flag, and neighbouring channels.
+#[test]
+fn test_update_channel_rename_preserves_key_and_default() {
+    let mut session = make_session_v2([0x22_u8; 32]);
+    let family = [0x6D_u8; 32];
+    let other = [0x77_u8; 32];
+    session
+        .add_channel(&family, 32, true, b"family")
+        .expect("add family");
+    session
+        .add_channel(&other, 16, false, b"other")
+        .expect("add other");
+    let before_hash = protocol::channel_hash_var(&family);
+
+    session
+        .update_channel(&family, b"family-renamed")
+        .expect("rename channel");
+    let channels = session.list_channels().expect("list channels");
+    assert_eq!(channels.len(), 2, "rename must not append a duplicate");
+    assert_eq!(channels[0].channel_hash, before_hash, "secret preserved");
+    assert_eq!(channels[0].key_len, 32);
+    assert!(channels[0].primary, "default flag preserved");
+    assert_eq!(
+        &channels[0].name[..channels[0].name_len as usize],
+        b"family-renamed"
+    );
+    assert_eq!(&channels[1].name[..channels[1].name_len as usize], b"other");
+    assert_eq!(channels[1].key_len, 16);
+
+    let err = session
+        .update_channel(&[0xEE_u8; 32], b"nope")
+        .expect_err("unknown channel must fail");
+    assert!(err.to_string().contains("channel not found"), "{err}");
+}
+
+/// Verify that update-room renames in place while preserving pubkey and
+/// guest password, and surfaces not-found errors for unknown pubkeys/chat keys.
+#[test]
+fn test_update_room_rename_preserves_credentials() {
+    let mut session = make_session_v2([0x66_u8; 32]);
+    let room_pubkey = [0x88_u8; 32];
+    session
+        .add_room(&room_pubkey, b"guestpw", b"Lobby")
+        .expect("add room");
+
+    session
+        .update_room(&room_pubkey, b"Lobby Renamed")
+        .expect("rename room");
+    let rooms = session.list_rooms().expect("list rooms");
+    assert_eq!(rooms.len(), 1, "rename must not append a duplicate");
+    assert_eq!(rooms[0].pubkey, room_pubkey);
+    assert_eq!(
+        &rooms[0].name[..rooms[0].name_len as usize],
+        b"Lobby Renamed"
+    );
+    // Guest-password preservation is asserted against the real
+    // `firmware_core::update_admin` dispatch in
+    // tests/update_firmware_dispatch.rs; the wire list never returns it.
+    let err = session
+        .update_room(&[0xEE_u8; 32], b"Nope")
+        .expect_err("unknown room must fail");
+    assert!(err.to_string().contains("room not found"), "{err}");
 }
 
 /// Verify that del_channel removes a previously added channel.

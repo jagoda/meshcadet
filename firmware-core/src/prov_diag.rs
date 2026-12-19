@@ -5,10 +5,10 @@
 //!
 //! That dump exists purely for bring-up debugging (seeing non-frame bytes —
 //! banner text, line noise — before the host CLI's first provisioning frame
-//! arrives). It must never print raw channel-secret bytes: `ADD_CHANNEL` and
-//! `DEL_CHANNEL` are the only two provisioning-frame types whose payload
-//! carries the secret verbatim (see `AddChannelPayload`/`DelChannelPayload`
-//! in `protocol::provisioning`).
+//! arrives). It must never print raw channel-secret bytes: `ADD_CHANNEL`,
+//! `DEL_CHANNEL`, and `UPDATE_CHANNEL` are the provisioning-frame types whose
+//! payload carries the channel secret verbatim (see `AddChannelPayload`/
+//! `DelChannelPayload`/`UpdateChannelPayload` in `protocol::provisioning`).
 //!
 //! This is deliberately factored out of `firmware/src/provisioning_server.rs`
 //! (unlike `gps::hex_dump_tail`'s hex-formatting, which stays local because
@@ -23,10 +23,12 @@
 //! needs the same redaction decision, and a security predicate that only
 //! exists in a debug build is one edit away from being silently bypassed.
 
-use protocol::provisioning::{FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, PROV_MAGIC};
+use protocol::provisioning::{
+    FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, FRAME_UPDATE_CHANNEL, PROV_MAGIC,
+};
 
-/// True if `buf` contains a `PROV_MAGIC` + `ADD_CHANNEL`/`DEL_CHANNEL` frame
-/// header starting anywhere within it.
+/// True if `buf` contains a `PROV_MAGIC` + `ADD_CHANNEL`/`DEL_CHANNEL`/
+/// `UPDATE_CHANNEL` frame header starting anywhere within it.
 ///
 /// Scans the whole buffer rather than only checking offset 0: a
 /// not-yet-synced `rx_buf` can carry leading non-frame bytes (banner text,
@@ -37,9 +39,10 @@ use protocol::provisioning::{FRAME_ADD_CHANNEL, FRAME_DEL_CHANNEL, PROV_MAGIC};
 ///
 /// Once true for a given `rx_buf` state, the caller should keep treating
 /// every subsequent read against that same buffer as secret-bearing too,
-/// until the frame is consumed — a large `ADD_CHANNEL`/`DEL_CHANNEL` frame
-/// routinely arrives split across several non-blocking reads, and every one
-/// of those reads' tail windows can land inside the secret payload.
+/// until the frame is consumed — a large `ADD_CHANNEL`/`DEL_CHANNEL`/
+/// `UPDATE_CHANNEL` frame routinely arrives split across several non-blocking
+/// reads, and every one of those reads' tail windows can land inside the
+/// secret payload.
 pub fn buffer_holds_secret_bearing_frame(buf: &[u8]) -> bool {
     if buf.len() < 3 {
         return false;
@@ -47,7 +50,10 @@ pub fn buffer_holds_secret_bearing_frame(buf: &[u8]) -> bool {
     buf.windows(3).any(|w| {
         w[0] == PROV_MAGIC[0]
             && w[1] == PROV_MAGIC[1]
-            && matches!(w[2], FRAME_ADD_CHANNEL | FRAME_DEL_CHANNEL)
+            && matches!(
+                w[2],
+                FRAME_ADD_CHANNEL | FRAME_DEL_CHANNEL | FRAME_UPDATE_CHANNEL
+            )
     })
 }
 
@@ -71,6 +77,18 @@ mod tests {
     #[test]
     fn del_channel_header_at_offset_zero_is_detected() {
         let buf = [PROV_MAGIC[0], PROV_MAGIC[1], FRAME_DEL_CHANNEL, 0xAA, 0xBB];
+        assert!(buffer_holds_secret_bearing_frame(&buf));
+    }
+
+    #[test]
+    fn update_channel_header_at_offset_zero_is_detected() {
+        let buf = [
+            PROV_MAGIC[0],
+            PROV_MAGIC[1],
+            FRAME_UPDATE_CHANNEL,
+            0xAA,
+            0xBB,
+        ];
         assert!(buffer_holds_secret_bearing_frame(&buf));
     }
 
