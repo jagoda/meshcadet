@@ -2,8 +2,11 @@
 #
 # Location rationale: this file MUST live at firmware/sdkconfig.defaults (the crate
 # root).  embuild resolves sdkconfig.defaults relative to the cargo workspace_dir,
-# which for a detached firmware workspace equals firmware/ (6 × OUT_DIR pops on a
-# cross-compile).  A copy at the repo root is NOT consumed by the build.
+# which for this detached firmware workspace equals firmware/ — pinned explicitly
+# via CARGO_WORKSPACE_DIR in firmware/.cargo/config.toml instead of embuild's
+# fixed 6 × OUT_DIR parent-pop heuristic (which breaks with Cargo 1.100's new
+# build-dir layout / custom target dirs).  A copy at the repo root is NOT consumed
+# by the build.
 #
 # ── Main task stack ──────────────────────────────────────────────────────────────
 #
