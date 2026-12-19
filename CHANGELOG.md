@@ -8,6 +8,46 @@ Versioning is managed by [release-please](https://github.com/googleapis/release-
 The entry below documents everything landed before release-please's first
 `chore(release): vX.Y.Z` PR.
 
+## [0.13.0](https://github.com/jagoda/meshcadet/compare/v0.12.0...v0.13.0) (2026-12-19)
+
+
+### Added
+
+* add device config backup and restore ([20c2c61](https://github.com/jagoda/meshcadet/commit/20c2c61343be23af1930fadff339219e2d279864))
+* add device config backup and restore ([13d57e0](https://github.com/jagoda/meshcadet/commit/13d57e0395f9adeb63b18c2b1e2802c11bf8d842))
+* allow in-place edits of existing contacts, channels, and rooms ([1c21f42](https://github.com/jagoda/meshcadet/commit/1c21f42d5e05bc5c907fc2948029215fbc1847ff))
+* allow in-place edits of existing contacts, channels, and rooms ([79ea967](https://github.com/jagoda/meshcadet/commit/79ea96780af5b14d3a1057053a10573c2a581fcf))
+* **site:** add 1200x630 social preview image ([c2c316a](https://github.com/jagoda/meshcadet/commit/c2c316a9ce1b76b04cf1515d51dbacd3cd1b05a8))
+* **site:** add canonical and social card metadata ([3b6dd32](https://github.com/jagoda/meshcadet/commit/3b6dd326201123a0fa120e5c5568ff2d6de1547a))
+* **site:** add canonical and social card metadata ([5d10f91](https://github.com/jagoda/meshcadet/commit/5d10f916b4c3eeaa3085994ebcf677fe6cd35039))
+* **site:** add social preview image ([3342c88](https://github.com/jagoda/meshcadet/commit/3342c88aacb9e6d2d15cdcf612421e1b39699dbc))
+
+
+### Fixed
+
+* **config-backup:** satisfy clippy in max-size test fixtures ([0db736c](https://github.com/jagoda/meshcadet/commit/0db736c5b821220f025d11e5cc30303c34fb0acb))
+* **firmware-core:** satisfy clippy in config backup validation ([12540d9](https://github.com/jagoda/meshcadet/commit/12540d9a1958d32e8777067b1050216e59192edf))
+* **firmware:** pin CARGO_WORKSPACE_DIR for esp-idf-sys ([8eb7466](https://github.com/jagoda/meshcadet/commit/8eb7466a6cc04d7d17c1fcfe60271d69e61d44a2))
+* **firmware:** pin CARGO_WORKSPACE_DIR for esp-idf-sys ([31a0b78](https://github.com/jagoda/meshcadet/commit/31a0b782f81c00039352a5f1b7464694009e3f1d))
+* **site:** correct release, battery, and provisioning copy ([6912d5a](https://github.com/jagoda/meshcadet/commit/6912d5a0027debe7e3c0f14eeca8c717b5f92d40))
+* **site:** correct social preview tagline wording ([25b0c5e](https://github.com/jagoda/meshcadet/commit/25b0c5eb909bbac938bfab1ef89b68e51749a115))
+* **site:** keep the board intro to panel hardware facts ([2ff8a7c](https://github.com/jagoda/meshcadet/commit/2ff8a7ce8b101b8e88c5bce282cb27108e86e7b1))
+* **site:** mobile nav, table overflow, AA contrast and gallery packing ([9aeefe9](https://github.com/jagoda/meshcadet/commit/9aeefe92a3b8128349b0ff4beb14ddeb5fa27c86))
+* **site:** pack the Heltec gallery in four columns at the wide wrap ([17b1025](https://github.com/jagoda/meshcadet/commit/17b10257782d150b7307e13d0f32c749c57b623a))
+* **site:** refresh stale renders and derive every splash version from the workspace ([e1b1dac](https://github.com/jagoda/meshcadet/commit/e1b1dac8271cfa2157df5cd4b6ef3f8e22f96694))
+* **site:** render current splash/compose frames from the real version, and guard against fabricated ones ([068d4ed](https://github.com/jagoda/meshcadet/commit/068d4edbd2642a1efb496e7923d4c7486cb95c09))
+* **site:** repair mobile nav, gallery columns, table overflow and AA contrast ([ec160a6](https://github.com/jagoda/meshcadet/commit/ec160a6336a3b78344098f4e501897275248fd9c))
+* **ui_sim:** disable caret blink in deterministic test rigs ([bd1cb00](https://github.com/jagoda/meshcadet/commit/bd1cb0050502661d2bce2471984fedf1a8c64cfe))
+* **ui_sim:** disable caret blink in deterministic test rigs ([df85046](https://github.com/jagoda/meshcadet/commit/df85046ed2b84faebe5b95004540d31f4b070c42))
+
+
+### Documentation
+
+* **site:** correct origin count and document commit-type scoping ([5934002](https://github.com/jagoda/meshcadet/commit/59340027748585ac3e1a17ebf39b3ef90d1dbbeb))
+* **site:** correct origin count and note commit-type scoping ([6e51c33](https://github.com/jagoda/meshcadet/commit/6e51c3300762b7c6ec65f76cf6f383fe3e9df470))
+* **site:** correct stale release, battery and protocol claims ([d068cfa](https://github.com/jagoda/meshcadet/commit/d068cfa2893a7110089e46368208c190c109defe))
+* **site:** note the origin references outside the site directory ([1fd4991](https://github.com/jagoda/meshcadet/commit/1fd4991387991c2ac166c99f110adffcc9eaa952))
+
 ## [0.12.0](https://github.com/jagoda/meshcadet/compare/v0.11.0...v0.12.0) (2026-11-30)
 
 
