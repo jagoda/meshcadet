@@ -74,9 +74,12 @@ impl PolicyContact {
 /// compiled-in constants in HIL builds) and then consulted for every inbound
 /// frame classification decision.
 ///
-/// The contact list is fixed at construction time; no dynamic mutation is
-/// supported in the running system.  The filter is O(n) in the number of
-/// registered contacts (n ≤ [`MAX_POLICY_CONTACTS`] = 16), which is
+/// The set of registered contacts is fixed at construction time (adding or
+/// removing a contact remains a boot-deferred configuration edit), but an
+/// existing contact's telemetry gate can be updated live via
+/// [`set_telemetry`](Self::set_telemetry) — the runtime half of
+/// `FRAME_UPDATE_CONTACT`'s telemetry update. The filter is O(n) in the number
+/// of registered contacts (n ≤ [`MAX_POLICY_CONTACTS`] = 16), which is
 /// negligible compared to AES / HMAC crypto costs.
 pub struct PolicyFilter {
     contacts: [PolicyContact; MAX_POLICY_CONTACTS],
@@ -114,6 +117,29 @@ impl PolicyFilter {
                 telemetry,
             };
             self.count += 1;
+        }
+    }
+
+    /// Update the telemetry gate for an existing contact, keyed by its full
+    /// 32-byte `pubkey` (the same unambiguous identity the provisioning
+    /// contact store and `FRAME_UPDATE_CONTACT` use).
+    ///
+    /// Returns `true` if a matching contact was found and its flag was
+    /// updated, `false` if no contact with that full pubkey is registered.
+    /// Other contacts — including any other contact sharing the 1-byte
+    /// `pub_hash` — are left untouched. This is the live-apply hook for
+    /// `FRAME_UPDATE_CONTACT`, so the next telemetry request sees the new
+    /// gate without waiting for a reboot.
+    pub fn set_telemetry(&mut self, pubkey: &[u8; 32], telemetry: bool) -> bool {
+        match self.contacts[..self.count]
+            .iter_mut()
+            .find(|c| &c.pubkey == pubkey)
+        {
+            Some(contact) => {
+                contact.telemetry = telemetry;
+                true
+            }
+            None => false,
         }
     }
 
@@ -368,6 +394,58 @@ mod tests {
             "first-match-wins: the stale telemetry=false entry shadows the later \
              telemetry=true duplicate — provisioning MUST upsert, not append"
         );
+    }
+
+    #[test]
+    fn set_telemetry_flips_only_the_target_contact_live() {
+        let mut policy = PolicyFilter::new();
+        let alice = pubkey_with_hash(0xAA);
+        let bob = pubkey_with_hash(0xBB);
+        policy.add_contact(&alice, false);
+        policy.add_contact(&bob, true);
+
+        assert!(policy.set_telemetry(&alice, true));
+        assert!(
+            policy.telemetry_enabled(0xAA),
+            "Alice is now telemetry-enabled"
+        );
+        assert!(policy.telemetry_enabled(0xBB), "Bob must stay enabled");
+
+        assert!(policy.set_telemetry(&alice, false));
+        assert!(!policy.telemetry_enabled(0xAA), "Alice is disabled again");
+        assert!(policy.telemetry_enabled(0xBB), "Bob must still be enabled");
+    }
+
+    #[test]
+    fn set_telemetry_unknown_pubkey_returns_false_and_changes_nothing() {
+        let mut policy = PolicyFilter::new();
+        let alice = pubkey_with_hash(0xAA);
+        policy.add_contact(&alice, false);
+        let unknown = pubkey_with_hash(0xCC);
+        assert!(!policy.set_telemetry(&unknown, true));
+        assert!(!policy.telemetry_enabled(0xAA));
+        assert!(!policy.telemetry_enabled(0xCC));
+        assert_eq!(policy.contact_count(), 1);
+    }
+
+    #[test]
+    fn set_telemetry_matches_full_pubkey_not_just_pub_hash() {
+        // Same routing hash, different full pubkey: only the exact match is
+        // updated (and first-match lookup remains first-match-wins for the
+        // duplicate-hash shadowing invariant).
+        let mut policy = PolicyFilter::new();
+        let first = pubkey_with_hash(0x44);
+        let mut second = first;
+        second[31] = 0xFF;
+        policy.add_contact(&first, false);
+        policy.add_contact(&second, false);
+        assert!(policy.set_telemetry(&second, true));
+        assert!(
+            !policy.telemetry_enabled(0x44),
+            "the first entry sharing the 1-byte hash still shadows lookups"
+        );
+        assert!(policy.set_telemetry(&first, true));
+        assert!(policy.telemetry_enabled(0x44));
     }
 
     // ── Overflow protection ────────────────────────────────────────────────────

@@ -196,7 +196,13 @@ all three in sync.
   `delContact`, `addChannel`/`delChannel`, `setNotifDefaults`,
   `setDeviceName`, and `commit` — each a thin `#sendAndExpectOk`/
   `#streamUntilDone` wrapper mirroring the correspondingly named
-  `host/src/session.rs` method. M2's sensitive-data mission adds the last
+  `host/src/session.rs` method. In-place editing mirrors the CLI's
+  `update-contact`/`update-channel`/`update-room` via `updateContact`/
+  `updateChannel`/`updateRoom` (`FRAME_UPDATE_CONTACT`/`_CHANNEL`/`_ROOM`):
+  contact rows expose a live telemetry checkbox and inline rename, the
+  Channels panel has a rename-by-secret form (secret scrubbed on every exit
+  path), and room rows have an inline rename preserving credentials/extras.
+  M2's sensitive-data mission adds the last
   three: `setPin` (masked admin PIN — scrubs its own payload buffer after
   send), `exportHistory` (streamed `RSP_HISTORY_ENTRY` -> `_DONE`, oldest-
   first, with the same bounded stray-frame tolerance as
@@ -349,9 +355,13 @@ all three in sync.
   (with a client-side `crypto.getRandomValues` channel-secret generator —
   generated secrets never leave the browser), notification defaults,
   device-name set, and commit (mirroring the CLI's operator notes —
-  reboot-to-apply-to-the-live-mesh for contacts, first-boot-commit-reboots
-  for commit). Channel deletion needs the exact secret (not just the list
-  view's 1-byte hash), so it has its own form rather than a per-row button.
+  reboot-to-apply-to-the-live-mesh for new contacts, first-boot-commit-reboots
+  for commit). Existing contacts/channels/rooms can be edited in place
+  (telemetry toggle + inline name edit; channel rename-by-secret form; room
+  inline rename) without remove/re-add; a contact telemetry toggle applies to
+  the live policy gate immediately on a provisioned device. Channel deletion
+  and rename need the exact secret (not just the list view's 1-byte hash), so
+  they have their own forms rather than per-row buttons.
   M2's sensitive-data mission adds three more sections, each upholding the
   ADR-0007 client-side security model: a **masked admin-PIN** field (sent to
   the device then cleared from the DOM, never in URL/storage/console); a

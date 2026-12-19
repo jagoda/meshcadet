@@ -80,6 +80,9 @@ import {
   encodeDelChannel,
   encodeAddRoom,
   encodeDelRoom,
+  encodeUpdateChannel,
+  encodeUpdateContact,
+  encodeUpdateRoom,
   encodeSetNotifDefaults,
   encodeSetDeviceName,
   encodeSetPin,
@@ -102,6 +105,9 @@ import {
   FRAME_DEL_CHANNEL,
   FRAME_ADD_ROOM,
   FRAME_DEL_ROOM,
+  FRAME_UPDATE_CONTACT,
+  FRAME_UPDATE_CHANNEL,
+  FRAME_UPDATE_ROOM,
   FRAME_SET_NOTIF_DEFAULTS,
   FRAME_SET_PIN,
   FRAME_SET_LOCK_PIN,
@@ -1292,6 +1298,18 @@ export class ProvisionerSession {
   }
 
   /**
+   * Update an existing contact in place by its 32-byte Ed25519 public key.
+   * `telemetryEnable` and `name` are independent optional updates (`undefined`
+   * or `null` preserves that field; an empty name clears the display name; at
+   * least one must be provided). Mirrors `Session::update_contact`.
+   */
+  async updateContact(pubkey, telemetryEnable, name) {
+    await this.#exclusive(() =>
+      this.#sendAndExpectOk(FRAME_UPDATE_CONTACT, encodeUpdateContact(pubkey, telemetryEnable, name))
+    );
+  }
+
+  /**
    * Add (or replace) a channel. `secret` is a 32-byte `Uint8Array` (128-bit
    * secrets zero-padded to 32 bytes by the caller — see
    * `provisioner/validation.js`'s `validateChannelSecretHex`); `keyLen` is 16
@@ -1310,6 +1328,15 @@ export class ProvisionerSession {
    */
   async delChannel(secret) {
     await this.#exclusive(() => this.#sendAndExpectOk(FRAME_DEL_CHANNEL, encodeDelChannel(secret)));
+  }
+
+  /**
+   * Rename an existing channel by its 32-byte secret, preserving the key/key
+   * length and default flag. An empty name clears it. Mirrors
+   * `Session::update_channel`.
+   */
+  async updateChannel(secret, name) {
+    await this.#exclusive(() => this.#sendAndExpectOk(FRAME_UPDATE_CHANNEL, encodeUpdateChannel(secret, name)));
   }
 
   /**
@@ -1377,6 +1404,15 @@ export class ProvisionerSession {
    */
   async delRoom(pubkey) {
     await this.#exclusive(() => this.#sendAndExpectOk(FRAME_DEL_ROOM, encodeDelRoom(pubkey)));
+  }
+
+  /**
+   * Rename an existing room-server contact by its 32-byte pubkey, preserving
+   * role, guest password, and learned extras. An empty name clears it.
+   * Mirrors `Session::update_room`.
+   */
+  async updateRoom(pubkey, name) {
+    await this.#exclusive(() => this.#sendAndExpectOk(FRAME_UPDATE_ROOM, encodeUpdateRoom(pubkey, name)));
   }
 
   /** Set notification defaults (visual/audible). Mirrors `Session::set_notif_defaults`. */

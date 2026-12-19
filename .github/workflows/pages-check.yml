@@ -180,6 +180,13 @@ jobs:
         # and firmware cannot drift. See the test file's own header.
         run: node --test site/provisioner/ready-marker.test.mjs
 
+      - name: entity-update — provisioner UI controls edit existing contacts/channels/rooms in place
+        # Static source coverage for the in-place update controls added with
+        # FRAME_UPDATE_CONTACT/CHANNEL/ROOM: telemetry checkbox + inline name
+        # edit on contacts, channel rename form (secret scrubbed on every exit
+        # path), and room inline rename. See the test file's own header.
+        run: node site/provisioner/entity-update.test.mjs
+
       - name: command-pacing.js selects per-command budgets, busy wait, settle rule and streaming liveness
         # Read-only queries use a 2 s attempt (above the device's measured ~1 s
         # service time, so a healthy device is never retried) with a 1 s busy

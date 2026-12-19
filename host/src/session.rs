@@ -38,6 +38,9 @@ use protocol::provisioning::{
     encode_set_notif_defaults,
     encode_set_pin,
     encode_set_region,
+    encode_update_channel,
+    encode_update_contact,
+    encode_update_room,
     ProvError,
     RspChannelPayload,
     RspContactPayload,
@@ -86,6 +89,9 @@ use protocol::provisioning::{
     FRAME_SET_NOTIF_DEFAULTS,
     FRAME_SET_PIN,
     FRAME_SET_REGION,
+    FRAME_UPDATE_CHANNEL,
+    FRAME_UPDATE_CONTACT,
+    FRAME_UPDATE_ROOM,
     LOCK_PIN_LEN,
     MAX_REGION_NAME_LEN,
     // frame synchronisation
@@ -736,6 +742,25 @@ impl<T: Transport> Session<T> {
         self.send_and_expect_ok(FRAME_DEL_CONTACT, &buf[..plen])
     }
 
+    /// Update an existing contact in place, keyed by its full 32-byte pubkey.
+    ///
+    /// `telemetry_enable` and `name` are independent optional updates: `None`
+    /// preserves that stored field, while `Some(&[])` clears the display name.
+    /// At least one must be `Some`. Every other field (pubkey, role, room
+    /// extras, and any other contact) is preserved by the device. A telemetry
+    /// change applies to the live radio policy gate immediately.
+    pub fn update_contact(
+        &mut self,
+        pubkey: &[u8; 32],
+        telemetry_enable: Option<bool>,
+        name: Option<&[u8]>,
+    ) -> anyhow::Result<()> {
+        let mut buf = [0u8; 80];
+        let plen = encode_update_contact(pubkey, telemetry_enable, name, &mut buf)
+            .map_err(|e| anyhow::anyhow!("invalid update-contact payload: {:?}", e))?;
+        self.send_and_expect_ok(FRAME_UPDATE_CONTACT, &buf[..plen])
+    }
+
     /// Add (or replace) a channel.
     ///
     /// `key_len` must be 16 (128-bit channel) or 32 (256-bit channel).
@@ -761,6 +786,16 @@ impl<T: Transport> Session<T> {
         self.send_and_expect_ok(FRAME_DEL_CHANNEL, &buf[..plen])
     }
 
+    /// Rename an existing channel in place, keyed by its full 32-byte secret.
+    /// The secret, key length, and default/primary flag are preserved; an
+    /// empty `name` clears the stored display name.
+    pub fn update_channel(&mut self, secret: &[u8; 32], name: &[u8]) -> anyhow::Result<()> {
+        let mut buf = [0u8; 80];
+        let plen = encode_update_channel(secret, name, &mut buf)
+            .map_err(|e| anyhow::anyhow!("invalid update-channel payload: {:?}", e))?;
+        self.send_and_expect_ok(FRAME_UPDATE_CHANNEL, &buf[..plen])
+    }
+
     /// Add (or replace) a room-server contact.
     ///
     /// `guest_password` crosses the USB link in the clear (ADR-0001 §4 — the
@@ -783,6 +818,16 @@ impl<T: Transport> Session<T> {
         let mut buf = [0u8; 32];
         let plen = encode_del_room(pubkey, &mut buf);
         self.send_and_expect_ok(FRAME_DEL_ROOM, &buf[..plen])
+    }
+
+    /// Rename an existing room-server contact in place, keyed by its pubkey.
+    /// The room's role, guest password, and learned session extras are
+    /// preserved; an empty `name` clears the stored display name.
+    pub fn update_room(&mut self, pubkey: &[u8; 32], name: &[u8]) -> anyhow::Result<()> {
+        let mut buf = [0u8; 80];
+        let plen = encode_update_room(pubkey, name, &mut buf)
+            .map_err(|e| anyhow::anyhow!("invalid update-room payload: {:?}", e))?;
+        self.send_and_expect_ok(FRAME_UPDATE_ROOM, &buf[..plen])
     }
 
     /// Set notification defaults.

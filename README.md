@@ -518,11 +518,26 @@ part of the host-native workspace, so it builds and runs from the repo root:
 cargo run -p host -- --port /dev/ttyACM0 status
 cargo run -p host -- --port /dev/ttyACM0 identity
 cargo run -p host -- --port /dev/ttyACM0 add-contact --pubkey <HEX64> --name "Alice" --telemetry
+cargo run -p host -- --port /dev/ttyACM0 update-contact --pubkey <HEX64> --no-telemetry
+cargo run -p host -- --port /dev/ttyACM0 update-contact --pubkey <HEX64> --name "Alice Renamed"
 cargo run -q -p host -- gen-channel-secret --bits 256 \
   | cargo run -p host -- --port /dev/ttyACM0 add-channel --secret-stdin --name "family" --primary
+cargo run -p host -- --port /dev/ttyACM0 update-channel --secret-env CHANNEL_SECRET --name "family-renamed"
 cargo run -p host -- --port /dev/ttyACM0 add-room --pubkey <HEX64> --name "Lobby" --password-stdin
+cargo run -p host -- --port /dev/ttyACM0 update-room --pubkey <HEX64> --name "Lobby Renamed"
 cargo run -p host -- --port /dev/ttyACM0 commit
 ```
+
+Existing contacts, channels, and rooms can be edited in place without removing
+and re-adding them: `update-contact` changes telemetry and/or the display name
+(telemetry changes apply to the live radio policy gate immediately on a
+provisioned device), `update-channel` renames by full secret while preserving
+the key/key length/default flag, and `update-room` renames by pubkey while
+preserving the guest password and learned session state. The web provisioner's
+Contacts/Channels/Room servers panels expose the same in-place controls. The
+on-device contact/channel/room list labels refresh at the next reboot, while
+`list-contacts`/`list-channels`/`list-rooms` and telemetry behavior update
+immediately.
 
 `gen-channel-secret` generates the channel secret itself — a CSPRNG (`OsRng`)
 draw, `--bits 128` or `--bits 256` — rather than the admin hand-typing hex.

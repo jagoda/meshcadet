@@ -21,11 +21,14 @@
 //! | `FRAME_QUERY_CONTACTS`  | host→device | stream `RSP_CONTACT` per contact, then `RSP_CONTACTS_DONE` |
 //! | `FRAME_QUERY_CHANNELS`  | host→device | stream `RSP_CHANNEL` per channel, then `RSP_CHANNELS_DONE` |
 //! | `FRAME_ADD_CONTACT`     | host→device | append contact, persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_UPDATE_CONTACT`  | host→device | update an existing contact's telemetry and/or display name in place (all other fields preserved), persist to NVS (skipped when unchanged), apply a telemetry change live to the shared `PolicyFilter`, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_DEL_CONTACT`     | host→device | remove contact, persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_ADD_CHANNEL`     | host→device | upsert channel by secret (known key updates in place, new key appends), persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_UPDATE_CHANNEL`  | host→device | rename an existing channel by full secret in place (key/key_len/default preserved), persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_DEL_CHANNEL`     | host→device | remove channel, persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_QUERY_ROOMS`     | host→device | stream `RSP_ROOM` per configured room-server contact, then `RSP_ROOMS_DONE` |
 //! | `FRAME_ADD_ROOM`        | host→device | upsert a room-server contact (`role = ROLE_ROOM`) by pubkey plus its `RoomExtra` (guest password, fresh session state), erase its dedicated session-store blob (a re-add is a full replace — FINDING D), persist to NVS, reply `RSP_OK` / `RSP_ERROR` |
+//! | `FRAME_UPDATE_ROOM`     | host→device | rename an existing room-server contact by pubkey in place (role, guest password, session extras preserved), persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_DEL_ROOM`        | host→device | remove a room-server contact AND its `RoomExtra`, erase its dedicated session-store blob (FINDING D), persist to NVS, reply `RSP_OK` / `RSP_ERROR` — the dispatcher's live `room_runtime` entry is pruned only on the NEXT REBOOT (FINDING E, reboot-required MVP, mirrors `FRAME_CLEAR_HISTORY`'s posture) |
 //! | `FRAME_SET_NOTIF_DEFAULTS`| host→device | update notif defaults, persist to NVS (skipped when unchanged), reply `RSP_OK` / `RSP_ERROR` |
 //! | `FRAME_QUERY_NOTIF_DEFAULTS`| host→device | reply `RSP_NOTIF_DEFAULTS` with the CURRENT `visual`/`audible` pair, read from the same `ProvisionedConfig::notif_defaults` field `SET_NOTIF_DEFAULTS` writes above (so a value written in this session reads back identically) |
@@ -69,9 +72,13 @@
 //!
 //! Runtime edits persist to NVS immediately (no separate commit/reboot, unlike
 //! first-boot provisioning).  The live radio loop continues to use the
-//! channel/contact set captured at boot; persisted edits take full effect on
-//! the next boot.  Live edits are deliberately boot-deferred — they are
-//! *not* applied to the radio loop in place (ADR-0019 §Consequences).
+//! channel/contact set captured at boot for allowlisting/channels/names;
+//! persisted edits there take full effect on the next boot (ADR-0019
+//! §Consequences). The ONE exception is contact telemetry: `UPDATE_CONTACT`
+//! also updates the shared `PolicyFilter` (`main.rs`'s `static POLICY`) before
+//! replying `RSP_OK`, so the telemetry gate changes immediately for existing
+//! contacts without a reboot (the same live-update goal as
+//! `FRAME_SET_LOCK_CONFIG`'s UI forward, without moving the allowlist itself).
 //!
 //! # Idempotent `SET_*` persistence
 //!
@@ -130,6 +137,7 @@ use protocol::channel_hash_var;
 use protocol::provisioning::{
     FRAME_ADD_CHANNEL, FRAME_ADD_CONTACT, FRAME_ADD_ROOM, FRAME_CLEAR_HISTORY,
     FRAME_COMMIT_PROVISIONING, FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM,
+    FRAME_UPDATE_CHANNEL, FRAME_UPDATE_CONTACT, FRAME_UPDATE_ROOM,
     FRAME_EXPORT_HISTORY, FRAME_QUERY_ADVERT, FRAME_QUERY_CHANNELS, FRAME_QUERY_CONTACTS,
     FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_LOCK, FRAME_QUERY_NOTIF_DEFAULTS, FRAME_QUERY_REGION,
     FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
@@ -147,7 +155,10 @@ use protocol::provisioning::{
     encode_frame, encode_rsp_channel, encode_rsp_contact, encode_rsp_error, encode_rsp_identity,
     encode_rsp_lock, encode_rsp_status, frame_needs_usb_packet_split,
 };
-use protocol::{encode_rsp_history_entry, Identity, MAX_ADVERT_CARD_LEN, MAX_RSP_HISTORY_ENTRY_PAYLOAD};
+use protocol::{
+    encode_rsp_history_entry, Identity, PolicyFilter, MAX_ADVERT_CARD_LEN,
+    MAX_RSP_HISTORY_ENTRY_PAYLOAD,
+};
 
 use firmware_core::admin_set;
 use firmware_core::device_info;
@@ -155,6 +166,9 @@ use firmware_core::history_admin::{self, ExportOutcome};
 use firmware_core::notif_admin;
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
+use firmware_core::update_admin::{
+    self, UpdateChannelOutcome, UpdateContactOutcome, UpdateRoomOutcome,
+};
 use firmware_core::ui::ui_task_boundary::send_or_count;
 
 use crate::advert_ts_store;
@@ -268,6 +282,11 @@ mod err {
 /// RESPONSE and the admin-menu screen show (single shared source; see
 /// `battery` module docs).
 ///
+/// `policy` is the shared runtime `PolicyFilter` (`main.rs`'s `static
+/// POLICY`). `FRAME_UPDATE_CONTACT` updates an existing contact's telemetry
+/// flag here under the same mutex the dispatcher loop consults, so the gate
+/// changes before `RSP_OK` goes back to the host (no reboot).
+///
 /// `evt_tx` is a clone of the dispatcher/UI event channel (ADR-0012 D3),
 /// constructed by `main.rs` well before this thread is spawned —
 /// `FRAME_SET_LOCK_CONFIG` forwards a `UiEvent::LockConfigChanged` over it
@@ -280,6 +299,7 @@ pub fn run(
     history: &'static std::sync::Mutex<Option<HistoryStore>>,
     gps_status: &'static std::sync::Mutex<crate::gps::GpsStatus>,
     battery_status: &'static std::sync::Mutex<crate::battery::BatteryStatus>,
+    policy: &'static std::sync::Mutex<PolicyFilter>,
     identity: Identity,
     mut config: Box<ProvisionedConfig>,
     nvs_partition: EspNvsPartition<NvsDefault>,
@@ -403,6 +423,7 @@ pub fn run(
                     history,
                     gps_status,
                     battery_status,
+                    policy,
                     &identity,
                     &mut config,
                     &nvs_partition,
@@ -464,6 +485,7 @@ fn handle_frame(
     history: &std::sync::Mutex<Option<HistoryStore>>,
     gps_status: &std::sync::Mutex<crate::gps::GpsStatus>,
     battery_status: &std::sync::Mutex<crate::battery::BatteryStatus>,
+    policy: &std::sync::Mutex<PolicyFilter>,
     identity: &Identity,
     config: &mut ProvisionedConfig,
     nvs_partition: &EspNvsPartition<NvsDefault>,
@@ -707,6 +729,47 @@ fn handle_frame(
                 }
             }
         }
+        // ── UPDATE_CONTACT ───────────────────────────────────────────────────
+        // In-place update of an existing contact's telemetry and/or display
+        // name, keyed by full pubkey; all unselected fields (pubkey, role,
+        // room extras, ...) are preserved. Persisted to NVS (skipped when
+        // unchanged). A telemetry change is applied LIVE to the shared
+        // PolicyFilter on successful persist before RSP_OK, so the telemetry
+        // gate changes immediately rather than at the next reboot.
+        FRAME_UPDATE_CONTACT => {
+            match update_admin::handle_update_contact(config, payload) {
+                UpdateContactOutcome::Updated { applied, previous } => {
+                    log::info!(
+                        "admin_server: UPDATE_CONTACT pub_hash=0x{:02x} telemetry={:?} name_len={:?}",
+                        applied.pubkey[0],
+                        applied.telemetry_enable,
+                        applied.display_name_len,
+                    );
+                    if persist_contact_update(config, nvs_partition, out, previous)? {
+                        if let Some(telemetry) = applied.telemetry_enable {
+                            apply_live_telemetry(policy, &applied.pubkey, telemetry);
+                        }
+                    }
+                }
+                UpdateContactOutcome::Unchanged(applied) => {
+                    log::info!(
+                        "admin_server: UPDATE_CONTACT pub_hash=0x{:02x} — unchanged, skipping NVS write",
+                        applied.pubkey[0],
+                    );
+                    if let Some(telemetry) = applied.telemetry_enable {
+                        apply_live_telemetry(policy, &applied.pubkey, telemetry);
+                    }
+                    send_ok(out)?;
+                }
+                UpdateContactOutcome::NotFound => {
+                    return send_error(out, err::CONTACT_NOT_FOUND, b"contact not found");
+                }
+                UpdateContactOutcome::DecodeError => {
+                    log::warn!("admin_server: UPDATE_CONTACT decode error");
+                    return send_error(out, err::DECODE_ERROR, b"update_contact decode error");
+                }
+            }
+        }
         // ── DEL_CONTACT ──────────────────────────────────────────────────────
         FRAME_DEL_CONTACT => {
             match decode_del_contact(payload) {
@@ -736,6 +799,37 @@ fn handle_frame(
                 Err(e) => {
                     log::warn!("admin_server: DEL_CONTACT decode: {:?}", e);
                     return send_error(out, err::DECODE_ERROR, b"del_contact decode error");
+                }
+            }
+        }
+        // ── UPDATE_CHANNEL ───────────────────────────────────────────────────
+        // Rename an existing channel in place by full 32-byte secret; secret,
+        // key_len, and primary/default flag are preserved. Persisted to NVS
+        // (skipped when unchanged).
+        FRAME_UPDATE_CHANNEL => {
+            match update_admin::handle_update_channel(config, payload) {
+                UpdateChannelOutcome::Updated {
+                    name_len, previous, ..
+                } => {
+                    log::info!(
+                        "admin_server: UPDATE_CHANNEL name_len={} — updated",
+                        name_len,
+                    );
+                    persist_channel_update(config, nvs_partition, out, previous)?;
+                }
+                UpdateChannelOutcome::Unchanged { name_len, .. } => {
+                    log::info!(
+                        "admin_server: UPDATE_CHANNEL name_len={} — unchanged, skipping NVS write",
+                        name_len,
+                    );
+                    send_ok(out)?;
+                }
+                UpdateChannelOutcome::NotFound => {
+                    return send_error(out, err::CHANNEL_NOT_FOUND, b"channel not found");
+                }
+                UpdateChannelOutcome::DecodeError => {
+                    log::warn!("admin_server: UPDATE_CHANNEL decode error");
+                    return send_error(out, err::DECODE_ERROR, b"update_channel decode error");
                 }
             }
         }
@@ -1048,6 +1142,40 @@ fn handle_frame(
                 AddRoomOutcome::DecodeError => {
                     log::warn!("admin_server: ADD_ROOM decode error");
                     return send_error(out, err::DECODE_ERROR, b"add_room decode error");
+                }
+            }
+        }
+        // ── UPDATE_ROOM ──────────────────────────────────────────────────────
+        // Rename an existing room-server contact in place by pubkey; role,
+        // guest password, and learned RoomExtra state are preserved.
+        FRAME_UPDATE_ROOM => {
+            match update_admin::handle_update_room(config, payload) {
+                UpdateRoomOutcome::Updated {
+                    pubkey,
+                    name_len,
+                    previous,
+                } => {
+                    log::info!(
+                        "admin_server: UPDATE_ROOM pub_hash=0x{:02x} name_len={} — updated",
+                        pubkey[0],
+                        name_len,
+                    );
+                    persist_contact_update(config, nvs_partition, out, previous)?;
+                }
+                UpdateRoomOutcome::Unchanged { pubkey, name_len } => {
+                    log::info!(
+                        "admin_server: UPDATE_ROOM pub_hash=0x{:02x} name_len={} — unchanged, skipping NVS write",
+                        pubkey[0],
+                        name_len,
+                    );
+                    send_ok(out)?;
+                }
+                UpdateRoomOutcome::NotFound => {
+                    return send_error(out, err::CONTACT_NOT_FOUND, b"room not found");
+                }
+                UpdateRoomOutcome::DecodeError => {
+                    log::warn!("admin_server: UPDATE_ROOM decode error");
+                    return send_error(out, err::DECODE_ERROR, b"update_room decode error");
                 }
             }
         }
@@ -1672,6 +1800,93 @@ enum ConfigKind {
     /// either way a phantom-room desync this mirrors-but-extends the
     /// existing single-counter discipline to avoid.
     Room,
+}
+
+/// Apply a contact telemetry change to the shared runtime `PolicyFilter`
+/// under its mutex. Called only after the NVS persist succeeded (or on an
+/// idempotent unchanged request), so a failed persist never changes live
+/// behavior. A missing contact (e.g. added at runtime after boot but not in
+/// the boot-time policy snapshot) is logged, not treated as a fatal error.
+fn apply_live_telemetry(
+    policy: &std::sync::Mutex<PolicyFilter>,
+    pubkey: &[u8; 32],
+    telemetry_enable: bool,
+) {
+    let mut guard = match policy.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            log::warn!("admin_server: POLICY mutex poisoned — applying telemetry update anyway");
+            e.into_inner()
+        }
+    };
+    if !guard.set_telemetry(pubkey, telemetry_enable) {
+        log::warn!(
+            "admin_server: UPDATE_CONTACT pub_hash=0x{:02x} not in live policy snapshot — \
+             persisted, but the live telemetry gate was unchanged",
+            pubkey[0],
+        );
+    }
+}
+
+/// Persist the config blob after an update to an existing contact (or room)
+/// entry, replying `RSP_OK` on success. On NVS failure, restores the complete
+/// previous `Contact` record in memory (so live queries keep matching flash),
+/// replies `RSP_ERROR(STORAGE_ERROR)`, and returns `Ok(false)` — the caller
+/// must not apply the telemetry change live in that case.
+fn persist_contact_update(
+    config: &mut ProvisionedConfig,
+    nvs_partition: &EspNvsPartition<NvsDefault>,
+    out: &mut impl Write,
+    previous: Contact,
+) -> anyhow::Result<bool> {
+    match crate::config_store::save_provisioned_config(nvs_partition.clone(), config) {
+        Ok(()) => {
+            send_ok(out)?;
+            Ok(true)
+        }
+        Err(e) => {
+            log::error!("admin_server: NVS save failed: {:?}", e);
+            let cnt = config.contact_count as usize;
+            if let Some(idx) = config.contacts[..cnt]
+                .iter()
+                .position(|c| c.pubkey == previous.pubkey)
+            {
+                config.contacts[idx] = previous;
+            }
+            send_error(out, err::STORAGE_ERROR, b"NVS save failed")?;
+            Ok(false)
+        }
+    }
+}
+
+/// Persist the config blob after renaming an existing channel, replying
+/// `RSP_OK` on success. On NVS failure, restores the complete previous
+/// `Channel` record in memory, replies `RSP_ERROR(STORAGE_ERROR)`, and returns
+/// `Ok(false)`.
+fn persist_channel_update(
+    config: &mut ProvisionedConfig,
+    nvs_partition: &EspNvsPartition<NvsDefault>,
+    out: &mut impl Write,
+    previous: Channel,
+) -> anyhow::Result<bool> {
+    match crate::config_store::save_provisioned_config(nvs_partition.clone(), config) {
+        Ok(()) => {
+            send_ok(out)?;
+            Ok(true)
+        }
+        Err(e) => {
+            log::error!("admin_server: NVS save failed: {:?}", e);
+            let cnt = config.channel_count as usize;
+            if let Some(idx) = config.channels[..cnt]
+                .iter()
+                .position(|c| c.secret == previous.secret)
+            {
+                config.channels[idx] = previous;
+            }
+            send_error(out, err::STORAGE_ERROR, b"NVS save failed")?;
+            Ok(false)
+        }
+    }
 }
 
 /// Persist the whole config blob to NVS after an in-memory edit.

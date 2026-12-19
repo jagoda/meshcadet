@@ -244,6 +244,19 @@ pub const FRAME_QUERY_NOTIF_DEFAULTS: u8 = 0x09;
 pub const FRAME_ADD_CONTACT: u8 = 0x10;
 /// Delete a contact entry by pubkey.
 pub const FRAME_DEL_CONTACT: u8 = 0x11;
+/// Update an existing contact in place, keyed by pubkey. Payload:
+/// [`UpdateContactPayload`] — `pubkey(32) | flags(1) | [telemetry(1)] |
+/// [name_len(1) | name(N)]`. `flags` is a bitmask of
+/// [`CONTACT_UPDATE_TELEMETRY`] / [`CONTACT_UPDATE_NAME`]; unselected fields
+/// are preserved unchanged. The update never appends a contact and never
+/// changes `role` or room extras.
+pub const FRAME_UPDATE_CONTACT: u8 = 0x12;
+
+/// Bit for [`UpdateContactPayload::update_flags`]: apply `telemetry_enable`.
+pub const CONTACT_UPDATE_TELEMETRY: u8 = 0x01;
+/// Bit for [`UpdateContactPayload::update_flags`]: apply `display_name`
+/// (zero-length clears the display name).
+pub const CONTACT_UPDATE_NAME: u8 = 0x02;
 
 /// Add (or replace) a channel entry.
 pub const FRAME_ADD_CHANNEL: u8 = 0x20;
@@ -260,6 +273,16 @@ pub const FRAME_DEL_CHANNEL: u8 = 0x21;
 pub const FRAME_ADD_ROOM: u8 = 0x22;
 /// Delete a room-server contact (its contact entry AND room extras) by pubkey.
 pub const FRAME_DEL_ROOM: u8 = 0x23;
+/// Rename an existing channel in place, keyed by its full 32-byte secret.
+/// Payload: [`UpdateChannelPayload`] — `secret(32) | name_len(1) | name(N)`.
+/// Preserves the channel secret, `key_len`, and the `primary`/default flag.
+/// An empty name clears the display name.
+pub const FRAME_UPDATE_CHANNEL: u8 = 0x24;
+/// Rename an existing room-server contact in place, keyed by pubkey. Payload:
+/// [`UpdateRoomPayload`] — `pubkey(32) | name_len(1) | name(N)`. Preserves
+/// the room's role, guest password, learned session extras, and every other
+/// contact field. An empty name clears the display name.
+pub const FRAME_UPDATE_ROOM: u8 = 0x25;
 
 // NOTE: 0x30 (formerly FRAME_SET_RADIO_PRESET) and 0x60 (formerly
 // FRAME_SET_LOCKS) are retired frame types, removed after an audit found
@@ -418,6 +441,11 @@ pub enum ProvError {
     TruncatedPayload,
     /// A name field exceeds `MAX_NAME_LEN`.
     NameTooLong,
+    /// A name field contains bytes that are not valid UTF-8. The `UPDATE_*`
+    /// frames validate display names at the decode boundary so a malformed
+    /// rename cannot persist bytes the renderers would have to lossily
+    /// replace.
+    NameInvalidUtf8,
     /// The PIN exceeds `MAX_PIN_LEN`.
     PinTooLong,
     /// A room guest password exceeds `MAX_ROOM_PASSWORD_LEN`.
@@ -446,6 +474,8 @@ pub enum ProvError {
     /// panic waiting to happen the first time the channel is hashed or
     /// logged.
     KeyLenInvalid,
+    /// An `UPDATE_CONTACT` flags byte is zero or carries an unknown bit.
+    ContactUpdateFlagsInvalid,
 }
 
 // ── Payload structs ───────────────────────────────────────────────────────────
@@ -468,6 +498,50 @@ pub struct AddContactPayload {
 pub struct DelContactPayload {
     /// Full Ed25519 public key of the contact to remove.
     pub pubkey: [u8; 32],
+}
+
+/// Payload for `FRAME_UPDATE_CONTACT`.
+///
+/// Wire layout (variable, depending on `update_flags`):
+/// `pubkey(32) | update_flags(1) | [telemetry_enable(1)] | [name_len(1) | name(name_len)]`.
+/// Fields whose flag bit is not set are absent on the wire and left
+/// unchanged in the stored contact; the corresponding struct fields below
+/// hold their defaults (`false` / `0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateContactPayload {
+    /// Full Ed25519 public key of the existing contact to update.
+    pub pubkey: [u8; 32],
+    /// Bitmask of [`CONTACT_UPDATE_TELEMETRY`] / [`CONTACT_UPDATE_NAME`].
+    pub update_flags: u8,
+    /// New telemetry flag; meaningful only when `CONTACT_UPDATE_TELEMETRY` is set.
+    pub telemetry_enable: bool,
+    /// UTF-8 display name, zero-padded to `MAX_NAME_LEN`; meaningful only
+    /// when `CONTACT_UPDATE_NAME` is set (length 0 clears the name).
+    pub display_name: [u8; MAX_NAME_LEN],
+    /// Actual byte length of `display_name`.
+    pub display_name_len: u8,
+}
+
+/// Payload for `FRAME_UPDATE_CHANNEL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateChannelPayload {
+    /// Full 32-byte channel secret identifying the existing channel.
+    pub secret: [u8; 32],
+    /// UTF-8 channel name, zero-padded to `MAX_NAME_LEN`.
+    pub name: [u8; MAX_NAME_LEN],
+    /// Actual byte length of `name` (0 ⇒ clear the stored name).
+    pub name_len: u8,
+}
+
+/// Payload for `FRAME_UPDATE_ROOM`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateRoomPayload {
+    /// Full Ed25519 public key of the existing room-server contact.
+    pub pubkey: [u8; 32],
+    /// UTF-8 display name, zero-padded to `MAX_NAME_LEN`.
+    pub name: [u8; MAX_NAME_LEN],
+    /// Actual byte length of `name` (0 ⇒ clear the stored name).
+    pub name_len: u8,
 }
 
 /// Payload for `FRAME_ADD_CHANNEL`.
@@ -997,6 +1071,93 @@ pub fn encode_del_contact(pubkey: &[u8; 32], out: &mut [u8]) -> usize {
     32
 }
 
+/// Validate an update frame's display name (<= [`MAX_NAME_LEN`] bytes and
+/// valid UTF-8). Shared by encode and decode so both sides reject the same
+/// malformed payloads rather than silently truncating or persisting bad bytes.
+fn validate_update_name(name: &[u8]) -> Result<(), ProvError> {
+    if name.len() > MAX_NAME_LEN {
+        return Err(ProvError::NameTooLong);
+    }
+    if core::str::from_utf8(name).is_err() {
+        return Err(ProvError::NameInvalidUtf8);
+    }
+    Ok(())
+}
+
+/// Encode an `UpdateContact` payload. Returns bytes written.
+///
+/// Wire layout: `pubkey(32) | update_flags(1) | [telemetry_enable(1)] |
+/// [name_len(1) | name(name_len)]` — the telemetry byte is present iff
+/// `telemetry_enable` is `Some`, and the length-prefixed name is present iff
+/// `display_name` is `Some` (an empty slice clears the name). At least one
+/// field must be supplied.
+pub fn encode_update_contact(
+    pubkey: &[u8; 32],
+    telemetry_enable: Option<bool>,
+    display_name: Option<&[u8]>,
+    out: &mut [u8],
+) -> Result<usize, ProvError> {
+    let mut flags = 0u8;
+    if telemetry_enable.is_some() {
+        flags |= CONTACT_UPDATE_TELEMETRY;
+    }
+    if let Some(name) = display_name {
+        validate_update_name(name)?;
+        flags |= CONTACT_UPDATE_NAME;
+    }
+    if flags == 0 {
+        return Err(ProvError::ContactUpdateFlagsInvalid);
+    }
+    out[0..32].copy_from_slice(pubkey);
+    out[32] = flags;
+    let mut off = 33;
+    if let Some(telemetry) = telemetry_enable {
+        out[off] = telemetry as u8;
+        off += 1;
+    }
+    if let Some(name) = display_name {
+        out[off] = name.len() as u8;
+        off += 1;
+        out[off..off + name.len()].copy_from_slice(name);
+        off += name.len();
+    }
+    Ok(off)
+}
+
+/// Encode an `UpdateChannel` payload. Returns bytes written.
+///
+/// Wire layout: `secret(32) | name_len(1) | name(name_len)` — an empty name
+/// clears the channel's display name while preserving the secret, `key_len`,
+/// and default/primary flag.
+pub fn encode_update_channel(
+    secret: &[u8; 32],
+    name: &[u8],
+    out: &mut [u8],
+) -> Result<usize, ProvError> {
+    validate_update_name(name)?;
+    out[0..32].copy_from_slice(secret);
+    out[32] = name.len() as u8;
+    out[33..33 + name.len()].copy_from_slice(name);
+    Ok(33 + name.len())
+}
+
+/// Encode an `UpdateRoom` payload. Returns bytes written.
+///
+/// Wire layout: `pubkey(32) | name_len(1) | name(name_len)` — an empty name
+/// clears the room's display name while preserving its role, guest password,
+/// room extras, and every other contact field.
+pub fn encode_update_room(
+    pubkey: &[u8; 32],
+    name: &[u8],
+    out: &mut [u8],
+) -> Result<usize, ProvError> {
+    validate_update_name(name)?;
+    out[0..32].copy_from_slice(pubkey);
+    out[32] = name.len() as u8;
+    out[33..33 + name.len()].copy_from_slice(name);
+    Ok(33 + name.len())
+}
+
 /// Encode an `AddChannel` payload.  Returns bytes written.
 ///
 /// Wire layout: `secret(32) | key_len(1) | primary(1) | name_len(1) | name(name_len)`
@@ -1342,6 +1503,105 @@ pub fn decode_del_contact(payload: &[u8]) -> Result<DelContactPayload, ProvError
     let mut pubkey = [0u8; 32];
     pubkey.copy_from_slice(&payload[0..32]);
     Ok(DelContactPayload { pubkey })
+}
+
+/// Decode an `UpdateContact` payload.
+///
+/// Rejects a zero or unknown `update_flags` byte with
+/// [`ProvError::ContactUpdateFlagsInvalid`], an over-length name with
+/// [`ProvError::NameTooLong`], and non-UTF-8 name bytes with
+/// [`ProvError::NameInvalidUtf8`]. Trailing bytes after the selected fields
+/// are tolerated like every other decoder in this module.
+pub fn decode_update_contact(payload: &[u8]) -> Result<UpdateContactPayload, ProvError> {
+    if payload.len() < 33 {
+        return Err(ProvError::TruncatedPayload);
+    }
+    let mut pubkey = [0u8; 32];
+    pubkey.copy_from_slice(&payload[0..32]);
+    let update_flags = payload[32];
+    let known = CONTACT_UPDATE_TELEMETRY | CONTACT_UPDATE_NAME;
+    if update_flags == 0 || update_flags & !known != 0 {
+        return Err(ProvError::ContactUpdateFlagsInvalid);
+    }
+    let mut off = 33usize;
+    let mut telemetry_enable = false;
+    if update_flags & CONTACT_UPDATE_TELEMETRY != 0 {
+        if payload.len() < off + 1 {
+            return Err(ProvError::TruncatedPayload);
+        }
+        telemetry_enable = payload[off] != 0;
+        off += 1;
+    }
+    let mut display_name = [0u8; MAX_NAME_LEN];
+    let mut display_name_len = 0u8;
+    if update_flags & CONTACT_UPDATE_NAME != 0 {
+        if payload.len() < off + 1 {
+            return Err(ProvError::TruncatedPayload);
+        }
+        let name_len = payload[off] as usize;
+        off += 1;
+        if name_len > MAX_NAME_LEN {
+            return Err(ProvError::NameTooLong);
+        }
+        if payload.len() < off + name_len {
+            return Err(ProvError::TruncatedPayload);
+        }
+        let name = &payload[off..off + name_len];
+        validate_update_name(name)?;
+        display_name[..name_len].copy_from_slice(name);
+        display_name_len = name_len as u8;
+    }
+    Ok(UpdateContactPayload {
+        pubkey,
+        update_flags,
+        telemetry_enable,
+        display_name,
+        display_name_len,
+    })
+}
+
+/// Shared decoder for the `id(32) | name_len(1) | name(name_len)` layout used
+/// by `UPDATE_CHANNEL` and `UPDATE_ROOM`.
+fn decode_update_name_after_id(
+    payload: &[u8],
+) -> Result<([u8; 32], [u8; MAX_NAME_LEN], u8), ProvError> {
+    if payload.len() < 33 {
+        return Err(ProvError::TruncatedPayload);
+    }
+    let mut id = [0u8; 32];
+    id.copy_from_slice(&payload[0..32]);
+    let name_len = payload[32] as usize;
+    if name_len > MAX_NAME_LEN {
+        return Err(ProvError::NameTooLong);
+    }
+    if payload.len() < 33 + name_len {
+        return Err(ProvError::TruncatedPayload);
+    }
+    let name_bytes = &payload[33..33 + name_len];
+    validate_update_name(name_bytes)?;
+    let mut name = [0u8; MAX_NAME_LEN];
+    name[..name_len].copy_from_slice(name_bytes);
+    Ok((id, name, name_len as u8))
+}
+
+/// Decode an `UpdateChannel` payload.
+pub fn decode_update_channel(payload: &[u8]) -> Result<UpdateChannelPayload, ProvError> {
+    let (secret, name, name_len) = decode_update_name_after_id(payload)?;
+    Ok(UpdateChannelPayload {
+        secret,
+        name,
+        name_len,
+    })
+}
+
+/// Decode an `UpdateRoom` payload.
+pub fn decode_update_room(payload: &[u8]) -> Result<UpdateRoomPayload, ProvError> {
+    let (pubkey, name, name_len) = decode_update_name_after_id(payload)?;
+    Ok(UpdateRoomPayload {
+        pubkey,
+        name,
+        name_len,
+    })
 }
 
 /// Decode an `AddChannel` payload.
@@ -1966,6 +2226,237 @@ mod tests {
         assert_eq!(decoded.display_name_len, 0);
     }
 
+    // ── UpdateContact / UpdateChannel / UpdateRoom roundtrip ─────────────────
+
+    #[test]
+    fn update_contact_telemetry_only_roundtrip() {
+        let pubkey = [0xABu8; 32];
+        let mut payload_buf = [0u8; 80];
+        let plen = encode_update_contact(&pubkey, Some(true), None, &mut payload_buf).unwrap();
+        assert_eq!(plen, 34, "pubkey(32) + flags(1) + telemetry(1)");
+
+        let mut frame_buf = [0u8; 128];
+        let n = encode_frame(FRAME_UPDATE_CONTACT, &payload_buf[..plen], &mut frame_buf);
+        let (ft, payload) = decode_frame(&frame_buf[..n]).unwrap();
+        assert_eq!(ft, FRAME_UPDATE_CONTACT);
+
+        let decoded = decode_update_contact(payload).unwrap();
+        assert_eq!(decoded.pubkey, pubkey);
+        assert_eq!(decoded.update_flags, CONTACT_UPDATE_TELEMETRY);
+        assert!(decoded.telemetry_enable);
+        assert_eq!(decoded.display_name_len, 0);
+    }
+
+    #[test]
+    fn update_contact_name_only_roundtrip_and_empty_clear() {
+        let pubkey = [0xACu8; 32];
+        let name = "Alice".as_bytes();
+        let mut payload_buf = [0u8; 80];
+        let plen = encode_update_contact(&pubkey, None, Some(name), &mut payload_buf).unwrap();
+        assert_eq!(plen, 33 + 1 + name.len());
+        let decoded = decode_update_contact(&payload_buf[..plen]).unwrap();
+        assert_eq!(decoded.update_flags, CONTACT_UPDATE_NAME);
+        assert!(!decoded.telemetry_enable, "unselected field defaults false");
+        assert_eq!(decoded.display_name_len, name.len() as u8);
+        assert_eq!(&decoded.display_name[..name.len()], name);
+
+        let plen = encode_update_contact(&pubkey, None, Some(&[]), &mut payload_buf).unwrap();
+        assert_eq!(plen, 34, "empty name still carries the length byte");
+        let decoded = decode_update_contact(&payload_buf[..plen]).unwrap();
+        assert_eq!(
+            decoded.display_name_len, 0,
+            "empty name clears the display name"
+        );
+    }
+
+    #[test]
+    fn update_contact_name_and_telemetry_roundtrip_with_multibyte_utf8() {
+        let pubkey = [0xADu8; 32];
+        let name = "Élodie".as_bytes();
+        let mut payload_buf = [0u8; 80];
+        let plen =
+            encode_update_contact(&pubkey, Some(false), Some(name), &mut payload_buf).unwrap();
+        let decoded = decode_update_contact(&payload_buf[..plen]).unwrap();
+        assert_eq!(
+            decoded.update_flags,
+            CONTACT_UPDATE_TELEMETRY | CONTACT_UPDATE_NAME
+        );
+        assert!(!decoded.telemetry_enable);
+        assert_eq!(decoded.display_name_len, name.len() as u8);
+        assert_eq!(&decoded.display_name[..name.len()], name);
+    }
+
+    #[test]
+    fn update_contact_encode_rejects_empty_update_long_name_and_invalid_utf8() {
+        let pubkey = [0xAEu8; 32];
+        let mut buf = [0u8; 80];
+        assert_eq!(
+            encode_update_contact(&pubkey, None, None, &mut buf),
+            Err(ProvError::ContactUpdateFlagsInvalid)
+        );
+        assert_eq!(
+            encode_update_contact(&pubkey, None, Some(&[b'a'; MAX_NAME_LEN + 1]), &mut buf),
+            Err(ProvError::NameTooLong)
+        );
+        assert_eq!(
+            encode_update_contact(&pubkey, None, Some(&[0xFF, 0xFE]), &mut buf),
+            Err(ProvError::NameInvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn update_contact_decode_rejects_bad_flags_truncation_and_bad_name() {
+        let pubkey = [0xAFu8; 32];
+        assert_eq!(
+            decode_update_contact(&[0u8; 32]),
+            Err(ProvError::TruncatedPayload)
+        );
+
+        let mut zero_flags = [0u8; 33];
+        zero_flags[..32].copy_from_slice(&pubkey);
+        zero_flags[32] = 0;
+        assert_eq!(
+            decode_update_contact(&zero_flags),
+            Err(ProvError::ContactUpdateFlagsInvalid)
+        );
+        let mut unknown_flag = zero_flags;
+        unknown_flag[32] = 0x04;
+        assert_eq!(
+            decode_update_contact(&unknown_flag),
+            Err(ProvError::ContactUpdateFlagsInvalid)
+        );
+
+        let mut telemetry_missing = [0u8; 33];
+        telemetry_missing[..32].copy_from_slice(&pubkey);
+        telemetry_missing[32] = CONTACT_UPDATE_TELEMETRY;
+        assert_eq!(
+            decode_update_contact(&telemetry_missing),
+            Err(ProvError::TruncatedPayload)
+        );
+
+        let mut too_long = Vec::new();
+        too_long.extend_from_slice(&pubkey);
+        too_long.push(CONTACT_UPDATE_NAME);
+        too_long.push((MAX_NAME_LEN + 1) as u8);
+        too_long.extend_from_slice(&[b'a'; MAX_NAME_LEN + 1]);
+        assert_eq!(
+            decode_update_contact(&too_long),
+            Err(ProvError::NameTooLong)
+        );
+
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(&pubkey);
+        bad_utf8.push(CONTACT_UPDATE_NAME);
+        bad_utf8.push(2);
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(
+            decode_update_contact(&bad_utf8),
+            Err(ProvError::NameInvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn update_channel_roundtrip_and_empty_clear() {
+        let secret = [0x6Du8; 32];
+        let name = b"family";
+        let mut payload_buf = [0u8; 80];
+        let plen = encode_update_channel(&secret, name, &mut payload_buf).unwrap();
+        assert_eq!(plen, 33 + name.len());
+        let decoded = decode_update_channel(&payload_buf[..plen]).unwrap();
+        assert_eq!(decoded.secret, secret);
+        assert_eq!(decoded.name_len, name.len() as u8);
+        assert_eq!(&decoded.name[..name.len()], name);
+
+        let plen = encode_update_channel(&secret, &[], &mut payload_buf).unwrap();
+        assert_eq!(plen, 33);
+        let decoded = decode_update_channel(&payload_buf[..plen]).unwrap();
+        assert_eq!(decoded.name_len, 0);
+    }
+
+    #[test]
+    fn update_channel_rejects_truncation_bad_length_and_bad_utf8() {
+        assert_eq!(
+            decode_update_channel(&[0u8; 32]),
+            Err(ProvError::TruncatedPayload)
+        );
+        let mut bad_len = vec![0u8; 33];
+        bad_len[32] = (MAX_NAME_LEN + 1) as u8;
+        assert_eq!(decode_update_channel(&bad_len), Err(ProvError::NameTooLong));
+        let mut bad_utf8 = vec![0u8; 35];
+        bad_utf8[32] = 2;
+        bad_utf8[33] = 0xFF;
+        bad_utf8[34] = 0xFE;
+        assert_eq!(
+            decode_update_channel(&bad_utf8),
+            Err(ProvError::NameInvalidUtf8)
+        );
+        assert_eq!(
+            encode_update_channel(&[0u8; 32], &[0xFF], &mut [0u8; 40]),
+            Err(ProvError::NameInvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn update_room_roundtrip_and_empty_clear() {
+        let pubkey = [0x77u8; 32];
+        let name = b"Lobby";
+        let mut payload_buf = [0u8; 80];
+        let plen = encode_update_room(&pubkey, name, &mut payload_buf).unwrap();
+        assert_eq!(plen, 33 + name.len());
+        let decoded = decode_update_room(&payload_buf[..plen]).unwrap();
+        assert_eq!(decoded.pubkey, pubkey);
+        assert_eq!(decoded.name_len, name.len() as u8);
+        assert_eq!(&decoded.name[..name.len()], name);
+
+        let plen = encode_update_room(&pubkey, &[], &mut payload_buf).unwrap();
+        assert_eq!(plen, 33);
+        assert_eq!(
+            decode_update_room(&payload_buf[..plen]).unwrap().name_len,
+            0
+        );
+    }
+
+    #[test]
+    fn update_room_rejects_truncation_bad_length_and_bad_utf8() {
+        assert_eq!(
+            decode_update_room(&[0u8; 32]),
+            Err(ProvError::TruncatedPayload)
+        );
+        let mut bad_len = vec![0u8; 33];
+        bad_len[32] = (MAX_NAME_LEN + 1) as u8;
+        assert_eq!(decode_update_room(&bad_len), Err(ProvError::NameTooLong));
+        let mut bad_utf8 = vec![0u8; 35];
+        bad_utf8[32] = 2;
+        bad_utf8[33] = 0xFF;
+        bad_utf8[34] = 0xFE;
+        assert_eq!(
+            decode_update_room(&bad_utf8),
+            Err(ProvError::NameInvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn update_frame_ids_are_new_and_distinct() {
+        assert_eq!(FRAME_UPDATE_CONTACT, 0x12);
+        assert_eq!(FRAME_UPDATE_CHANNEL, 0x24);
+        assert_eq!(FRAME_UPDATE_ROOM, 0x25);
+        for (a, b) in [
+            (FRAME_UPDATE_CONTACT, FRAME_ADD_CONTACT),
+            (FRAME_UPDATE_CONTACT, FRAME_DEL_CONTACT),
+            (FRAME_UPDATE_CHANNEL, FRAME_ADD_CHANNEL),
+            (FRAME_UPDATE_CHANNEL, FRAME_DEL_CHANNEL),
+            (FRAME_UPDATE_CHANNEL, FRAME_ADD_ROOM),
+            (FRAME_UPDATE_CHANNEL, FRAME_DEL_ROOM),
+            (FRAME_UPDATE_ROOM, FRAME_ADD_ROOM),
+            (FRAME_UPDATE_ROOM, FRAME_DEL_ROOM),
+            (FRAME_UPDATE_ROOM, FRAME_UPDATE_CHANNEL),
+        ] {
+            assert_ne!(a, b);
+        }
+        assert_ne!(FRAME_UPDATE_CONTACT, 0x30);
+        assert_ne!(FRAME_UPDATE_CONTACT, 0x60);
+    }
+
     // ── AddChannel roundtrip ─────────────────────────────────────────────────
 
     #[test]
@@ -2239,10 +2730,13 @@ mod tests {
             FRAME_QUERY_DEVICE_INFO,
             FRAME_ADD_CONTACT,
             FRAME_DEL_CONTACT,
+            FRAME_UPDATE_CONTACT,
             FRAME_ADD_CHANNEL,
             FRAME_DEL_CHANNEL,
             FRAME_ADD_ROOM,
             FRAME_DEL_ROOM,
+            FRAME_UPDATE_CHANNEL,
+            FRAME_UPDATE_ROOM,
             FRAME_SET_NOTIF_DEFAULTS,
             FRAME_SET_PIN,
             FRAME_SET_DEVICE_NAME,
@@ -2934,10 +3428,13 @@ mod tests {
             FRAME_QUERY_REGION,
             FRAME_ADD_CONTACT,
             FRAME_DEL_CONTACT,
+            FRAME_UPDATE_CONTACT,
             FRAME_ADD_CHANNEL,
             FRAME_DEL_CHANNEL,
             FRAME_ADD_ROOM,
             FRAME_DEL_ROOM,
+            FRAME_UPDATE_CHANNEL,
+            FRAME_UPDATE_ROOM,
             FRAME_SET_NOTIF_DEFAULTS,
             FRAME_SET_PIN,
             FRAME_SET_DEVICE_NAME,
@@ -3200,10 +3697,13 @@ mod tests {
             FRAME_QUERY_ROOMS,
             FRAME_ADD_CONTACT,
             FRAME_DEL_CONTACT,
+            FRAME_UPDATE_CONTACT,
             FRAME_ADD_CHANNEL,
             FRAME_DEL_CHANNEL,
             FRAME_ADD_ROOM,
             FRAME_DEL_ROOM,
+            FRAME_UPDATE_CHANNEL,
+            FRAME_UPDATE_ROOM,
             FRAME_SET_NOTIF_DEFAULTS,
             FRAME_SET_PIN,
             FRAME_SET_DEVICE_NAME,

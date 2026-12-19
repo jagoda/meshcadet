@@ -37,6 +37,7 @@ use protocol::provisioning::{
     FRAME_DEL_CHANNEL, FRAME_DEL_CONTACT, FRAME_DEL_ROOM, FRAME_QUERY_CHANNELS,
     FRAME_QUERY_CONTACTS, FRAME_QUERY_DEVICE_INFO, FRAME_QUERY_NOTIF_DEFAULTS, FRAME_QUERY_REGION,
     FRAME_QUERY_ROOMS, FRAME_QUERY_STATUS,
+    FRAME_UPDATE_CHANNEL, FRAME_UPDATE_CONTACT, FRAME_UPDATE_ROOM,
     FRAME_RSP_CHANNEL, FRAME_RSP_CHANNELS_DONE, FRAME_RSP_CONTACT, FRAME_RSP_CONTACTS_DONE,
     FRAME_RSP_DEVICE_INFO, FRAME_RSP_ERROR, FRAME_RSP_IDENTITY, FRAME_RSP_NOTIF_DEFAULTS,
     FRAME_RSP_OK, FRAME_RSP_REGION, FRAME_RSP_STATUS,
@@ -57,6 +58,9 @@ use firmware_core::device_info;
 use firmware_core::notif_admin;
 use firmware_core::region_admin::{self, QueryRegionOutcome, SetRegionOutcome};
 use firmware_core::room_admin::{self, AddRoomOutcome, DelRoomOutcome};
+use firmware_core::update_admin::{
+    self, UpdateChannelOutcome, UpdateContactOutcome, UpdateRoomOutcome,
+};
 
 use crate::config_store::{
     Channel, ChannelListFull, ChannelNotFound, ChannelUpsert, Contact, NotifDefaults,
@@ -464,6 +468,34 @@ fn process_frame(
             }
         }
 
+        // ── UPDATE_CONTACT ───────────────────────────────────────────────────
+        // In-place update of an existing staged contact (telemetry and/or
+        // display name); unselected fields and the contact's slot/role are
+        // preserved. Decode/mutate logic is shared with admin_server via
+        // firmware_core::update_admin. Staged like ADD/DEL_CONTACT — persisted
+        // only on COMMIT_PROVISIONING.
+        FRAME_UPDATE_CONTACT => {
+            match update_admin::handle_update_contact(staging, payload) {
+                UpdateContactOutcome::Updated { applied, .. }
+                | UpdateContactOutcome::Unchanged(applied) => {
+                    log::info!(
+                        "prov_server: UPDATE_CONTACT pub_hash=0x{:02x} telemetry={:?} name_len={:?}",
+                        applied.pubkey[0],
+                        applied.telemetry_enable,
+                        applied.display_name_len,
+                    );
+                    send_ok(out)?;
+                }
+                UpdateContactOutcome::NotFound => {
+                    return send_error(out, err::CONTACT_NOT_FOUND, b"contact not found");
+                }
+                UpdateContactOutcome::DecodeError => {
+                    log::warn!("prov_server: UPDATE_CONTACT decode error");
+                    return send_error(out, err::DECODE_ERROR, b"update_contact decode error");
+                }
+            }
+        }
+
         // ── DEL_CONTACT ──────────────────────────────────────────────────────
         FRAME_DEL_CONTACT => {
             match decode_del_contact(payload) {
@@ -484,6 +516,26 @@ fn process_frame(
                 Err(e) => {
                     log::warn!("prov_server: DEL_CONTACT decode: {:?}", e);
                     return send_error(out, err::DECODE_ERROR, b"del_contact decode error");
+                }
+            }
+        }
+
+        // ── UPDATE_CHANNEL ───────────────────────────────────────────────────
+        // Rename an existing staged channel by its full 32-byte secret; the
+        // secret, key_len, and primary/default flag are preserved.
+        FRAME_UPDATE_CHANNEL => {
+            match update_admin::handle_update_channel(staging, payload) {
+                UpdateChannelOutcome::Updated { name_len, .. }
+                | UpdateChannelOutcome::Unchanged { name_len, .. } => {
+                    log::info!("prov_server: UPDATE_CHANNEL name_len={}", name_len);
+                    send_ok(out)?;
+                }
+                UpdateChannelOutcome::NotFound => {
+                    return send_error(out, err::CHANNEL_NOT_FOUND, b"channel not found");
+                }
+                UpdateChannelOutcome::DecodeError => {
+                    log::warn!("prov_server: UPDATE_CHANNEL decode error");
+                    return send_error(out, err::DECODE_ERROR, b"update_channel decode error");
                 }
             }
         }
@@ -675,6 +727,30 @@ fn process_frame(
                 AddRoomOutcome::DecodeError => {
                     log::warn!("prov_server: ADD_ROOM decode error");
                     return send_error(out, err::DECODE_ERROR, b"add_room decode error");
+                }
+            }
+        }
+
+        // ── UPDATE_ROOM ──────────────────────────────────────────────────────
+        // Rename an existing staged room contact by pubkey; role, guest
+        // password, learned extras, and every other field are preserved.
+        FRAME_UPDATE_ROOM => {
+            match update_admin::handle_update_room(staging, payload) {
+                UpdateRoomOutcome::Updated { pubkey, name_len, .. }
+                | UpdateRoomOutcome::Unchanged { pubkey, name_len } => {
+                    log::info!(
+                        "prov_server: UPDATE_ROOM pub_hash=0x{:02x} name_len={}",
+                        pubkey[0],
+                        name_len,
+                    );
+                    send_ok(out)?;
+                }
+                UpdateRoomOutcome::NotFound => {
+                    return send_error(out, err::CONTACT_NOT_FOUND, b"room not found");
+                }
+                UpdateRoomOutcome::DecodeError => {
+                    log::warn!("prov_server: UPDATE_ROOM decode error");
+                    return send_error(out, err::DECODE_ERROR, b"update_room decode error");
                 }
             }
         }
