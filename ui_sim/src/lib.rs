@@ -44,6 +44,16 @@
 //! `Text`/`animate` features already proven by every other themed screen) —
 //! it isolates exactly the one previously-unproven mechanism this crate
 //! exists to de-risk: images through the inline macro, primary AND fallback.
+//!
+//! # Deterministic host rendering
+//!
+//! Every Slint `Platform` installed by this crate overrides
+//! `cursor_flash_cycle()` to return `Duration::ZERO`. Slint's default
+//! 1000 ms cycle toggles a focused `TextInput` caret every 500 ms of
+//! wall-clock time, so pixel comparisons across a sleep (and the golden
+//! framebuffer gate) could otherwise catch the caret in opposite blink
+//! phases on identical markup. Disabling the cycle leaves the caret steadily
+//! visible; the firmware's own platform keeps Slint's default blink.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -354,6 +364,10 @@ impl Platform for HostSimPlatform {
 
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
     }
 }
 

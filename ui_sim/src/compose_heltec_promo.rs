@@ -86,7 +86,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use firmware_core::ui::compose::{osk_key_action, ComposeSendLatch, OskKeyAction};
 use protocol::emoji::{EMOJI_CATEGORIES, EMOJI_TABLE};
@@ -229,8 +229,12 @@ impl Platform for ComposeHeltecPromoPlatform {
         Ok(self.window.clone())
     }
 
-    fn duration_since_start(&self) -> std::time::Duration {
+    fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
     }
 }
 

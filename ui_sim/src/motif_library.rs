@@ -91,6 +91,10 @@ impl Platform for MotifLibraryPlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One rendered frame of the motif library, at whatever `send_trigger`/
@@ -271,6 +275,10 @@ impl Platform for SpaceBackdropPlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One rendered frame of the `SpaceBackdrop`/`PlanetHorizon` demo scene.
@@ -388,6 +396,10 @@ impl Platform for BackdropHandoffPlatform {
 
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
     }
 }
 

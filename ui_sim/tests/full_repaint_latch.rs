@@ -55,6 +55,10 @@ impl Platform for ProbePlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Counts the scanlines Slint actually asked to flush.
