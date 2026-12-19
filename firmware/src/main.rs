@@ -310,6 +310,15 @@ static BATTERY_STATUS: std::sync::Mutex<battery::BatteryStatus> =
 static ROOM_CLOCK_SOURCE: std::sync::Mutex<room_session::ClockSource> =
     std::sync::Mutex::new(room_session::ClockSource::None);
 
+/// Shared runtime allowlist + telemetry policy. The dispatcher loop consults
+/// this under its mutex on every inbound DM/REQ/UI-send path; `admin_server`
+/// receives `&POLICY` at spawn and `FRAME_UPDATE_CONTACT` updates an existing
+/// contact's telemetry flag here immediately (before replying `RSP_OK`), so a
+/// telemetry toggle takes effect on air without a reboot. The contact set
+/// itself is still populated once at boot — adding/removing contacts remains
+/// boot-deferred.
+static POLICY: std::sync::Mutex<PolicyFilter> = std::sync::Mutex::new(PolicyFilter::new());
+
 #[cfg(not(feature = "board-heltec-v4"))]
 use battery::BatteryDriver;
 use firmware_core::board::Role;
@@ -990,21 +999,20 @@ fn run() -> anyhow::Result<()> {
         hex_full(&identity.pubkey),
     );
 
-    // 2.5. Policy filter
-    let mut policy = PolicyFilter::new();
+    // 2.5. Policy filter (shared `static POLICY`; see its doc above)
 
     // Pubkey-hash (`Contact::pub_hash`, i.e. `pubkey[0]`) → display name, for
     // every provisioned contact — including room-server contacts and the
     // OTHER room members a room push's `author_pubkey_prefix` might identify
     // (see `handle_room_push_frame`'s use below). Populated alongside
-    // `policy` in the contact-provisioning loop and kept in this scope
+    // `POLICY` in the contact-provisioning loop and kept in this scope
     // (unlike `provisioned_config`, which is moved into the admin_server
     // thread) so the dispatch loop can still resolve a room post's sender
     // name after that move. Deliberately a lookup table snapshot, not a live
-    // handle back into `provisioned_config` — a runtime ADD_ROOM/DEL_ROOM
-    // contact edit (admin/provisioning server) won't retroactively update an
-    // already-decoded sender name, matching how `policy` itself is already a
-    // boot-time snapshot with the same limitation.
+    // handle back into `provisioned_config` — a runtime contact/room rename
+    // (admin/provisioning server) won't retroactively update an already-
+    // decoded sender name until reboot; only telemetry updates are live via
+    // `POLICY`.
     let mut contact_display_names: std::collections::HashMap<u8, String> =
         std::collections::HashMap::new();
 
@@ -1575,10 +1583,13 @@ fn run() -> anyhow::Result<()> {
                         let mut room_channel_items: Vec<ui::screens::contact_list::ChannelItem> =
                             Vec::new();
                         for i in 0..n {
-                            policy.add_contact(
-                                &cfg.contacts[i].pubkey,
-                                cfg.contacts[i].telemetry_enable,
-                            );
+                            POLICY
+                                .lock()
+                                .expect("POLICY mutex poisoned on boot")
+                                .add_contact(
+                                    &cfg.contacts[i].pubkey,
+                                    cfg.contacts[i].telemetry_enable,
+                                );
                             let hash = cfg.contacts[i].pub_hash();
                             // Clamp against the backing array (defense in depth):
                             // `deserialize_config_checked` already rejects a blob
@@ -1850,7 +1861,7 @@ fn run() -> anyhow::Result<()> {
     log::info!(
         "channels: {} on air (HIL), policy contacts={}",
         channel_set.len(),
-        policy.contact_count(),
+        POLICY.lock().expect("POLICY mutex poisoned").contact_count(),
     );
 
     // The operator's only view of the set: enumerate every provisioned channel
@@ -1870,7 +1881,7 @@ fn run() -> anyhow::Result<()> {
         if channel_set.is_empty() {
             log::info!(
                 "channels: none provisioned — GRP_TXT disabled, policy contacts={}",
-                policy.contact_count(),
+                POLICY.lock().expect("POLICY mutex poisoned").contact_count(),
             );
         } else {
             let mut line = format!("channels: {} provisioned (", channel_set.len());
@@ -1891,7 +1902,10 @@ fn run() -> anyhow::Result<()> {
                     line.push_str(" [default]");
                 }
             }
-            line.push_str(&format!("), policy contacts={}", policy.contact_count()));
+            line.push_str(&format!(
+                "), policy contacts={}",
+                POLICY.lock().expect("POLICY mutex poisoned").contact_count()
+            ));
             log::info!("{line}");
 
             let keys: Vec<&ChannelKey> = channel_set.iter().collect();
@@ -1920,7 +1934,10 @@ fn run() -> anyhow::Result<()> {
     //   production → loaded from NVS provisioned config (set by admin CLI)
     #[cfg(feature = "hil")]
     {
-        policy.add_contact(&peer_pubkey, true); // HIL: telemetry enabled for GPS test
+        POLICY
+            .lock()
+            .expect("POLICY mutex poisoned")
+            .add_contact(&peer_pubkey, true); // HIL: telemetry enabled for GPS test
         log::info!(
             "policy: HIL allowlist — 1 contact (peer pub_hash=0x{:02x}, telemetry=true)",
             peer_pubkey[0],
@@ -2348,6 +2365,7 @@ fn run() -> anyhow::Result<()> {
                     &HISTORY,
                     &GPS_STATUS,
                     &BATTERY_STATUS,
+                    &POLICY,
                     identity_for_admin,
                     Box::new(provisioned_config),
                     nvs_for_parent,
@@ -3523,10 +3541,17 @@ fn run() -> anyhow::Result<()> {
                     let battery_snapshot = battery.status();
                     {
                         let mut ui_events: Vec<ui::UiEvent> = Vec::new();
+                        let policy_guard = match POLICY.lock() {
+                            Ok(guard) => guard,
+                            Err(e) => {
+                                log::warn!("POLICY mutex poisoned — using recovered runtime policy");
+                                e.into_inner()
+                            }
+                        };
                         on_receive(
                             &frame_buf[..n],
                             &identity,
-                            &policy,
+                            &policy_guard,
                             &channel_set,
                             &mut outstanding,
                             &mut txq,
@@ -3790,8 +3815,13 @@ fn run() -> anyhow::Result<()> {
                 match cmd {
                     ui::UiCommand::SendDm { to_hash, text } => {
                         // Resolve contact pubkey by 1-byte hash; unknown hashes are silently
-                        // dropped — allowlist-only policy.
-                        match policy.contact_pubkey(to_hash) {
+                        // dropped — allowlist-only policy. Copy the pubkey out so the
+                        // shared POLICY mutex is not held across the send path.
+                        let contact_pubkey = match POLICY.lock() {
+                            Ok(guard) => guard.contact_pubkey(to_hash).copied(),
+                            Err(e) => e.into_inner().contact_pubkey(to_hash).copied(),
+                        };
+                        match contact_pubkey {
                             None => log::warn!(
                                 "UI send DM: unknown contact 0x{:02x} — not in allowlist",
                                 to_hash,
@@ -3807,7 +3837,7 @@ fn run() -> anyhow::Result<()> {
                                 let Some(scope) = region_emission(&region_scope, "UI DM") else {
                                     if let Some((_, ack)) = build_ui_dm(
                                         now, tx_epoch_base, &identity,
-                                        contact_pubkey, to_hash,
+                                        &contact_pubkey, to_hash,
                                         text.as_bytes(), None, &mut frame_buf,
                                     ) {
                                         send_ui_event(
@@ -3821,7 +3851,7 @@ fn run() -> anyhow::Result<()> {
                                 };
                                 match build_ui_dm(
                                     now, tx_epoch_base, &identity,
-                                    contact_pubkey, to_hash,
+                                    &contact_pubkey, to_hash,
                                     text.as_bytes(), scope, &mut frame_buf,
                                 ) {
                                     Some((n, ack)) => {

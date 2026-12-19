@@ -653,6 +653,57 @@ fn build_vectors() -> Vec<Vector> {
         ));
     }
     {
+        let pubkey = [0xB1u8; 32];
+        let mut buf = [0u8; 80];
+        let plen = encode_update_contact(&pubkey, Some(true), None, &mut buf)
+            .expect("golden generator: update_contact telemetry encode");
+        v.push(encode_vector(
+            "update_contact_telemetry_only",
+            "update_contact",
+            FRAME_UPDATE_CONTACT,
+            &buf[..plen],
+            Json::Obj(vec![
+                ("pubkey", hexj(&pubkey)),
+                ("telemetry_enable", b(true)),
+            ]),
+        ));
+    }
+    {
+        let pubkey = [0xB2u8; 32];
+        let name = b"Alice Renamed";
+        let mut buf = [0u8; 80];
+        let plen = encode_update_contact(&pubkey, None, Some(name), &mut buf)
+            .expect("golden generator: update_contact name encode");
+        v.push(encode_vector(
+            "update_contact_name_only",
+            "update_contact",
+            FRAME_UPDATE_CONTACT,
+            &buf[..plen],
+            Json::Obj(vec![
+                ("pubkey", hexj(&pubkey)),
+                ("name", s(std::str::from_utf8(name).unwrap())),
+            ]),
+        ));
+    }
+    {
+        let pubkey = [0xB3u8; 32];
+        let name = b"Bob";
+        let mut buf = [0u8; 80];
+        let plen = encode_update_contact(&pubkey, Some(false), Some(name), &mut buf)
+            .expect("golden generator: update_contact both encode");
+        v.push(encode_vector(
+            "update_contact_name_and_telemetry",
+            "update_contact",
+            FRAME_UPDATE_CONTACT,
+            &buf[..plen],
+            Json::Obj(vec![
+                ("pubkey", hexj(&pubkey)),
+                ("telemetry_enable", b(false)),
+                ("name", s(std::str::from_utf8(name).unwrap())),
+            ]),
+        ));
+    }
+    {
         let secret = [0x6Du8; 32];
         let name = b"family";
         let mut buf = [0u8; 70];
@@ -666,6 +717,23 @@ fn build_vectors() -> Vec<Vector> {
                 ("secret", hexj(&secret)),
                 ("key_len", n(32)),
                 ("primary", b(true)),
+                ("name", s(std::str::from_utf8(name).unwrap())),
+            ]),
+        ));
+    }
+    {
+        let secret = [0x6Du8; 32];
+        let name = b"family-renamed";
+        let mut buf = [0u8; 80];
+        let plen = encode_update_channel(&secret, name, &mut buf)
+            .expect("golden generator: update_channel encode");
+        v.push(encode_vector(
+            "update_channel_rename",
+            "update_channel",
+            FRAME_UPDATE_CHANNEL,
+            &buf[..plen],
+            Json::Obj(vec![
+                ("secret", hexj(&secret)),
                 ("name", s(std::str::from_utf8(name).unwrap())),
             ]),
         ));
@@ -745,6 +813,36 @@ fn build_vectors() -> Vec<Vector> {
             FRAME_DEL_ROOM,
             &buf[..plen],
             Json::Obj(vec![("pubkey", hexj(&pubkey))]),
+        ));
+    }
+    {
+        let pubkey = [0x5Eu8; 32];
+        let name = b"Lobby Renamed";
+        let mut buf = [0u8; 80];
+        let plen = encode_update_room(&pubkey, name, &mut buf)
+            .expect("golden generator: update_room encode");
+        v.push(encode_vector(
+            "update_room_rename",
+            "update_room",
+            FRAME_UPDATE_ROOM,
+            &buf[..plen],
+            Json::Obj(vec![
+                ("pubkey", hexj(&pubkey)),
+                ("name", s(std::str::from_utf8(name).unwrap())),
+            ]),
+        ));
+    }
+    {
+        let pubkey = [0x5Fu8; 32];
+        let mut buf = [0u8; 80];
+        let plen = encode_update_room(&pubkey, &[], &mut buf)
+            .expect("golden generator: update_room clear encode");
+        v.push(encode_vector(
+            "update_room_clear_name",
+            "update_room",
+            FRAME_UPDATE_ROOM,
+            &buf[..plen],
+            Json::Obj(vec![("pubkey", hexj(&pubkey)), ("name", s(""))]),
         ));
     }
     {

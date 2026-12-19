@@ -115,6 +115,18 @@ export const FRAME_QUERY_NOTIF_DEFAULTS = 0x09;
 
 export const FRAME_ADD_CONTACT = 0x10;
 export const FRAME_DEL_CONTACT = 0x11;
+/**
+ * Update an existing contact in place, keyed by pubkey. Payload:
+ * `pubkey(32) | update_flags(1) | [telemetry(1)] | [name_len(1) | name(N)]`
+ * where `update_flags` selects any combination of `CONTACT_UPDATE_TELEMETRY`
+ * and `CONTACT_UPDATE_NAME`; unselected fields are preserved. Mirrors
+ * `protocol::provisioning::FRAME_UPDATE_CONTACT`.
+ */
+export const FRAME_UPDATE_CONTACT = 0x12;
+/** `update_flags` bit: apply the telemetry byte. */
+export const CONTACT_UPDATE_TELEMETRY = 0x01;
+/** `update_flags` bit: apply the length-prefixed display name (empty clears). */
+export const CONTACT_UPDATE_NAME = 0x02;
 
 export const FRAME_ADD_CHANNEL = 0x20;
 export const FRAME_DEL_CHANNEL = 0x21;
@@ -127,6 +139,19 @@ export const FRAME_DEL_CHANNEL = 0x21;
 export const FRAME_ADD_ROOM = 0x22;
 /** Delete a room-server contact (its contact entry AND room extras) by pubkey. */
 export const FRAME_DEL_ROOM = 0x23;
+/**
+ * Rename an existing channel in place by full 32-byte secret. Payload:
+ * `secret(32) | name_len(1) | name(N)` — empty name clears; key/key_len/default
+ * flag preserved. Mirrors `protocol::provisioning::FRAME_UPDATE_CHANNEL`.
+ */
+export const FRAME_UPDATE_CHANNEL = 0x24;
+/**
+ * Rename an existing room-server contact in place by pubkey. Payload:
+ * `pubkey(32) | name_len(1) | name(N)` — empty name clears; role, guest
+ * password, and room extras preserved. Mirrors
+ * `protocol::provisioning::FRAME_UPDATE_ROOM`.
+ */
+export const FRAME_UPDATE_ROOM = 0x25;
 
 /** Max room guest-password length this codec will encode (NUL byte included on the Rust side). */
 export const MAX_ROOM_PASSWORD_LEN = 16;
@@ -449,6 +474,51 @@ export function encodeAddContact(pubkey, telemetryEnable, name) {
 }
 
 /**
+ * Encode an `UpdateContact` payload. `telemetryEnable` and `name` are
+ * independent optional fields: `undefined`/`null` omits that field (device
+ * preserves it), while an empty `name` string is present and clears the
+ * stored display name. At least one field must be provided.
+ *
+ * Wire layout: `pubkey(32) | update_flags(1) | [telemetry(1)] |
+ * [name_len(1) | name(name_len)]`. Unlike `encodeAddContact`, an over-length
+ * name throws rather than truncating — the Rust update encoder/decoder rejects
+ * it, so the browser must refuse instead of silently sending a different name.
+ */
+export function encodeUpdateContact(pubkey, telemetryEnable, name) {
+  const hasTelemetry = telemetryEnable !== undefined && telemetryEnable !== null;
+  const hasName = name !== undefined && name !== null;
+  if (!hasTelemetry && !hasName) {
+    throw new Error("encodeUpdateContact: at least one of telemetryEnable or name must be provided");
+  }
+  let flags = 0;
+  let nameBytes = null;
+  if (hasTelemetry) flags |= CONTACT_UPDATE_TELEMETRY;
+  if (hasName) {
+    nameBytes = encodeUtf8(name);
+    if (nameBytes.length > MAX_NAME_LEN) {
+      throw new Error(
+        `encodeUpdateContact: contact name must be at most ${MAX_NAME_LEN} bytes (UTF-8); got ${nameBytes.length} bytes`
+      );
+    }
+    flags |= CONTACT_UPDATE_NAME;
+  }
+  const out = new Uint8Array(33 + (hasTelemetry ? 1 : 0) + (hasName ? 1 + nameBytes.length : 0));
+  out.set(pubkey.subarray(0, 32), 0);
+  out[32] = flags;
+  let off = 33;
+  if (hasTelemetry) {
+    out[off] = telemetryEnable ? 1 : 0;
+    off += 1;
+  }
+  if (hasName) {
+    out[off] = nameBytes.length;
+    off += 1;
+    out.set(nameBytes, off);
+  }
+  return out;
+}
+
+/**
  * Encode a `QueryAdvert` payload. Wire layout: `host_unix_time(4 LE)`.
  * `hostUnixTime` is the BROWSER's current wall-clock unix time (seconds) —
  * the device has no RTC of its own and stamps the returned card with this
@@ -483,6 +553,26 @@ export function encodeDelChannel(secret) {
   return secret.slice(0, 32);
 }
 
+/**
+ * Encode an `UpdateChannel` payload. Wire layout:
+ * `secret(32) | name_len(1) | name(name_len)` — empty name clears; the key,
+ * key_len, and default flag are preserved. Over-length names throw (mirrors
+ * the Rust update encoder/decoder's byte check).
+ */
+export function encodeUpdateChannel(secret, name) {
+  const nameBytes = encodeUtf8(name ?? "");
+  if (nameBytes.length > MAX_NAME_LEN) {
+    throw new Error(
+      `encodeUpdateChannel: channel name must be at most ${MAX_NAME_LEN} bytes (UTF-8); got ${nameBytes.length} bytes`
+    );
+  }
+  const out = new Uint8Array(33 + nameBytes.length);
+  out.set(secret.subarray(0, 32), 0);
+  out[32] = nameBytes.length;
+  out.set(nameBytes, 33);
+  return out;
+}
+
 /** Wire layout: `pubkey(32) | guest_password_len(1) | guest_password(N) | name_len(1) | name(M)` */
 export function encodeAddRoom(pubkey, guestPassword, name) {
   const pwBytes = encodeUtf8(guestPassword).subarray(0, MAX_ROOM_PASSWORD_LEN);
@@ -499,6 +589,26 @@ export function encodeAddRoom(pubkey, guestPassword, name) {
 /** Wire layout: `pubkey(32)` — identical shape to `encodeDelContact`. */
 export function encodeDelRoom(pubkey) {
   return encodeDelContact(pubkey);
+}
+
+/**
+ * Encode an `UpdateRoom` payload. Wire layout:
+ * `pubkey(32) | name_len(1) | name(name_len)` — empty name clears; role,
+ * guest password, and learned room extras are preserved. Over-length names
+ * throw (mirrors the Rust update encoder/decoder's byte check).
+ */
+export function encodeUpdateRoom(pubkey, name) {
+  const nameBytes = encodeUtf8(name ?? "");
+  if (nameBytes.length > MAX_NAME_LEN) {
+    throw new Error(
+      `encodeUpdateRoom: room name must be at most ${MAX_NAME_LEN} bytes (UTF-8); got ${nameBytes.length} bytes`
+    );
+  }
+  const out = new Uint8Array(33 + nameBytes.length);
+  out.set(pubkey.subarray(0, 32), 0);
+  out[32] = nameBytes.length;
+  out.set(nameBytes, 33);
+  return out;
 }
 
 /** Wire layout: `visual(1) | audible(1)` */
