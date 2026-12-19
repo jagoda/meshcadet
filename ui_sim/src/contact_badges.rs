@@ -151,6 +151,10 @@ impl Platform for ContactBadgesPlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One rendered frame of the two badge rigs (row badge at `(8, 8)`..`(28,

@@ -92,6 +92,10 @@ impl Platform for ComposeSendPlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One rendered frame of the compose Send button, at whatever `has_draft`/

@@ -176,6 +176,10 @@ impl Platform for PinEntryPortraitPlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Render rig for the portrait PIN-entry pad.

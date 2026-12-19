@@ -109,7 +109,11 @@ fn picker_swaps_the_osk_band_and_inserts_on_a_cell_tap() {
     );
 
     // Let the shared component's 200 ms reveal fade settle before sampling.
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Deliberately sleep past Slint's default 500 ms caret-blink toggle too:
+    // the host rig platform disables the blink cycle (`cursor_flash_cycle`
+    // returns `Duration::ZERO`), so the draft-strip pixel comparison below
+    // must not depend on which side of a blink boundary this lands on.
+    std::thread::sleep(std::time::Duration::from_millis(600));
     let open = frame.render();
 
     // The OSK is gone and the picker's active tab is in its row.

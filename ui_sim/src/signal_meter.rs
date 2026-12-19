@@ -89,6 +89,10 @@ impl Platform for SignalMeterPlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One rendered frame of the six-level `SignalMeter` row.

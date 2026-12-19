@@ -106,6 +106,10 @@ impl Platform for PerfProfilePlatform {
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
     }
+
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// One frame's redraw-scope measurement: how many lines Slint's renderer
