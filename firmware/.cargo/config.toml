@@ -77,6 +77,15 @@ build-std = ["std", "panic_abort"]
 MCU = "esp32s3"
 # ESP-IDF release pinned at bring-up (e.g. "v5.2.2").
 ESP_IDF_VERSION = "v5.2.2"
+# ── Workspace root for embuild / esp-idf-sys ─────────────────────────────────
+# embuild's workspace_dir() guesses the workspace root by popping 6 parent
+# components from OUT_DIR (5 when HOST == TARGET) for a cross build. Cargo
+# 1.100's new build-dir layout (and custom target dirs) change that depth,
+# landing on firmware/target instead of firmware/ — so esp-idf-sys silently
+# misses firmware/sdkconfig.defaults and drops the repo's required settings
+# (FreeRTOS run-time stats, PSRAM, power management, partition layout, ...).
+# Pinning it here bypasses the fragile OUT_DIR parent-pop heuristic.
+CARGO_WORKSPACE_DIR = { value = "", relative = true }
 # ── Slint software-renderer font embedding ───────────────────────────────────
 # Required for MinimalSoftwareRenderer on bare-metal (no systemfonts feature).
 #
