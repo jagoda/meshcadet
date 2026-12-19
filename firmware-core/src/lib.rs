@@ -41,6 +41,7 @@
 //! | [`room_session`]  | `firmware/src/main.rs`'s room-contact RX/TX dispatch + a small dedicated NVS store for learned session state (radio TX enqueue, RX routing, flash I/O) |
 //! | [`rx_frame`]      | `firmware/src/main.rs::on_receive`'s call site (radio RX buffer ownership, payload dispatch to the per-type handlers) |
 //! | [`room_admin`]    | `admin_server.rs`'s `FRAME_ADD_ROOM`/`FRAME_DEL_ROOM`/`FRAME_QUERY_ROOMS` arms and `provisioning_server.rs`'s equivalent staging arms (NVS persist, the serial write) |
+//! | [`update_admin`]  | `admin_server.rs`'s and `provisioning_server.rs`'s `FRAME_UPDATE_CONTACT`/`FRAME_UPDATE_CHANNEL`/`FRAME_UPDATE_ROOM` arms (NVS persist, live policy sync, the serial write) |
 //! | [`history_admin`] | `admin_server.rs`'s `FRAME_EXPORT_HISTORY` arm (the streamed `RSP_HISTORY_ENTRY`/`DONE`/`RSP_ERROR` serial writes, the flash store behind them) |
 //! | [`prov_diag`]     | `provisioning_server.rs`'s `run()` raw-RX hex-dump diagnostic (the USB-serial read loop itself), and `admin_server.rs`'s rate-limited undecodable-RX warning (`serial_rx` consumes the same redaction policy) |
 //! | [`serial_rx`]     | `firmware/src/main.rs`'s step-1.5 USB-Serial-JTAG pre-driver RX drain + readiness marker, and `admin_server.rs`'s undecodable-RX rate-limit window (the VFS/driver reads and `log::*` calls themselves) |
@@ -123,3 +124,4 @@ pub mod rx_loop_guard;
 pub mod serial_rx;
 pub mod signal_tracker;
 pub mod ui;
+pub mod update_admin;

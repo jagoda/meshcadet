@@ -129,7 +129,11 @@ re-check `HIL_CHANNEL_KEY_LEN` (16 vs 32) and that the secret bytes match.
 ## 6. Pull-only telemetry / location (acceptance predicate #4)
 
 Verifies the enabled-contact-answered / non-enabled-dropped contract. Two
-checkpoints must both hold, and the request path is gated **at boot** (see note).
+checkpoints must both hold. On current firmware, telemetry for an EXISTING
+contact can be toggled live with `meshcadet update-contact --pubkey <HEX64>
+--telemetry` / `--no-telemetry` (applied to the runtime `PolicyFilter` before
+`RSP_OK`); only a newly added contact still needs a reboot before it enters
+the boot-time allowlist.
 
 > **Two request paths.** The stock MeshCore companion app's telemetry/location
 > **button** does NOT send a `?loc` text DM — it sends a native
@@ -145,10 +149,10 @@ checkpoints must both hold, and the request path is gated **at boot** (see note)
 
 1. Provision the companion as a contact with telemetry enabled
    (`meshcadet add-contact --pubkey <HEX64> --telemetry`).
-   **Reboot the device** so the dispatcher's allowlist + telemetry gate (a boot
-   snapshot of the provisioned config) pick up the change — the CLI prints this
-   reminder. `list-contacts` showing `telemetry=true` is necessary but **not**
-   sufficient on its own: the gate is read at boot.
+   **Reboot the device** so the dispatcher's boot-time allowlist picks up a
+   NEW contact (or, for an already-known contact, run
+   `meshcadet update-contact --pubkey <HEX64> --telemetry`, which updates the
+   live gate immediately with no reboot).
 2. In the companion app, open MeshCadet's contact and tap the **telemetry /
    request location** action (the same button that previously showed
    "Telemetry unavailable…").
@@ -178,8 +182,10 @@ checkpoints must both hold, and the request path is gated **at boot** (see note)
 
 ### Non-enabled contact is dropped
 
-1. Provision (or re-provision) the contact with telemetry **disabled** (omit
-   `--telemetry`); reboot.
+1. Provision the contact with telemetry disabled (omit `--telemetry`), or for
+   an existing contact run `meshcadet update-contact --pubkey <HEX64>
+   --no-telemetry` (live, no reboot). A newly added contact still needs the
+   reboot to enter the allowlist.
 2. Trigger a telemetry pull (companion button and/or `?loc`) from that contact.
 3. **Expected serial:** `telemetry_enabled=false` on the matching path
    (`RX REQ telemetry pull ... telemetry_enabled=false` for the native button, or
@@ -196,9 +202,10 @@ Read the serial to localize, top to bottom:
   reached the handler. For the native path, confirm the companion actually sent a
   `PAYLOAD_TYPE_REQ` (some app versions gate telemetry behind path discovery);
   for `?loc`, confirm the exact DM text on the wire.
-- `telemetry_enabled=false` while `list-contacts` shows `true` → the boot
-  snapshot is stale; **reboot** (allowlist + gate load at boot). If it persists
-  after reboot, suspect a stale duplicate contact entry.
+- `telemetry_enabled=false` while `list-contacts` shows `true` → either the
+  running policy snapshot has not been updated yet (re-apply with
+  `update-contact --telemetry`, or reboot), or there is a stale duplicate
+  contact entry shadowing the first match.
 - `TX telemetry RESPONSE`/`TX telemetry reply` present but companion shows
   nothing → reply TX/path issue, not detection/gate.
 

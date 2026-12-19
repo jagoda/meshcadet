@@ -194,7 +194,11 @@
           <p>
             Lists the device's in-progress (pre-commit) staging set — pair
             with add/remove below and <strong>Commit</strong> (section 9) to
-            verify the configured list before persisting it.
+            verify the configured list before persisting it. Toggle telemetry
+            with the row checkbox or edit a row's name and click
+            <strong>Rename</strong> to update the existing contact in place
+            (all other fields are preserved; telemetry changes apply live on
+            an already-provisioned device).
           </p>
           <table class="data-table">
             <thead>
@@ -299,6 +303,24 @@
             <p id="channel-share-status" class="muted form-status" role="status"></p>
           </div>
 
+          <form id="rename-channel-form" class="inline-form footnote" autocomplete="off">
+            <h3>Rename channel</h3>
+            <p class="muted">
+              Renaming an existing channel requires the exact secret used to
+              add it — the list above only shows its 1-byte hash. The secret,
+              key length, and default-channel flag are preserved; rename in
+              place instead of removing and re-adding.
+            </p>
+            <label class="version-label" for="rename-channel-secret">Secret (32 or 64 hex characters)</label>
+            <input id="rename-channel-secret" class="text-input mono" type="password" autocomplete="off" placeholder="32 or 64 hex characters" />
+            <label class="version-label" for="rename-channel-name">New name (at most 32 bytes UTF-8; empty clears it)</label>
+            <input id="rename-channel-name" class="text-input" type="text" placeholder="family" maxlength="32" autocomplete="off" />
+            <div class="cta-row">
+              <button id="rename-channel-button" class="btn btn-ghost" type="submit">Rename channel</button>
+            </div>
+            <p id="rename-channel-status" class="muted form-status" role="status"></p>
+          </form>
+
           <form id="del-channel-form" class="inline-form footnote" autocomplete="off">
             <h3>Remove channel</h3>
             <p class="muted">
@@ -321,7 +343,10 @@
             Provision this device with room-server contacts — a MeshCore
             room-server node it can log into as a guest to sync a shared,
             persistent conversation. Lists the device's in-progress
-            (pre-commit) staging set, same as Contacts/Channels above.
+            (pre-commit) staging set, same as Contacts/Channels above. Edit a
+            room's inline name input and click <strong>Rename</strong> to
+            rename it in place — the pubkey, guest password, and learned
+            session state are preserved.
           </p>
           <table class="data-table">
             <thead>

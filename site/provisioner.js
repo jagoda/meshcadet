@@ -138,6 +138,11 @@ const channelShareCanvas = document.getElementById("channel-share-canvas");
 const channelShareUri = document.getElementById("channel-share-uri");
 const channelShareStatus = document.getElementById("channel-share-status");
 const channelGeneratedNotice = document.getElementById("channel-generated-notice");
+const renameChannelForm = document.getElementById("rename-channel-form");
+const renameChannelSecret = document.getElementById("rename-channel-secret");
+const renameChannelName = document.getElementById("rename-channel-name");
+const renameChannelButton = document.getElementById("rename-channel-button");
+const renameChannelStatus = document.getElementById("rename-channel-status");
 const delChannelForm = document.getElementById("del-channel-form");
 const delChannelSecret = document.getElementById("del-channel-secret");
 const delChannelButton = document.getElementById("del-channel-button");
@@ -365,6 +370,10 @@ if (!ProvisionerSession.isSupported() || !ProvisionerSession.isSecureContext()) 
     event.preventDefault();
     handleAddChannel();
   });
+  renameChannelForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    handleRenameChannel();
+  });
   delChannelForm.addEventListener("submit", (event) => {
     event.preventDefault();
     handleDelChannel();
@@ -539,6 +548,7 @@ function clearFormStatuses() {
   setNameStatus.textContent = "";
   addContactStatus.textContent = "";
   addChannelStatus.textContent = "";
+  renameChannelStatus.textContent = "";
   delChannelStatus.textContent = "";
   addRoomStatus.textContent = "";
   notifStatus.textContent = "";
@@ -570,6 +580,8 @@ function clearFormStatuses() {
   lockPinInput.value = "";
   addRoomPassword.value = "";
   addChannelSecret.value = "";
+  renameChannelSecret.value = "";
+  renameChannelName.value = "";
   delChannelSecret.value = "";
   resetChannelSecretUi();
   roomQrBlock.hidden = true;
@@ -816,9 +828,46 @@ function renderContacts(contacts) {
     const tr = document.createElement("tr");
     tr.appendChild(textCell(String(c.index)));
     tr.appendChild(textCell(bytesToHex(c.pubkey), "mono"));
-    tr.appendChild(textCell(c.telemetry_enable ? "yes" : "no"));
-    tr.appendChild(textCell(c.display_name || "(unnamed)"));
+
+    const telemetryTd = document.createElement("td");
+    const telemetryCheckbox = document.createElement("input");
+    telemetryCheckbox.type = "checkbox";
+    telemetryCheckbox.checked = Boolean(c.telemetry_enable);
+    const labelName = c.display_name || bytesToHex(c.pubkey).slice(0, 8);
+    telemetryCheckbox.setAttribute("aria-label", `Allow telemetry for ${labelName}`);
+    telemetryCheckbox.title = "Allow this contact to pull telemetry (GPS location)";
+    telemetryCheckbox.addEventListener("change", () =>
+      handleContactTelemetryToggle(c, telemetryCheckbox)
+    );
+    telemetryTd.appendChild(telemetryCheckbox);
+    tr.appendChild(telemetryTd);
+
+    const nameTd = document.createElement("td");
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.className = "text-input";
+    nameInput.maxLength = 32;
+    nameInput.placeholder = "(unnamed)";
+    nameInput.value = c.display_name || "";
+    nameInput.setAttribute("aria-label", `Display name for ${labelName}`);
+    nameInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        handleRenameContact(c.pubkey, nameInput, renameButton);
+      }
+    });
+    nameTd.appendChild(nameInput);
+    tr.appendChild(nameTd);
+
     const actionsTd = document.createElement("td");
+    const renameButton = document.createElement("button");
+    renameButton.type = "button";
+    renameButton.className = "btn btn-ghost";
+    renameButton.textContent = "Rename";
+    renameButton.addEventListener("click", () =>
+      handleRenameContact(c.pubkey, nameInput, renameButton)
+    );
+    actionsTd.appendChild(renameButton);
     const removeButton = document.createElement("button");
     removeButton.type = "button";
     removeButton.className = "btn btn-ghost";
@@ -857,7 +906,7 @@ async function handleAddContact() {
     try {
       await session.addContact(pubkeyResult.bytes, addContactTelemetry.checked, nameResult.name);
       addContactStatus.textContent =
-        "Contact added. Note: reboot the device to apply this to the live mesh (allowlist + telemetry gate are loaded at boot).";
+        "Contact added. Note: reboot the device to apply this new contact to the live mesh (the allowlist is loaded at boot); use the row controls above to edit existing contacts in place.";
       addContactForm.reset();
       await refreshLists();
     } catch (err) {
@@ -874,6 +923,41 @@ async function handleDelContact(pubkey, removeButton) {
       await refreshLists();
     } catch (err) {
       reportWriteError(addContactStatus, "remove contact", err);
+    }
+  });
+}
+
+async function handleContactTelemetryToggle(contact, checkbox) {
+  const desired = checkbox.checked;
+  checkbox.disabled = true;
+  try {
+    await session.updateContact(contact.pubkey, desired, null);
+    const label = contact.display_name || bytesToHex(contact.pubkey).slice(0, 8);
+    addContactStatus.textContent = `Telemetry ${desired ? "enabled" : "disabled"} for ${label}.`;
+    await refreshLists();
+  } catch (err) {
+    checkbox.checked = !desired; // revert the optimistic toggle on failure
+    reportWriteError(addContactStatus, "update contact telemetry", err);
+  } finally {
+    checkbox.disabled = false;
+  }
+}
+
+async function handleRenameContact(pubkey, nameInput, renameButton) {
+  const nameResult = validateContactName(nameInput.value);
+  if (!nameResult.ok) {
+    addContactStatus.textContent = nameResult.error;
+    return;
+  }
+  await withButtonDisabled(renameButton, async () => {
+    try {
+      await session.updateContact(pubkey, null, nameResult.name);
+      addContactStatus.textContent = nameResult.name
+        ? `Contact renamed: "${nameResult.name}".`
+        : `Contact name cleared for ${bytesToHex(pubkey).slice(0, 8)}…`;
+      await refreshLists();
+    } catch (err) {
+      reportWriteError(addContactStatus, "rename contact", err);
     }
   });
 }
@@ -1121,6 +1205,35 @@ async function handleAddChannel() {
   });
 }
 
+async function handleRenameChannel() {
+  const secretResult = validateChannelSecretHex(renameChannelSecret.value);
+  if (!secretResult.ok) {
+    renameChannelStatus.textContent = secretResult.error;
+    return;
+  }
+  const nameResult = validateChannelName(renameChannelName.value);
+  if (!nameResult.ok) {
+    renameChannelStatus.textContent = nameResult.error;
+    return;
+  }
+  await withButtonDisabled(renameChannelButton, async () => {
+    renameChannelStatus.textContent = "Renaming channel…";
+    try {
+      await session.updateChannel(secretResult.bytes, nameResult.name);
+      renameChannelStatus.textContent = nameResult.name
+        ? `Channel renamed: "${nameResult.name}".`
+        : "Channel name cleared.";
+      renameChannelForm.reset();
+      await refreshLists();
+    } catch (err) {
+      // Clear the secret on failure too: a failed submit is not a reason to
+      // leave it sitting in the DOM any longer than the success path would.
+      renameChannelSecret.value = "";
+      reportWriteError(renameChannelStatus, "rename channel", err);
+    }
+  });
+}
+
 async function handleDelChannel() {
   const secretResult = validateChannelSecretHex(delChannelSecret.value);
   if (!secretResult.ok) {
@@ -1190,8 +1303,25 @@ function renderRooms(rooms) {
     tr.appendChild(textCell(bytesToHex(r.pubkey), "mono"));
     tr.appendChild(textCell(String(r.sync_since)));
     tr.appendChild(textCell(`0x${r.permissions.toString(16).toUpperCase().padStart(2, "0")}`, "mono"));
-    tr.appendChild(textCell(r.name || "(unnamed)"));
+    const nameTd = document.createElement("td");
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.className = "text-input";
+    nameInput.maxLength = 32;
+    nameInput.placeholder = "(unnamed)";
+    nameInput.value = r.name || "";
+    nameInput.setAttribute("aria-label", `Display name for room ${bytesToHex(r.pubkey).slice(0, 8)}`);
+    nameTd.appendChild(nameInput);
+    tr.appendChild(nameTd);
     const actionsTd = document.createElement("td");
+    const renameButton = document.createElement("button");
+    renameButton.type = "button";
+    renameButton.className = "btn btn-ghost";
+    renameButton.textContent = "Rename";
+    renameButton.addEventListener("click", () =>
+      handleRenameRoom(r.pubkey, nameInput, renameButton)
+    );
+    actionsTd.appendChild(renameButton);
     const qrButton = document.createElement("button");
     qrButton.type = "button";
     qrButton.className = "btn btn-ghost";
@@ -1273,6 +1403,25 @@ async function handleDelRoom(pubkey, removeButton) {
       await refreshLists();
     } catch (err) {
       reportWriteError(addRoomStatus, "remove room", err);
+    }
+  });
+}
+
+async function handleRenameRoom(pubkey, nameInput, renameButton) {
+  const nameResult = validateContactName(nameInput.value);
+  if (!nameResult.ok) {
+    addRoomStatus.textContent = nameResult.error;
+    return;
+  }
+  await withButtonDisabled(renameButton, async () => {
+    try {
+      await session.updateRoom(pubkey, nameResult.name);
+      addRoomStatus.textContent = nameResult.name
+        ? `Room renamed: "${nameResult.name}".`
+        : `Room name cleared for ${bytesToHex(pubkey).slice(0, 8)}…`;
+      await refreshLists();
+    } catch (err) {
+      reportWriteError(addRoomStatus, "rename room", err);
     }
   });
 }

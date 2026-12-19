@@ -49,6 +49,9 @@ import {
   FRAME_SET_NOTIF_DEFAULTS,
   FRAME_SET_PIN,
   FRAME_SET_REGION,
+  FRAME_UPDATE_CHANNEL,
+  FRAME_UPDATE_CONTACT,
+  FRAME_UPDATE_ROOM,
 } from "./codec.js";
 
 /** Read-only query: RAM-backed, cheap to retry, old fast budget. */
@@ -220,7 +223,7 @@ export const MUTATING_BACKOFF_MS = Object.freeze([500, 1_000, 2_000, 4_000]);
  * NVS / the identity store / the history store on the device's single admin
  * thread (`firmware/src/admin_server.rs`):
  *
- *   - ADD/DEL CONTACT/CHANNEL/ROOM and SET_NOTIF_DEFAULTS / SET_PIN /
+ *   - ADD/DEL/UPDATE CONTACT/CHANNEL/ROOM and SET_NOTIF_DEFAULTS / SET_PIN /
  *     SET_DEVICE_NAME / SET_REGION / SET_LOCK_PIN each persist before replying;
  *   - COMMIT_PROVISIONING re-persists the live config;
  *   - CLEAR_HISTORY erases every conversation sector;
@@ -237,10 +240,13 @@ export const MUTATING_BACKOFF_MS = Object.freeze([500, 1_000, 2_000, 4_000]);
  */
 const FLASH_FRAME_TYPES = new Set([
   FRAME_ADD_CONTACT,
+  FRAME_UPDATE_CONTACT,
   FRAME_DEL_CONTACT,
   FRAME_ADD_CHANNEL,
+  FRAME_UPDATE_CHANNEL,
   FRAME_DEL_CHANNEL,
   FRAME_ADD_ROOM,
+  FRAME_UPDATE_ROOM,
   FRAME_DEL_ROOM,
   FRAME_SET_NOTIF_DEFAULTS,
   FRAME_SET_PIN,

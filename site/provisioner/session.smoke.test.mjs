@@ -23,6 +23,9 @@ import {
   decodeFrame,
   encodeAddContact,
   encodeAddRoom,
+  encodeUpdateChannel,
+  encodeUpdateContact,
+  encodeUpdateRoom,
   encodeSetPin,
   encodeSetLockPin,
   encodeSetLockConfig,
@@ -39,6 +42,9 @@ import {
   FRAME_ADD_CONTACT,
   FRAME_ADD_ROOM,
   FRAME_DEL_ROOM,
+  FRAME_UPDATE_CHANNEL,
+  FRAME_UPDATE_CONTACT,
+  FRAME_UPDATE_ROOM,
   FRAME_SET_PIN,
   FRAME_SET_LOCK_PIN,
   FRAME_SET_LOCK_CONFIG,
@@ -989,6 +995,78 @@ async function addContactSendsCorrectFrame() {
   const sent = decodeFrame(written[0]);
   assert.equal(sent.frameType, FRAME_ADD_CONTACT);
   assert.deepEqual(Array.from(sent.payload), Array.from(encodeAddContact(pubkey, true, "Carol")));
+
+  await session.disconnect();
+}
+
+// ── Scenario 8b: updateContact / updateChannel / updateRoom send the right frames ──
+
+async function updateCommandsSendCorrectFrames() {
+  const sentFrames = [];
+  const { port, push } = makeFakePort((chunk) => {
+    sentFrames.push(decodeFrame(chunk));
+    setTimeout(() => push(encodeFrame(FRAME_RSP_OK)), 5);
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession();
+  await session.connect();
+
+  const pubkey = new Uint8Array(32).fill(0xcc);
+  await session.updateContact(pubkey, true, null);
+  assert.equal(sentFrames[0].frameType, FRAME_UPDATE_CONTACT);
+  assert.deepEqual(
+    Array.from(sentFrames[0].payload),
+    Array.from(encodeUpdateContact(pubkey, true, null))
+  );
+
+  await session.updateContact(pubkey, null, "Renamed");
+  assert.deepEqual(
+    Array.from(sentFrames[1].payload),
+    Array.from(encodeUpdateContact(pubkey, null, "Renamed"))
+  );
+
+  const secret = new Uint8Array(32).fill(0x6d);
+  await session.updateChannel(secret, "family-renamed");
+  assert.equal(sentFrames[2].frameType, FRAME_UPDATE_CHANNEL);
+  assert.deepEqual(
+    Array.from(sentFrames[2].payload),
+    Array.from(encodeUpdateChannel(secret, "family-renamed"))
+  );
+
+  await session.updateRoom(pubkey, "Lobby Renamed");
+  assert.equal(sentFrames[3].frameType, FRAME_UPDATE_ROOM);
+  assert.deepEqual(
+    Array.from(sentFrames[3].payload),
+    Array.from(encodeUpdateRoom(pubkey, "Lobby Renamed"))
+  );
+
+  await session.disconnect();
+}
+
+async function updateContactDeviceErrorSurfacesAsDeviceError() {
+  const { port, push } = makeFakePort(() => {
+    const msg = new TextEncoder().encode("contact not found");
+    const payload = new Uint8Array(2 + msg.length);
+    payload[0] = 3;
+    payload[1] = msg.length;
+    payload.set(msg, 2);
+    setTimeout(() => push(encodeFrame(FRAME_RSP_ERROR, payload)), 5);
+  });
+  installFakeGlobals(port);
+
+  const session = new ProvisionerSession();
+  await session.connect();
+
+  await assert.rejects(
+    () => session.updateContact(new Uint8Array(32), true, null),
+    (err) => {
+      assert.ok(err instanceof DeviceError);
+      assert.equal(err.errorCode, 3);
+      assert.match(err.message, /contact not found/);
+      return true;
+    }
+  );
 
   await session.disconnect();
 }
@@ -1973,6 +2051,8 @@ const scenarios = [
   ["listContacts streams RSP_CONTACT*N -> RSP_CONTACTS_DONE", listContactsStreamsToDone],
   ["listChannels streams RSP_CHANNEL*N -> RSP_CHANNELS_DONE", listChannelsStreamsToDone],
   ["addContact sends FRAME_ADD_CONTACT with the correct payload", addContactSendsCorrectFrame],
+  ["updateContact/updateChannel/updateRoom send the correct frames and payloads", updateCommandsSendCorrectFrames],
+  ["updateContact surfaces a device RSP_ERROR as DeviceError", updateContactDeviceErrorSurfacesAsDeviceError],
   ["a write command's RSP_ERROR surfaces as DeviceError", writeCommandDeviceError],
   ["commit() resolves on RSP_OK ahead of a simulated first-boot port close", commitResolvesBeforeSimulatedReboot],
   ["concurrent command calls are serialized, not interleaved", concurrentCommandsAreSerialized],

@@ -134,6 +134,27 @@ check("decodeRspIdentity rejects an over-length name_len", () => {
   );
 });
 
+check("encodeUpdateContact omits unnamed fields and refuses an empty update", () => {
+  const pk = new Uint8Array(32).fill(0x12);
+  const telemetryOnly = codec.encodeUpdateContact(pk, true, undefined);
+  assert.equal(telemetryOnly.length, 34);
+  assert.equal(telemetryOnly[32], codec.CONTACT_UPDATE_TELEMETRY);
+  assert.equal(telemetryOnly[33], 1);
+  const nameOnly = codec.encodeUpdateContact(pk, undefined, "Renamed");
+  assert.equal(nameOnly[32], codec.CONTACT_UPDATE_NAME);
+  assert.equal(nameOnly[33], 7);
+  assert.throws(() => codec.encodeUpdateContact(pk, undefined, undefined), /at least one/);
+  assert.throws(() => codec.encodeUpdateContact(pk, undefined, "a".repeat(codec.MAX_NAME_LEN + 1)), /at most 32 bytes/);
+});
+
+check("encodeUpdateChannel/Room refuse over-length names", () => {
+  const id = new Uint8Array(32).fill(0x34);
+  assert.throws(() => codec.encodeUpdateChannel(id, "a".repeat(codec.MAX_NAME_LEN + 1)), /at most 32 bytes/);
+  assert.throws(() => codec.encodeUpdateRoom(id, "a".repeat(codec.MAX_NAME_LEN + 1)), /at most 32 bytes/);
+  assert.equal(codec.encodeUpdateChannel(id, "").length, 33);
+  assert.equal(codec.encodeUpdateRoom(id, "").length, 33);
+});
+
 check("decodeRspContact rejects an over-length name_len", () => {
   const payload = new Uint8Array(35);
   payload[34] = codec.MAX_NAME_LEN + 1;
@@ -324,10 +345,13 @@ const ENCODE_OPS = {
   clear_history: () => new Uint8Array(0),
   add_contact: (p) => codec.encodeAddContact(codec.hexToBytes(p.pubkey), p.telemetry_enable, p.name),
   del_contact: (p) => codec.encodeDelContact(codec.hexToBytes(p.pubkey)),
+  update_contact: (p) => codec.encodeUpdateContact(codec.hexToBytes(p.pubkey), p.telemetry_enable, p.name),
   add_channel: (p) => codec.encodeAddChannel(codec.hexToBytes(p.secret), p.key_len, p.primary, p.name),
   del_channel: (p) => codec.encodeDelChannel(codec.hexToBytes(p.secret)),
+  update_channel: (p) => codec.encodeUpdateChannel(codec.hexToBytes(p.secret), p.name),
   add_room: (p) => codec.encodeAddRoom(codec.hexToBytes(p.pubkey), p.guest_password, p.name),
   del_room: (p) => codec.encodeDelRoom(codec.hexToBytes(p.pubkey)),
+  update_room: (p) => codec.encodeUpdateRoom(codec.hexToBytes(p.pubkey), p.name),
   set_notif_defaults: (p) => codec.encodeSetNotifDefaults(p.visual, p.audible),
   set_pin: (p) => codec.encodeSetPin(p.pin),
   set_device_name: (p) => codec.encodeSetDeviceName(p.name),

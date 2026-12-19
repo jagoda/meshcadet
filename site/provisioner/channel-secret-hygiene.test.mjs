@@ -59,9 +59,11 @@ import {
   encodeFrame,
   encodeAddChannel,
   encodeDelChannel,
+  encodeUpdateChannel,
   bytesToHex,
   FRAME_ADD_CHANNEL,
   FRAME_DEL_CHANNEL,
+  FRAME_UPDATE_CHANNEL,
   FRAME_RSP_OK,
   FRAME_RSP_ERROR,
 } from "./codec.js";
@@ -162,6 +164,37 @@ async function addChannelDeviceErrorNeverLeaksTheSecretEither() {
   ok(true, "localStorage/sessionStorage were never touched on the error path either");
 }
 
+async function updateChannelNeverTouchesStorageOrLogsTheSecret() {
+  const written = [];
+  const { port, push } = makeFakePort((chunk) => {
+    written.push(chunk);
+    setTimeout(() => push(encodeFrame(FRAME_RSP_OK)), 5);
+  });
+  installHostileGlobals(port);
+  const spy = spyOnConsole();
+
+  try {
+    const session = new ProvisionerSession();
+    await session.connect();
+
+    await session.updateChannel(CHANNEL_SECRET_BYTES, "renamed");
+
+    ok(written.length === 1, "exactly one UPDATE_CHANNEL frame written");
+    const expectedPayload = encodeUpdateChannel(CHANNEL_SECRET_BYTES, "renamed");
+    ok(
+      Buffer.from(written[0]).includes(Buffer.from(expectedPayload)),
+      "the secret legitimately appears on the wire frame (the cable is the authentication)"
+    );
+
+    await session.disconnect();
+  } finally {
+    spy.restore();
+  }
+
+  assertSecretNeverCaptured(spy.captured, "updateChannel success path");
+  ok(true, "localStorage/sessionStorage were never touched (the hostile Proxy trap above would have thrown otherwise)");
+}
+
 async function delChannelNeverTouchesStorageOrLogsTheSecret() {
   const written = [];
   const { port, push } = makeFakePort((chunk) => {
@@ -255,6 +288,7 @@ for (const [label, source] of [
 
 const handleAddChannelBody = extractFunctionBody(ok, provisionerJs, "handleAddChannel");
 const handleDelChannelBody = extractFunctionBody(ok, provisionerJs, "handleDelChannel");
+const handleRenameChannelBody = extractFunctionBody(ok, provisionerJs, "handleRenameChannel");
 const clearFormStatusesBody = extractFunctionBody(ok, provisionerJs, "clearFormStatuses");
 
 // No console.* call in handleAddChannel/handleDelChannel may reference a
@@ -262,6 +296,7 @@ const clearFormStatusesBody = extractFunctionBody(ok, provisionerJs, "clearFormS
 // only ever reference the caught error / status strings, never the secret.
 for (const [label, body, fieldIdent] of [
   ["handleAddChannel", handleAddChannelBody, "addChannelSecret"],
+  ["handleRenameChannel", handleRenameChannelBody, "renameChannelSecret"],
   ["handleDelChannel", handleDelChannelBody, "delChannelSecret"],
 ]) {
   const consoleCallLines = body.split("\n").filter((line) => /console\.(log|warn|error)\(/.test(line));
@@ -282,6 +317,13 @@ for (const [label, body, fieldIdent] of [
   );
 }
 {
+  ok(/renameChannelForm\.reset\(\)/.test(handleRenameChannelBody), "handleRenameChannel clears the form (and thus renameChannelSecret.value) on success via form.reset()");
+  ok(
+    countValueClears(handleRenameChannelBody, "renameChannelSecret") >= 1,
+    "handleRenameChannel clears renameChannelSecret.value on the catch (failure) path"
+  );
+}
+{
   ok(/delChannelForm\.reset\(\)/.test(handleDelChannelBody), "handleDelChannel clears the form (and thus delChannelSecret.value) on success via form.reset()");
   ok(
     countValueClears(handleDelChannelBody, "delChannelSecret") >= 1,
@@ -291,12 +333,14 @@ for (const [label, body, fieldIdent] of [
 
 // clearFormStatuses (the disconnect path) also scrubs both fields.
 ok(countValueClears(clearFormStatusesBody, "addChannelSecret") >= 1, "clearFormStatuses clears addChannelSecret.value on disconnect");
+ok(countValueClears(clearFormStatusesBody, "renameChannelSecret") >= 1, "clearFormStatuses clears renameChannelSecret.value on disconnect");
 ok(countValueClears(clearFormStatusesBody, "delChannelSecret") >= 1, "clearFormStatuses clears delChannelSecret.value on disconnect");
 
 // ── HTML: type=password + autocomplete=off (no form autofill/autocomplete) ──
 
 for (const [inputId, formId] of [
   ["add-channel-secret", "add-channel-form"],
+  ["rename-channel-secret", "rename-channel-form"],
   ["del-channel-secret", "del-channel-form"],
 ]) {
   const inputMatch = provisionerHtml.match(new RegExp(`<input[^>]*id="${inputId}"[^>]*>`));
@@ -314,6 +358,7 @@ for (const [inputId, formId] of [
 
 await addChannelNeverTouchesStorageOrLogsTheSecret();
 await addChannelDeviceErrorNeverLeaksTheSecretEither();
+await updateChannelNeverTouchesStorageOrLogsTheSecret();
 await delChannelNeverTouchesStorageOrLogsTheSecret();
 await delChannelDeviceErrorNeverLeaksTheSecretEither();
 
